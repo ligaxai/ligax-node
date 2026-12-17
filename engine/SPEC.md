@@ -35,7 +35,8 @@ Rules:
    `checkpoint`; then it ends with `error` `stopped`. After 30 s the program kills it.
 5. Write every line at once and in UTF-8: a Python pack runs unbuffered (`PYTHONUNBUFFERED=1`) with
    `PYTHONIOENCODING=utf-8`, which the program sets. A pack gets only a short list of environment variables
-   (`PATH`, `HOME`, locale, temp folders, `CUDA_VISIBLE_DEVICES`), never the program's own tokens.
+   (`PATH`, `HOME`, `USER`, locale, temp folders, `CUDA_VISIBLE_DEVICES`, `LD_LIBRARY_PATH`, and on Windows
+   `SYSTEMROOT`, `WINDIR`, `COMSPEC`), never the program's own tokens.
 6. **Everything a pack starts belongs to it.** The program starts each pack in its own process group (on Windows, a Job Object
    with kill-on-close, from M3) and, when the pack ends or is killed, ends the whole group. A worker the pack started never outlives
    it, so memory is always given back.

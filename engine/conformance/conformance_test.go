@@ -76,6 +76,8 @@ func TestBrokenPacksAreCaught(t *testing.T) {
 		{"train", "always_fails", "selftest"},
 		{"train", "error_exit0", "unknown setting refused: final event"},
 		{"train", "long_line", "train: final event"},
+		{"train", "leaks_on_stop", "stop: privacy"},
+		{"train", "claims_extra", "selftest"},
 	}
 	for _, c := range cases {
 		t.Run(c.kind+"/"+c.fault, func(t *testing.T) {
@@ -167,7 +169,10 @@ func TestAChildDoesNotHoldTheRunAndDiesWithIt(t *testing.T) {
 	done := make(chan engine.Event)
 	go func() { done <- r.Final() }()
 	select {
-	case <-done:
+	case f := <-done:
+		if f.T != engine.EvResult {
+			t.Fatalf("a clean finish ended as %+v", f)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("a child holding standard output kept the run open")
 	}

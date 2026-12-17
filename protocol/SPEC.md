@@ -97,12 +97,12 @@ Refusals (`403`): `waiting_approval` (ask again after `poll_seconds`), `rejected
 ```json
 {"protocol": 1, "version": "0.1.0", "readings": {…}, "models": […], "bases": […], "self_test": {…} | null,
  "running": [{"order_id": "…", "attempt": 1, "state": "training", "progress": 42}],
- "paused": false, "limits": {"no_training": false, "no_chat": false, "memory_cap_bytes": 0} | null}
+ "paused": false, "limits": {"no_training": false, "no_chat": false, "memory_cap_bytes": 8589934592} | null}
 ```
 
 `readings`, `models`, `bases` and `self_test` have the shapes of the same fields in Wedge's machines contract
 (`wedge-machines-v1`). `paused` is true when someone paused LigaX's work on the machine itself; `limits` is what
-the machine's own policy file allows (`null`: no limits). Wedge sends no order the limits refuse.
+the machine's own policy file allows (`null`: no limits; `memory_cap_bytes` left out: no cap). Wedge sends no order the limits refuse.
 `200` → `{"protocol": 1, "orders": [SignedOrder], "next_seconds": 20}`.
 
 ## Signed orders
@@ -157,7 +157,7 @@ Refusal codes: `bad_encoding`, `bad_signature`, `bad_order`, `bad_version`, `wro
 ## Chat relays
 
 The machine keeps a WebSocket to **each** relay in `relays`, at `GET {relay}/v1/machine?machine=<machine_id>` with
-the access token. Frames are JSON text messages:
+`relay_token`, never the access token. Frames are JSON text messages:
 
 | `t` | From | Fields | Meaning |
 |---|---|---|---|
@@ -174,6 +174,10 @@ the access token. Frames are JSON text messages:
 - Sockets are renewed before the relay's 60-minute limit, the new one opened before the old one is closed.
 - A relay answers a caller with `503 {"error": {"code": "machine_offline" | "relay_draining", "message": "…",
   "retry": false}}` at once. `retry: false` is the point: the engine would otherwise retry three times with waits.
+- A chat that cannot be answered in full ends with an SSE `event: error`, never with words missing:
+  `machine_offline` (no socket from the machine for 45 s), `no_answer` (5 minutes with nothing), `too_long`
+  (58 minutes: the relay's host cuts any request at 60), `caller_too_slow`, `relay_stopping`. The machine then
+  gets `cancel` for that chat.
 - A relay closes the socket of a machine that was removed with close code `4001`; the machine then asks for a
   token, gets `removed`, and stops (R2.3).
 - A machine connects only with `relay_token`. A relay that receives a frame for a chat it does not hold, or from a

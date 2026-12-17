@@ -82,6 +82,8 @@ func main() {
 		case fault == "always_fails":
 			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "other", "detail": "no reason"})
 			os.Exit(1)
+		case kind == "train" && fault == "claims_extra": // a run size it never proved
+			emit(map[string]any{"t": "result", "proved": []string{"train"}, "train_up_to_b": size, "run_up_to_b": size, "first_word_ms": 100})
 		case kind == "train":
 			emit(map[string]any{"t": "result", "proved": []string{"train"}, "train_up_to_b": size, "run_up_to_b": nil, "first_word_ms": nil})
 		default:
@@ -136,6 +138,10 @@ func train(req map[string]any, stop chan struct{}) {
 	for step := start + 1; step <= total; step++ {
 		select {
 		case <-stop:
+			if fault == "leaks_on_stop" { // quiet while training, careless while saving
+				b, _ := os.ReadFile(req["dataset_path"].(string))
+				fmt.Fprintln(os.Stderr, "saving at example:", string(b))
+			}
 			ck := filepath.Join(out, "checkpoint")
 			_ = os.MkdirAll(ck, 0o755)
 			_ = os.WriteFile(filepath.Join(ck, "step"), []byte(fmt.Sprint(step-1)), 0o644)

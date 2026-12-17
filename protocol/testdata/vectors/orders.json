@@ -189,6 +189,16 @@
       "expect": "bad_order"
     },
     {
+      "name": "offset written +00:00, not Z",
+      "signed": {
+        "order": "eyJ2IjoxLCJpZCI6Im8tMSIsIm1hY2hpbmVfaWQiOiJtLTdmM2MyYSIsImFjdGlvbiI6InJlY2hlY2siLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTE3VDEwOjAwOjAwKzAwOjAwIiwiZXhwaXJlc19hdCI6IjIwMjYtMTItMTdUMTA6MDU6MDBaIiwiYXJncyI6e319",
+        "sig": "j5AuBV16aZvLpEKzPTN8E_0Yil-08PbhTe7Q1PA7_I-HnWabbihUfanYJrXLAfyTQr5FUUc7Qe0kRpN6Ctf6AQ"
+      },
+      "machine_id": "m-7f3c2a",
+      "now": "2026-12-17T10:01:00Z",
+      "expect": "bad_order"
+    },
+    {
       "name": "issued in the future",
       "signed": {
         "order": "eyJ2IjoxLCJpZCI6Im8tMSIsIm1hY2hpbmVfaWQiOiJtLTdmM2MyYSIsImFjdGlvbiI6InJlY2hlY2siLCJpc3N1ZWRfYXQiOiIyMDMwLTAxLTAxVDAwOjAwOjAwWiIsImV4cGlyZXNfYXQiOiIyMDMwLTAxLTAxVDAwOjA1OjAwWiIsImFyZ3MiOnt9fQ",

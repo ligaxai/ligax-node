@@ -106,6 +106,7 @@ func buildOrders() orderVectors {
 			c("a key in other letters (args)", sign(order("train.stop", `{"job_id":"j-1","attempt":2,"Attempt":3}`)), "bad_order", ""),
 			c("a key in other letters (nested)", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r","Revision":"x"},"format":"peft-safetensors","link":"https://example.invalid/a","sha256":"`+sha+`"}`)), "bad_order", ""),
 			c("time not in UTC", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T19:00:00+09:00","expires_at":"2026-12-17T19:05:00+09:00","args":{}}`), "bad_order", ""),
+			c("offset written +00:00, not Z", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T10:00:00+00:00","expires_at":"2026-12-17T10:05:00Z","args":{}}`), "bad_order", ""),
 			c("issued in the future", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck","issued_at":"2030-01-01T00:00:00Z","expires_at":"2030-01-01T00:05:00Z","args":{}}`), "not_yet", ""),
 			c("http link", sign(order("update", `{"version":"0.2.0","link":"http://example.invalid/u","sha256":"`+sha+`"}`)), "bad_link", ""),
 			c("link to another host", sign(order("update", `{"version":"0.2.0","link":"https://attacker.invalid/u","sha256":"`+sha+`"}`)), "bad_link", ""),

@@ -299,6 +299,12 @@ func (c *checker) selftest(ctx context.Context, d engine.Describe) {
 		c.fail("selftest", "a trainer proves train, and only train")
 	case d.Kind == engine.KindServe && (!proved["run"] || proved["train"]):
 		c.fail("selftest", "a server proves run, and only run")
+	case len(proved) != len(res.Proved) || len(proved) > 2 || (len(proved) == 2 && !(proved["run"] && proved["train"])):
+		c.fail("selftest", "proved holds something other than run and train, or a repeat")
+	case !proved["train"] && res.TrainUpToB != nil:
+		c.fail("selftest", "train_up_to_b is set but train was not proved")
+	case !proved["run"] && (res.RunUpToB != nil || res.FirstWordMS != nil):
+		c.fail("selftest", "run_up_to_b or first_word_ms is set but run was not proved")
 	case proved["train"] && (res.TrainUpToB == nil || *res.TrainUpToB <= 0):
 		c.fail("selftest", "proved train but train_up_to_b is empty")
 	case proved["run"] && (res.RunUpToB == nil || *res.RunUpToB <= 0):
@@ -414,6 +420,9 @@ func (c *checker) stopAndResume(ctx context.Context, d engine.Describe, dataset 
 		c.fail("stop", "no training progress to stop on")
 		return
 	}
+	if !c.rules("stop", f) {
+		return
+	}
 	took := ended.Sub(stoppedAt)
 	if f.final.T != engine.EvError || f.final.Code != engine.CodeStopped {
 		c.fail("stop", "a stop must end with error stopped, got %s %s", f.final.T, f.final.Code)
@@ -443,6 +452,9 @@ func (c *checker) stopAndResume(ctx context.Context, d engine.Describe, dataset 
 	g, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-stop"), nil, ck.Dir), nil)
 	if err != nil || g.final.T != engine.EvResult {
 		c.fail("resume", "resuming did not finish: %s %s", g.final.T, g.final.Code)
+		return
+	}
+	if !c.rules("resume", g) {
 		return
 	}
 	for _, e := range g.events {

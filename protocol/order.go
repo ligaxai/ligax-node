@@ -148,7 +148,15 @@ func VerifyOrder(orderKey ed25519.PublicKey, s Signed, want Expect) (*Order, err
 	if err := strictDecode(raw, &o); err != nil {
 		return nil, err
 	}
+	var times struct {
+		IssuedAt  string `json:"issued_at"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	_ = json.Unmarshal(raw, &times) // already decoded strictly above
 	switch {
+	case !strings.HasSuffix(times.IssuedAt, "Z") || !strings.HasSuffix(times.ExpiresAt, "Z"):
+		// Written as Z, never +00:00: every implementation reads the same bytes the same way.
+		return nil, refuse("bad_order", "times must be in UTC, written with Z")
 	case o.V != 1:
 		return nil, refuse("bad_version", "order version %d", o.V)
 	case o.ID == "":

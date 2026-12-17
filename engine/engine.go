@@ -138,6 +138,8 @@ type Run struct {
 	stdin  io.WriteCloser
 	events chan Event
 	log    *tail
+	errOut *os.File      // the pack's standard error, read into log
+	logged chan struct{} // closed when standard error has been read to its end
 	done   chan struct{}
 	final  *Event
 	mu     sync.Mutex
@@ -172,7 +174,8 @@ func (p Pack) Start(ctx context.Context, verb string, req any) (*Run, error) {
 		cmd.Env = SafeEnv()
 	}
 	ownGroup(cmd)
-	// Standard error is copied by Wait; a child holding it open must not keep Wait from returning.
+	// Both outputs are our own pipes, so Wait returns when the pack exits, whatever its children
+	// still hold open; WaitDelay is only a backstop.
 	cmd.WaitDelay = 2 * time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -185,6 +188,13 @@ func (p Pack) Start(ctx context.Context, verb string, req any) (*Run, error) {
 		return nil, err
 	}
 	cmd.Stdout = outW
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outR.Close()
+		outW.Close()
+		return nil, err
+	}
+	cmd.Stderr = errW
 	grace := p.Grace
 	if grace <= 0 {
 		grace = StopGrace
@@ -192,17 +202,23 @@ func (p Pack) Start(ctx context.Context, verb string, req any) (*Run, error) {
 	r := &Run{cmd: cmd, stdin: stdin, events: make(chan Event), log: &tail{max: 8 << 10, watch: p.Watch},
 		done: make(chan struct{}), grace: grace, verb: verb, watch: p.Watch, more: make(chan struct{}, 1),
 		discard: make(chan struct{}), exited: make(chan struct{})}
-	cmd.Stderr = r.log
+	r.errOut = errR
 	if err := cmd.Start(); err != nil {
 		outR.Close()
 		outW.Close()
+		errR.Close()
+		errW.Close()
 		return nil, err
 	}
-	outW.Close() // only the pack holds the write end now
+	outW.Close() // only the pack holds the write ends now
+	errW.Close()
+	r.logged = make(chan struct{})
+	go func() { _, _ = io.Copy(r.log, errR); close(r.logged) }()
 	if _, err := stdin.Write(append(line, '\n')); err != nil {
 		killGroup(cmd)
 		_ = cmd.Wait()
 		outR.Close()
+		errR.Close()
 		return nil, fmt.Errorf("pack did not take its request: %w", err)
 	}
 	var waitErr error
@@ -358,7 +374,16 @@ loop:
 	}
 	<-r.exited
 	out.Close()
+	select { // read standard error to its end; a writer that lingers gets a short time
+	case <-r.logged:
+	case <-time.After(2 * time.Second):
+		r.errOut.Close()
+		<-r.logged
+	}
 	err := *waitErr
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil // the pack itself exited; only its output was held open
+	}
 	switch {
 	case crashed != "":
 		final = &Event{V: 1, T: EvError, Code: CodeCrashed, Message: crashed}
