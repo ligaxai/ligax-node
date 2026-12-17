@@ -18,9 +18,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # setup-go v7 defaults GOTOOLCHAIN=local; govulncheck may need a newer toolchain.
-    env:
-      GOTOOLCHAIN: auto
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -41,4 +38,7 @@ jobs:
           done
       - name: Known vulnerabilities
         if: runner.os == 'Linux'
+        env:
+          # setup-go v7 sets GOTOOLCHAIN=local for later steps; govulncheck@v1.11 needs ≥1.26.
+          GOTOOLCHAIN: auto
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
