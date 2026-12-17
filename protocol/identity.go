@@ -22,9 +22,9 @@ var B64 = base64.RawURLEncoding
 // MatchCode is the short code people compare on the screen and in the machine's terminal before they
 // approve it. It is made from the 32 raw public-key bytes and a salt Wedge sends only after the key
 // was committed in the join request, so nobody can search in advance for a key that shows a chosen
-// code (SPEC "Identity"). Sixteen characters, 80 bits: the salt reaches the machine through Wedge, so a
-// taken-over Wedge could search salts for its own key until one shows the real machine's code; 2^80 tries
-// is out of reach where 2^40 (eight characters) took minutes.
+// code (SPEC "Identity"). Sixteen characters, 80 bits, so no key can be found for a code fixed in
+// advance. A taken-over Wedge picks both salts and so needs only a collision (about 2^40 hashes, inside
+// the join answer's time); a commit step of the machine's own closes that (SPEC "Identity").
 func MatchCode(pub ed25519.PublicKey, salt []byte) (string, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		return "", fmt.Errorf("public key is %d bytes, want %d", len(pub), ed25519.PublicKeySize)

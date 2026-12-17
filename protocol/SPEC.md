@@ -30,9 +30,12 @@ Every connection is opened **by the machine**. A machine never listens on a publ
   `match_code = first 16 characters of base32(SHA-256("ligax-node match v2\n" ‖ salt ‖ public key))`, upper
   case, RFC 4648 alphabet, shown as `ABCD-EFGH-JKLM-NPQR`. The 32 raw key bytes are hashed, not their base64 text.
   `salt` is at least 16 random bytes Wedge makes **after** it has stored the key from the join request, so nobody
-  can search in advance for a key that shows a chosen code. Sixteen characters (80 bits), because the salt reaches
-  the machine through Wedge: with eight (40 bits), a taken-over Wedge could search salts for its own key until one
-  showed the real machine's code, in minutes. Format 1 (`match v1`, eight characters) is gone with order format 1.
+  can search in advance for a key that shows a chosen code. Sixteen characters (80 bits): no key can be found for a
+  code fixed in advance. **Known limit:** a taken-over Wedge chooses the salt for the real machine and for a key of
+  its own, so it needs only a collision, about 2^40 SHA-256, and must find it inside the join answer's 30 seconds.
+  A commit step closes this (the machine sends `SHA-256(nonce)` in the join request and reveals `nonce` only after
+  the salt arrived; the code covers both). It lands before any customer machine joins with the signer on. Format 1
+  (`match v1`, eight characters) is gone with order format 1.
 
 - **Join code.** Made by Wedge from at least 128 random bits, shown once, works once, lasts an hour, stored only
   as a hash. To the machine it is an opaque string of at most 128 characters. Wedge limits how often join and
