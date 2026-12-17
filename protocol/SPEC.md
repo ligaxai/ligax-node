@@ -174,7 +174,8 @@ The machine keeps a WebSocket to **each** relay in `relays`, at `GET {relay}/v1/
 - Sockets are renewed every **10 minutes**, the new one opened before the old one is closed. The relay's host may
   replace an instance at any time and run old and new side by side; a chat reaching the one without the machine's
   socket is refused at once. Renewing often keeps that window short.
-- **The caller tries the other relay** when one refuses a chat before any words (`503`, `machine_offline` or
+- **The caller tries the other relay** (the caller is Wedge's chat client, from M5; the engine and the platform
+  only ever call Wedge, and see one answer or one error) when one refuses a chat before any words (`503`, `machine_offline` or
   `relay_draining`): it is safe, as nothing was answered. Only when both refuse is the machine offline. Seen in the
   P0 trial: one chat in 62 reached a freshly started instance.
 - A relay answers a caller with `503 {"error": {"code": "machine_offline" | "relay_draining", "message": "…",
