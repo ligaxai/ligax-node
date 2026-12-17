@@ -58,3 +58,18 @@ func TestWindowAveragesUseAndKeepsLeastFree(t *testing.T) {
 		t.Fatalf("after reset spare_seconds = %d", *r.SpareSeconds)
 	}
 }
+
+func TestASlowerHeartbeatIsNotAGap(t *testing.T) {
+	var w Window
+	w.Every(60 * time.Second)
+	t0 := time.Unix(2_000_000, 0)
+	var r Readings
+	for sec := 0; sec <= 180; sec += 60 {
+		free := uint64(100)
+		r = Readings{MemoryFree: &free}
+		w.Add(t0.Add(time.Duration(sec)*time.Second), &r)
+	}
+	if *r.SpareSeconds != 180 {
+		t.Fatalf("spare_seconds = %d", *r.SpareSeconds)
+	}
+}

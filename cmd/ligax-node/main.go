@@ -249,7 +249,9 @@ func run() error {
 	}
 	key, err := store.LoadKey()
 	if err != nil {
-		return err
+		// Nothing a restart can mend: stop as removed, so the service does not loop.
+		fmt.Fprintln(os.Stderr, "ligax-node:", err)
+		return agent.ErrRemoved
 	}
 	client, err := wedge.New(m.Wedge, version)
 	if err != nil {

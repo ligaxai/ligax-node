@@ -57,7 +57,7 @@ a code copied from the answer would prove nothing.
 
 Refusals: `join_code_invalid` (`403`; wrong, used or expired: one code, so a guesser learns nothing),
 `version_too_old` (`400`), `already_joined` (`409`: Wedge already holds this public key, from an earlier try whose
-answer was lost; the machine makes a new key and joins with a new code). A waiting machine asks for a token again
+answer was lost; the person makes a new code, and the machine joins with a new key: `ligax-node leave`, then `join`). A waiting machine asks for a token again
 after `poll_seconds`, which it keeps from this answer.
 
 ## Access token

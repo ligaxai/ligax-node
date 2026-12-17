@@ -137,7 +137,9 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 	a.status.LastBeatAt = time.Now().UTC()
 	a.save("online", nil)
 	a.orders(orderKey, answer.Orders)
-	return clamp(time.Duration(answer.NextSeconds)*time.Second, defaultBeat), nil
+	every := clamp(time.Duration(answer.NextSeconds)*time.Second, defaultBeat)
+	a.window.Every(every)
+	return every, nil
 }
 
 func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
