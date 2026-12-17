@@ -1,0 +1,64 @@
+package host
+
+import (
+	"sync"
+	"time"
+)
+
+// WindowSpan is how far back gpu_busy_pct and memory_spare look (wedge-machines-v1).
+const WindowSpan = 5 * time.Minute
+
+type sample struct {
+	at   time.Time
+	use  *float64
+	free *uint64
+}
+
+// Window watches the machine while none of LigaX's own work runs, so its numbers are other
+// programs' use. Reset starts the watch again (a job of ours started); spare_seconds is 0 until a
+// new reading comes in.
+type Window struct {
+	mu      sync.Mutex
+	since   time.Time
+	samples []sample
+}
+
+func (w *Window) Reset() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.since, w.samples = time.Time{}, nil
+}
+
+// Add takes a reading and fills its three window fields.
+func (w *Window) Add(now time.Time, r *Readings) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.since.IsZero() {
+		w.since = now
+	}
+	w.samples = append(w.samples, sample{now, r.GPUUsePct, r.MemoryFree})
+	cut := now.Add(-WindowSpan)
+	i := 0
+	for i < len(w.samples) && w.samples[i].at.Before(cut) {
+		i++
+	}
+	w.samples = w.samples[i:]
+
+	var sum float64
+	var n int
+	var least *uint64
+	for _, s := range w.samples {
+		if s.use != nil {
+			sum, n = sum+*s.use, n+1
+		}
+		if s.free != nil && (least == nil || *s.free < *least) {
+			least = ptr(*s.free)
+		}
+	}
+	r.GPUBusyPct, r.MemorySpare = nil, least
+	if n > 0 {
+		r.GPUBusyPct = ptr(sum / float64(n))
+	}
+	watched := int(now.Sub(w.since).Seconds())
+	r.SpareSeconds = &watched
+}
