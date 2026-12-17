@@ -51,6 +51,8 @@ type Machine struct {
 	MatchSalt string    `json:"match_salt"`
 	OrderKey  string    `json:"order_key"` // pinned at join; no other key is ever trusted (SPEC "Joining")
 	JoinedAt  time.Time `json:"joined_at"`
+	// PollSeconds is how often to ask while waiting for approval, as Wedge said at join.
+	PollSeconds int `json:"poll_seconds,omitempty"`
 }
 
 // Status is the run loop's last word, for `ligax-node status`.
@@ -99,6 +101,30 @@ func (s *Store) Key() (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(seed), nil
 }
 
+// LoadKey reads the key and never makes one: for a machine that has joined, a missing key is a
+// fault to report, not a reason to start again with a key Wedge has never seen.
+func (s *Store) LoadKey() (ed25519.PrivateKey, error) {
+	b, err := os.ReadFile(s.path(keyFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("this machine's key is missing; run `ligax-node leave` and join again")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(b) != ed25519.SeedSize {
+		return nil, errors.New("the machine key file is damaged; run `ligax-node leave` and join again")
+	}
+	return ed25519.NewKeyFromSeed(b), nil
+}
+
+// DropKey deletes a key made for a join that did not finish, so the next try starts clean.
+func (s *Store) DropKey() error {
+	if err := os.Remove(s.path(keyFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // HasKey says whether a key exists, without making one.
 func (s *Store) HasKey() bool {
 	_, err := os.Stat(s.path(keyFile))
@@ -144,7 +170,9 @@ func (s *Store) SaveStatus(st Status) error { return s.writeJSON(statusFile, st)
 // join again with a new code. Used on `leave`, and when Wedge says the machine was removed.
 func (s *Store) Forget() error {
 	var first error
-	for _, name := range []string{keyFile, machineFile, pausedFile, statusFile} {
+	// The machine first: a crash part way leaves a key with no machine (join again works), never a
+	// machine with no key (every proof would fail).
+	for _, name := range []string{machineFile, keyFile, pausedFile, statusFile} {
 		if err := os.Remove(s.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) && first == nil {
 			first = err
 		}

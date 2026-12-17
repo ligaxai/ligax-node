@@ -110,6 +110,10 @@ const (
 	CodeAttemptSuperseded = "attempt_superseded"
 	CodeMachineOffline    = "machine_offline"
 	CodeRelayDraining     = "relay_draining"
+	CodeAlreadyJoined     = "already_joined"
+	CodeClockSkew         = "clock_skew"
+	CodeBadProof          = "bad_proof"
+	CodeTokenInvalid      = "token_invalid"
 )
 
 // Frame is one message on a relay socket (SPEC "Chat relays").

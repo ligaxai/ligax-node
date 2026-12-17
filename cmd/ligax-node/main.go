@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -91,10 +92,21 @@ func main() {
 	}
 }
 
-func open() (*state.Store, error) {
+// open finds the program's folder for `cmd`. A machine joined with sudo keeps its state where only
+// root can write; run as anyone else, a command would act on an empty folder of its own and say it
+// worked, so it is refused with the way to run it.
+func open(cmd string) (*state.Store, error) {
 	dir, err := state.Dir()
 	if err != nil {
 		return nil, err
+	}
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 && os.Getenv("LIGAX_NODE_STATE") == "" {
+		_, mine := os.Stat(filepath.Join(dir, "machine.json"))
+		_, root := os.Stat(filepath.Join(service.SystemState, "machine.json"))
+		_, unit := os.Stat(service.SystemUnit)
+		if mine != nil && (root == nil || unit == nil) {
+			return nil, fmt.Errorf("this machine's service runs as root: run `sudo ligax-node %s`", cmd)
+		}
 	}
 	return state.Open(dir)
 }
@@ -123,7 +135,7 @@ func join(args []string) error {
 	if code == "" || *base == "" {
 		return errors.New("usage: ligax-node join <code> (and --wedge <address> on a build without one)")
 	}
-	store, err := open()
+	store, err := open("join")
 	if err != nil {
 		return err
 	}
@@ -145,10 +157,19 @@ func join(args []string) error {
 		return errors.New("fix the problems above, then join again")
 	}
 
+	fresh := !store.HasKey()
 	key, err := store.Key()
 	if err != nil {
 		return err
 	}
+	joined := false
+	defer func() {
+		// A join that did not finish leaves no key behind: if Wedge kept it (an answer lost on the
+		// way), the next try with a new code and a new key is not refused as already joined.
+		if !joined && fresh {
+			store.DropKey()
+		}
+	}()
 	if *name == "" {
 		*name, _ = os.Hostname()
 	}
@@ -161,6 +182,8 @@ func join(args []string) error {
 		return errors.New("that join code is wrong, used or older than an hour; make a new one on the LigaX screen")
 	case protocol.CodeVersionTooOld:
 		return errors.New("this version is too old to join; install the latest ligax-node")
+	case protocol.CodeAlreadyJoined:
+		return errors.New("LigaX already has this machine's key from an earlier try; run `ligax-node leave`, then join with a new code")
 	}
 	if err != nil {
 		return err
@@ -173,10 +196,15 @@ func join(args []string) error {
 	if err != nil {
 		return err
 	}
+	if _, err := protocol.ParsePublicKey(answer.OrderKey); err != nil {
+		return errors.New("LigaX's answer held a damaged order key")
+	}
 	if err := store.SaveMachine(state.Machine{Wedge: client.Base, MachineID: answer.MachineID,
-		MatchSalt: answer.MatchSalt, OrderKey: answer.OrderKey, JoinedAt: time.Now().UTC()}); err != nil {
+		MatchSalt: answer.MatchSalt, OrderKey: answer.OrderKey, JoinedAt: time.Now().UTC(),
+		PollSeconds: answer.PollSeconds}); err != nil {
 		return err
 	}
+	joined = true
 	store.SaveStatus(state.Status{State: "waiting_approval", At: time.Now().UTC(), MatchCode: match})
 	fmt.Printf("\nJoined. Waiting for approval.\nThe person approving should see this code on the LigaX screen: %s\n"+
 		"If the code there is different, they should reject this machine.\n\n", match)
@@ -206,18 +234,20 @@ func join(args []string) error {
 }
 
 func run() error {
-	store, err := open()
+	store, err := open("run")
 	if err != nil {
 		return err
 	}
 	m, err := store.Machine()
 	if errors.Is(err, os.ErrNotExist) {
-		return errors.New("this machine has not joined; run `ligax-node join <code>`")
+		// Exits as removed, so a service left enabled after a removal does not restart forever.
+		fmt.Fprintln(os.Stderr, "ligax-node: this machine has not joined; run `ligax-node join <code>`")
+		return agent.ErrRemoved
 	}
 	if err != nil {
 		return err
 	}
-	key, err := store.Key()
+	key, err := store.LoadKey()
 	if err != nil {
 		return err
 	}
@@ -225,10 +255,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	logFile, err := openLog(store.Dir)
-	if err != nil {
-		return err
-	}
+	logFile := &rotating{path: filepath.Join(store.Dir, state.LogFile)}
 	defer logFile.Close()
 	log := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logFile), nil))
 	log.Info("started", "version", version, "machine_id", m.MachineID)
@@ -248,12 +275,47 @@ func run() error {
 // maxLog keeps one old log beside the current one, so the folder never grows without end.
 const maxLog = 10 << 20
 
-func openLog(dir string) (*os.File, error) {
-	p := filepath.Join(dir, state.LogFile)
-	if fi, err := os.Stat(p); err == nil && fi.Size() > maxLog {
-		os.Rename(p, p+".1")
+// rotating is the log file. Past maxLog it becomes .1 (replacing the older one) and a new file
+// starts, checked as it writes, so a service that runs for months stays within two files.
+type rotating struct {
+	mu   sync.Mutex
+	path string
+	f    *os.File
+	size int64
+}
+
+func (r *rotating) Write(b []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.f != nil && r.size+int64(len(b)) > maxLog {
+		r.f.Close()
+		r.f = nil
+		os.Rename(r.path, r.path+".1")
 	}
-	return os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if r.f == nil {
+		f, err := os.OpenFile(r.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return 0, err
+		}
+		r.f, r.size = f, fi.Size()
+	}
+	n, err := r.f.Write(b)
+	r.size += int64(n)
+	return n, err
+}
+
+func (r *rotating) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.f == nil {
+		return nil
+	}
+	return r.f.Close()
 }
 
 func checkEnv(dir, base string) check.Env {
@@ -311,7 +373,7 @@ func checkCmd(args []string) error {
 }
 
 func status() error {
-	store, err := open()
+	store, err := open("status")
 	if err != nil {
 		return err
 	}
@@ -364,9 +426,16 @@ func status() error {
 }
 
 func pause(on bool) error {
-	store, err := open()
+	cmd := "resume"
+	if on {
+		cmd = "pause"
+	}
+	store, err := open(cmd)
 	if err != nil {
 		return err
+	}
+	if _, err := store.Machine(); err != nil {
+		return errors.New("this machine has not joined, so there is nothing to " + cmd)
 	}
 	if err := store.SetPaused(on); err != nil {
 		return err
@@ -380,7 +449,7 @@ func pause(on bool) error {
 }
 
 func logs() error {
-	store, err := open()
+	store, err := open("logs")
 	if err != nil {
 		return err
 	}
@@ -407,7 +476,11 @@ func logs() error {
 }
 
 func leave(uninstall bool) error {
-	store, err := open()
+	cmd := "leave"
+	if uninstall {
+		cmd = "uninstall"
+	}
+	store, err := open(cmd)
 	if err != nil {
 		return err
 	}

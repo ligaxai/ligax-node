@@ -6,6 +6,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,8 +29,17 @@ type Service struct {
 	Exe      string // absolute path of this program
 	StateDir string
 	UnitDir  string
-	Run      Runner
+	// BinDir, for a system service, is where the program is copied before the unit points at it.
+	BinDir string
+	Run    Runner
 }
+
+// SystemState and SystemBin are where a root-installed service keeps its state and its program.
+const (
+	SystemState = "/var/lib/ligax-node"
+	SystemBin   = "/usr/local/lib/ligax-node"
+	SystemUnit  = "/etc/systemd/system/" + Name + ".service"
+)
 
 // Default is the service for this program, as this user.
 func Default(stateDir string) (*Service, error) {
@@ -45,7 +55,7 @@ func Default(stateDir string) (*Service, error) {
 	}
 	s := &Service{System: os.Geteuid() == 0, Exe: exe, StateDir: stateDir, Run: systemctl}
 	if s.System {
-		s.UnitDir = "/etc/systemd/system"
+		s.UnitDir, s.BinDir = "/etc/systemd/system", SystemBin
 	} else {
 		dir := os.Getenv("XDG_CONFIG_HOME")
 		if dir == "" {
@@ -76,18 +86,33 @@ func (s *Service) Unit() string {
 		"",
 		"[Service]",
 		"ExecStart=" + quote(s.Exe) + " run",
-		"Environment=" + quote("LIGAX_NODE_STATE="+s.StateDir),
+		"Environment=" + quoteEnv("LIGAX_NODE_STATE="+s.StateDir),
 		"Restart=on-failure",
 		"RestartSec=10",
 		fmt.Sprintf("RestartPreventExitStatus=%d", ExitRemoved),
 		"NoNewPrivileges=yes",
 		"PrivateTmp=yes",
 		"UMask=0077",
+	}, "\n") + s.hardening() + strings.Join([]string{
 		"",
 		"[Install]",
 		"WantedBy=" + target,
 		"",
 	}, "\n")
+}
+
+// hardening is for a system service: it runs as root, so it may write only its own folder.
+func (s *Service) hardening() string {
+	if !s.System {
+		return "\n"
+	}
+	return "\nProtectSystem=strict\nProtectHome=yes\nReadWritePaths=" + quote(s.StateDir) + "\n"
+}
+
+// quoteEnv is for Environment=, which expands % specifiers but not $.
+func quoteEnv(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%")
+	return `"` + r.Replace(s) + `"`
 }
 
 func quote(s string) string {
@@ -106,6 +131,16 @@ func (s *Service) ctl(args ...string) error {
 func (s *Service) Install() error {
 	if strings.ContainsAny(s.Exe+s.StateDir, "\n\r") {
 		return errors.New("the program's path holds a line break")
+	}
+	if s.System {
+		// The unit runs as root whatever file sits at ExecStart. One started from a user's download
+		// folder would let that user swap it and be root at the next restart, so a system service
+		// runs a copy in a folder only root can write.
+		exe, err := install(s.Exe, s.BinDir)
+		if err != nil {
+			return fmt.Errorf("copying the program to %s: %w", s.BinDir, err)
+		}
+		s.Exe = exe
 	}
 	if err := os.MkdirAll(s.UnitDir, 0o755); err != nil {
 		return err
@@ -139,7 +174,50 @@ func (s *Service) Uninstall() error {
 	if err := os.Remove(s.path()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if s.System && s.BinDir != "" {
+		if err := os.Remove(filepath.Join(s.BinDir, Name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		os.Remove(s.BinDir) // only if empty
+	}
 	return s.ctl("daemon-reload")
+}
+
+// install copies the program into dir (0755, made fresh) and returns the copy's path. The copy is
+// written beside its final name and renamed over it, so a running service is never half-replaced.
+func install(src, dir string) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		return "", err
+	}
+	dst := filepath.Join(dir, Name)
+	if src == dst {
+		return dst, nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(dir, "."+Name+"-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Chmod(0o755); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	return dst, os.Rename(tmp.Name(), dst)
 }
 
 func systemctl(name string, args ...string) error {

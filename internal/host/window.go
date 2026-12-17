@@ -8,6 +8,10 @@ import (
 // WindowSpan is how far back gpu_busy_pct and memory_spare look (wedge-machines-v1).
 const WindowSpan = 5 * time.Minute
 
+// MaxGap is the longest time between two readings that still counts as watching (two heartbeats
+// and a little).
+const MaxGap = 45 * time.Second
+
 type sample struct {
 	at   time.Time
 	use  *float64
@@ -33,8 +37,9 @@ func (w *Window) Reset() {
 func (w *Window) Add(now time.Time, r *Readings) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.since.IsZero() {
-		w.since = now
+	// A gap (no readings while LigaX could not be reached) is time nobody watched: start again.
+	if n := len(w.samples); w.since.IsZero() || (n > 0 && now.Sub(w.samples[n-1].at) > MaxGap) {
+		w.since, w.samples = now, nil
 	}
 	w.samples = append(w.samples, sample{now, r.GPUUsePct, r.MemoryFree})
 	cut := now.Add(-WindowSpan)

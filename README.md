@@ -25,7 +25,7 @@ final.
 
 ```bash
 ligax-node check         # what stands in the way, one line per problem with its fix
-ligax-node join <code>   # the code comes from the LigaX screen; it asks for nothing else
+ligax-node join          # asks for the code from the LigaX screen, and for nothing else
 ligax-node status        # waiting for approval, online or offline
 ligax-node pause         # take no new work here; running work finishes
 ligax-node resume
@@ -34,9 +34,13 @@ ligax-node leave         # stop, and delete this machine's key
 ligax-node uninstall     # leave, and remove the service and the program's folder
 ```
 
+Type the code when asked rather than after `join` on the command line: other users of the machine can see a
+command line while it runs. Run every command as the user who joined; joined with `sudo`, use `sudo` for the
+rest too.
+
 After `join` the machine waits until a person approves it in LigaX, comparing the code the program prints
-with the one on the screen. On Linux `join` installs a systemd service: a system service when run as root,
-otherwise the user's own. In this version Windows and Mac join and report, but take no work.
+with the one on the screen. On Linux `join` installs a systemd service: as root, a system service that runs a copy of the
+program kept in `/usr/local/lib/ligax-node`; otherwise the user's own. In this version Windows and Mac join and report, but take no work.
 
 **The machine's own policy** (optional, owned by its administrator; `/etc/ligax-node/policy.yaml`) can only
 restrict what LigaX may do here, and LigaX cannot change it. A file the program cannot read fully means

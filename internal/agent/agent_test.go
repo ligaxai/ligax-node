@@ -30,12 +30,18 @@ type fakeWedge struct {
 	beats     []protocol.Heartbeat
 	orderKey  ed25519.PrivateKey
 	orders    []protocol.Signed
-	badTokens int // answer this many heartbeats with token_invalid
+	badTokens int  // answer this many heartbeats with token_invalid
+	down      bool // answer everything with a 503 page, as a load balancer does
 }
 
 func (f *fakeWedge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.down {
+		w.WriteHeader(503)
+		w.Write([]byte("<html>Service Unavailable</html>"))
+		return
+	}
 	refuse := func(status int, code string) {
 		w.WriteHeader(status)
 		json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": code}})
@@ -253,5 +259,45 @@ func TestOrdersAreCheckedButNotCarriedOut(t *testing.T) {
 	log := r.log.String()
 	if !strings.Contains(log, "not carried out by this version") || !strings.Contains(log, "bad_signature") {
 		t.Fatalf("log = %s", log)
+	}
+}
+
+func TestTokensRefusedAgainAndAgainWaitInsteadOfSpinning(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.wedge.badTokens = 1000
+	var waits []time.Duration
+	ctx, cancel := context.WithCancel(context.Background())
+	r.agent.Sleep = func(ctx context.Context, d time.Duration) error {
+		if waits = append(waits, d); len(waits) > 6 {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	}
+	r.agent.Run(ctx)
+	zero := 0
+	for _, d := range waits[1:] {
+		if d == 0 {
+			zero++
+		}
+	}
+	if zero > 3 || waits[len(waits)-1] == 0 {
+		t.Fatalf("waits = %v", waits)
+	}
+}
+
+func TestAServerErrorPageMeansOffline(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.run(1)
+	r.wedge.mu.Lock()
+	r.wedge.down = true
+	r.wedge.mu.Unlock()
+	r.agent.Client.Forget()
+	r.run(1)
+	st, _ := r.agent.Store.Status()
+	if st.State != "offline" {
+		t.Fatalf("status = %+v", st)
 	}
 }

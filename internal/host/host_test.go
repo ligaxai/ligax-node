@@ -27,19 +27,33 @@ func TestWindowAveragesUseAndKeepsLeastFree(t *testing.T) {
 		w.Add(t0.Add(time.Duration(sec)*time.Second), &r)
 		return r
 	}
-	add(0, 10, 500)
+	for sec := 0; sec <= 40; sec += 20 {
+		add(sec, 10, 500)
+	}
 	add(60, 30, 200)
+	for sec := 80; sec < 120; sec += 20 {
+		add(sec, 20, 400)
+	}
 	r := add(120, 20, 400)
-	if *r.GPUBusyPct != 20 || *r.MemorySpare != 200 || *r.SpareSeconds != 120 {
+	if *r.GPUBusyPct != 120.0/7 || *r.MemorySpare != 200 || *r.SpareSeconds != 120 {
 		t.Fatalf("window = %v %v %v", *r.GPUBusyPct, *r.MemorySpare, *r.SpareSeconds)
 	}
-	// Six minutes on, the first two have left the window.
+	// Watched without a break for six minutes: the oldest readings have left the window.
+	for sec := 140; sec < 420; sec += 20 {
+		add(sec, 40, 300)
+	}
 	r = add(420, 40, 300)
-	if *r.GPUBusyPct != 30 || *r.MemorySpare != 300 || *r.SpareSeconds != 420 {
+	// Kept: the reading at 120 s (on the window's edge, use 20) and fifteen at 40.
+	if *r.GPUBusyPct != 620.0/16 || *r.MemorySpare != 300 || *r.SpareSeconds != 420 {
+		t.Fatalf("later = %v %v %v", *r.GPUBusyPct, *r.MemorySpare, *r.SpareSeconds)
+	}
+	// Five minutes unwatched (LigaX unreachable): nothing before the gap counts.
+	r = add(720, 50, 900)
+	if *r.GPUBusyPct != 50 || *r.MemorySpare != 900 || *r.SpareSeconds != 0 {
 		t.Fatalf("later = %v %v %v", *r.GPUBusyPct, *r.MemorySpare, *r.SpareSeconds)
 	}
 	w.Reset()
-	r = add(430, 0, 100)
+	r = add(730, 0, 100)
 	if *r.SpareSeconds != 0 {
 		t.Fatalf("after reset spare_seconds = %d", *r.SpareSeconds)
 	}

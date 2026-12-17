@@ -15,7 +15,6 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
-	"strings"
 	"time"
 
 	"github.com/ligaxai/ligax-node/internal/host"
@@ -55,6 +54,7 @@ type Agent struct {
 	window  host.Window
 	status  state.Status
 	printed string
+	refused bool // the last heartbeat's token was refused
 }
 
 // Run returns ErrRemoved, or ctx's error when the program is told to stop.
@@ -81,8 +81,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			return err
 		case ctx.Err() != nil:
 			return ctx.Err()
-		case err != nil && wedge.Code(err) == "":
-			// No answer at all: the network, or Wedge is down. Keep the jobs going and try again.
+		case err != nil && wedge.Unreachable(err):
+			// No answer, or no answer from Wedge itself (a 5xx page from what sits in front of it).
+			// Keep the jobs going and try again.
 			a.save("offline", err)
 			wait, backoff = jitter(backoff), min(backoff*2, longestWait)
 		case err != nil:
@@ -102,7 +103,7 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 	case "":
 	case protocol.CodeWaitingApproval:
 		a.waiting()
-		return defaultPoll, nil
+		return clamp(time.Duration(a.Machine.PollSeconds)*time.Second, defaultPoll), nil
 	case protocol.CodeRejected, protocol.CodeRemoved:
 		return 0, a.removed(wedge.Code(err))
 	}
@@ -118,15 +119,21 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 	answer, err := a.Client.Heartbeat(ctx, token, hb)
 	switch wedge.Code(err) {
 	case "":
-	case "token_invalid":
-		a.Client.Forget() // a new one on the next step, at once
-		return 0, nil
+	case protocol.CodeTokenInvalid:
+		a.Client.Forget()
+		if a.refused {
+			// A fresh token refused too (two revisions holding different secrets): wait, don't spin.
+			return 0, err
+		}
+		a.refused = true
+		return 0, nil // a new one on the next step, at once
 	case protocol.CodeRemoved:
 		return 0, a.removed(protocol.CodeRemoved)
 	}
 	if err != nil {
 		return 0, err
 	}
+	a.refused = false
 	a.status.LastBeatAt = time.Now().UTC()
 	a.save("online", nil)
 	a.orders(orderKey, answer.Orders)
@@ -140,8 +147,11 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 	if err != nil {
 		// Broken: allow nothing, and say why on the screen (R1.7). Never "no limits".
 		a.Log.Error("policy file", "error", err.Error())
-		// The line and what is wrong, not the file's path: a path can hold a person's user name.
-		why := strings.TrimPrefix(err.Error(), "policy "+a.PolicyPath+": ")
+		why := "the file cannot be read"
+		var pe *policy.Error
+		if errors.As(err, &pe) {
+			why = pe.Reason
+		}
 		fault := "This machine's policy file cannot be read: " + why
 		if f := []rune(fault); len(f) > 200 {
 			fault = string(f[:200])
@@ -190,9 +200,20 @@ func (a *Agent) removed(code string) error {
 
 // orders checks each order. None is carried out in this version; a forged one is logged as such.
 func (a *Agent) orders(key ed25519.PublicKey, signed []protocol.Signed) {
+	if len(signed) == 0 {
+		return
+	}
+	now, ok := a.Client.OrderNow()
+	if !ok {
+		// Wedge's clock and this machine's are far apart: expiry cannot be judged by either alone,
+		// and trusting Wedge's would let whoever answers for it bring old orders back to life.
+		a.Log.Warn("orders refused: this machine's clock is far from LigaX's; set its time (NTP)",
+			"orders", len(signed))
+		return
+	}
 	for _, s := range signed {
 		o, err := protocol.VerifyOrder(key, s, protocol.Expect{
-			MachineID: a.Machine.MachineID, Now: a.Client.Now(), LinkHost: func(string) bool { return false },
+			MachineID: a.Machine.MachineID, Now: now, LinkHost: func(string) bool { return false },
 		})
 		if err != nil {
 			a.Log.Warn("order refused", "error", err.Error())
