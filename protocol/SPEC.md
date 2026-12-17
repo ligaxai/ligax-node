@@ -178,8 +178,9 @@ hash differs is deleted.
 - a bucket name alone, with no object, is refused;
 - the bucket's own host form (`<bucket>.<host>`) is refused.
 
-`testdata/vectors/links.json` holds cases for both sides. Until release builds carry the list (M8), `join`
-writes the list Wedge gives for testing.
+`testdata/vectors/links.json` holds cases for both sides. The list is never taken from Wedge: release builds carry
+it (M8), and until then `join --storage host/bucket,…` writes it, for test machines only. A machine with an empty list
+refuses every order with a link.
 
 Refusal codes: `bad_encoding`, `bad_signature`, `bad_order`, `bad_version`, `wrong_machine`, `old_seq`,
 `not_yet`, `expired`, `unknown_action`, `bad_link`. An M3 program (format 1) refuses every format 2 order as
@@ -199,7 +200,11 @@ Refusal codes: `bad_encoding`, `bad_signature`, `bad_order`, `bad_version`, `wro
 ```
 
 `state` is one of `preparing`, `training`, `saving`, `uploading`, `done`, `failed`, `stopped`, and for
-`adapter.delete` `deleted`. `adapter` is set only with `done`, after the upload: Wedge then checks the stored
+`adapter.delete` `deleted`. An order that is not a run's is reported as `{"protocol": 1, "order_id", "state": "done"}`,
+or `"state": "refused"` with a `code` when it checked out but is not carried out (`not_in_this_version` for an action
+this version does not do yet). An order that fails its checks is not reported: it may not be Wedge's. Wedge hands out
+an order until it is reported or expires; one carried out whose report was lost is reported `done` again, from the
+machine's log, never carried out twice. `adapter` is set only with `done`, after the upload: Wedge then checks the stored
 files against it (R5.5a) before it accepts the run. `409 attempt_superseded` means the run moved: stop it and
 delete its files. Reports that could not be sent are kept and sent in order when Wedge is back (R1.9).
 
@@ -211,7 +216,7 @@ out would expire before a real run ends.
 `POST {wedge}/machines/agent/v1/uploads`, with the access token:
 `{"protocol": 1, "job_id", "attempt", "files": [{"name", "size", "sha256"}]}` →
 `200 {"protocol": 1, "links": [{"name", "link"}], "expires_at"}`, one link per file, for a `PUT` of exactly
-that file. `409 attempt_superseded` as for reports; `422 invalid` for a file the format does not have or one over
+that file with `Content-Type: application/octet-stream` (the link is signed for that type). `409 attempt_superseded` as for reports; `422 invalid` for a file the format does not have or one over
 its size limit.
 
 The program checks every link in the answer against the same bucket list as order links (`bad_link`): the answer

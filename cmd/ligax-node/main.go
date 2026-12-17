@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -32,10 +33,12 @@ import (
 	"github.com/ligaxai/ligax-node/protocol"
 )
 
-// Set by release builds: -ldflags "-X main.version=… -X main.defaultWedge=https://…".
+// Set by release builds: -ldflags "-X main.version=… -X main.defaultWedge=https://…
+// -X main.defaultStorage=host/bucket,…" (the storage list moves into the signed release list in M8).
 var (
-	version      = "dev"
-	defaultWedge = ""
+	version        = "dev"
+	defaultWedge   = ""
+	defaultStorage = ""
 )
 
 const usage = `ligax-node lets this machine train and serve models for LigaX.
@@ -116,6 +119,7 @@ func join(args []string) error {
 	base := fs.String("wedge", defaultWedge, "LigaX's address (for testing)")
 	name := fs.String("name", "", "the name LigaX shows (default: the host name)")
 	noService := fs.Bool("no-service", false, "do not install a service; start `ligax-node run` yourself")
+	storage := fs.String("storage", defaultStorage, "buckets order links may point into, host/bucket,… (for testing)")
 	code, rest := "", args
 	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		code, rest = rest[0], rest[1:]
@@ -134,6 +138,10 @@ func join(args []string) error {
 	}
 	if code == "" || *base == "" {
 		return errors.New("usage: ligax-node join <code> (and --wedge <address> on a build without one)")
+	}
+	buckets, err := parseStorage(*storage)
+	if err != nil {
+		return err
 	}
 	store, err := open("join")
 	if err != nil {
@@ -201,7 +209,7 @@ func join(args []string) error {
 	}
 	if err := store.SaveMachine(state.Machine{Wedge: client.Base, MachineID: answer.MachineID,
 		MatchSalt: answer.MatchSalt, OrderKey: answer.OrderKey, JoinedAt: time.Now().UTC(),
-		PollSeconds: answer.PollSeconds}); err != nil {
+		PollSeconds: answer.PollSeconds, Storage: buckets}); err != nil {
 		return err
 	}
 	joined = true
@@ -512,3 +520,26 @@ func leave(uninstall bool) error {
 	fmt.Println("Uninstalled. Delete the program itself:", exe)
 	return nil
 }
+
+// parseStorage reads `host/bucket,host/bucket`. An empty list is allowed: every order with a link is
+// then refused, which is right for a machine that only serves what is already on it.
+func parseStorage(text string) (protocol.Storage, error) {
+	var out protocol.Storage
+	for _, item := range strings.Split(text, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		host, bucket, ok := strings.Cut(item, "/")
+		if !ok || !storageHost.MatchString(host) || !bucketName.MatchString(bucket) {
+			return nil, fmt.Errorf("--storage: %q is not host/bucket", item)
+		}
+		out = append(out, protocol.Bucket{Host: host, Name: bucket})
+	}
+	return out, nil
+}
+
+var (
+	storageHost = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
+	bucketName  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$`)
+)

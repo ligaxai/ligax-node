@@ -79,6 +79,24 @@ type Heartbeat struct {
 	Limits *Limits `json:"limits"`
 }
 
+// Report tells Wedge what became of an order, or how a run is going (SPEC "Reports"). An order that
+// is not a run's carries only OrderID, State (`done` or `refused`) and, when refused, Code.
+type Report struct {
+	Protocol int    `json:"protocol"`
+	OrderID  string `json:"order_id,omitempty"`
+	State    string `json:"state"`
+	Code     string `json:"code,omitempty"`
+	Message  string `json:"message,omitempty"`
+}
+
+// ReportRefused is the state of an order that was checked and not carried out, and
+// CodeNotInThisVersion the code for an action this version does not carry out yet.
+const (
+	ReportDone           = "done"
+	ReportRefused        = "refused"
+	CodeNotInThisVersion = "not_in_this_version"
+)
+
 type Limits struct {
 	NoTraining bool  `json:"no_training"`
 	NoChat     bool  `json:"no_chat"`

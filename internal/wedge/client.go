@@ -239,6 +239,13 @@ func (c *Client) Heartbeat(ctx context.Context, token string, hb protocol.Heartb
 	return &a, nil
 }
 
+// Report sends one report. Wedge's answer has nothing in it this program needs.
+func (c *Client) Report(ctx context.Context, token string, r protocol.Report) error {
+	r.Protocol = 1
+	var a struct{}
+	return c.post(ctx, "/machines/agent/v1/report", token, r, &a)
+}
+
 func short(s string, n int) string {
 	if r := []rune(s); len(r) > n {
 		return string(r[:n]) + "…"

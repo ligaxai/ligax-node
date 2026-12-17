@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ type fakeWedge struct {
 	mu        sync.Mutex
 	state     string // waiting_approval, approved, removed
 	beats     []protocol.Heartbeat
+	reports   []protocol.Report
 	orderKey  ed25519.PrivateKey
 	orders    []protocol.Signed
 	badTokens int  // answer this many heartbeats with token_invalid
@@ -72,6 +74,11 @@ func (f *fakeWedge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.beats = append(f.beats, hb)
 		json.NewEncoder(w).Encode(protocol.HeartbeatAnswer{Protocol: 1, Orders: f.orders, NextSeconds: 20})
 		f.orders = nil
+	case "/machines/agent/v1/report":
+		var rep protocol.Report
+		json.NewDecoder(r.Body).Decode(&rep)
+		f.reports = append(f.reports, rep)
+		w.Write([]byte(`{"protocol":1}`))
 	default:
 		http.NotFound(w, r)
 	}
@@ -244,21 +251,87 @@ func TestOfflineKeepsTryingAndSaysSo(t *testing.T) {
 	}
 }
 
-func TestOrdersAreCheckedButNotCarriedOut(t *testing.T) {
+// order signs one format 2 order for m-1, valid for five minutes.
+func (r *rig) order(id string, seq int64, action, args string) protocol.Signed {
+	now := time.Now().UTC()
+	body := fmt.Sprintf(`{"v":2,"id":%q,"seq":%d,"machine_id":"m-1","action":%q,"issued_at":%q,"expires_at":%q,"args":%s}`,
+		id, seq, action, now.Format("2006-01-02T15:04:05Z"), now.Add(5*time.Minute).Format("2006-01-02T15:04:05Z"), args)
+	return protocol.SignOrder(r.wedge.orderKey, []byte(body))
+}
+
+func (r *rig) reports() []string {
+	r.wedge.mu.Lock()
+	defer r.wedge.mu.Unlock()
+	var out []string
+	for _, rep := range r.wedge.reports {
+		out = append(out, rep.OrderID+":"+rep.State+":"+rep.Code)
+	}
+	return out
+}
+
+func TestOrdersAreCarriedOutOnceAndReported(t *testing.T) {
 	r := newRig(t)
 	r.wedge.set("approved")
-	now := time.Now().UTC()
-	order := `{"v":2,"id":"o-1","seq":1,"machine_id":"m-1","action":"recheck","issued_at":"` +
-		now.Format("2006-01-02T15:04:05Z") + `","expires_at":"` + now.Add(5*time.Minute).Format("2006-01-02T15:04:05Z") + `","args":{}}`
 	_, forger, _ := ed25519.GenerateKey(rand.Reader)
-	r.wedge.orders = []protocol.Signed{
-		protocol.SignOrder(r.wedge.orderKey, []byte(order)),
-		protocol.SignOrder(forger, []byte(order)),
-	}
+	recheck := r.order("o-1", 1, "recheck", "{}")
+	forged := protocol.SignOrder(forger, []byte(`{"v":2}`))
+	r.wedge.orders = []protocol.Signed{recheck, forged, r.order("o-2", 2, "adapter.delete", `{"name":"a"}`)}
 	r.run(1)
-	log := r.log.String()
-	if !strings.Contains(log, "not carried out by this version") || !strings.Contains(log, "bad_signature") {
-		t.Fatalf("log = %s", log)
+	// The same order again, as Wedge sends one whose report it did not get: done, not twice.
+	r.wedge.orders = []protocol.Signed{recheck}
+	r.run(1)
+	want := []string{"o-1:done:", "o-2:refused:not_in_this_version", "o-1:done:"}
+	if got := r.reports(); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("reports = %v", got)
+	}
+	if strings.Count(r.log.String(), "order carried out") != 1 || !strings.Contains(r.log.String(), "bad_signature") {
+		t.Fatalf("log = %s", r.log.String())
+	}
+}
+
+func TestAnOlderSeqIsRefusedAfterARestart(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.wedge.orders = []protocol.Signed{r.order("o-5", 5, "recheck", "{}")}
+	r.run(1)
+	// A new program over the same folder, as after a restart.
+	old := r.agent
+	r.agent = &Agent{Store: old.Store, Client: old.Client, Key: old.Key, Machine: old.Machine, Out: old.Out,
+		Log: old.Log, PolicyPath: old.PolicyPath, Read: old.Read}
+	r.wedge.orders = []protocol.Signed{r.order("o-4", 4, "recheck", "{}")}
+	r.run(1)
+	if got := r.reports(); len(got) != 1 || got[0] != "o-5:done:" {
+		t.Fatalf("reports = %v", got)
+	}
+	if !strings.Contains(r.log.String(), "old_seq") {
+		t.Fatalf("log = %s", r.log.String())
+	}
+}
+
+func TestALinkOutsideTheStorageListIsRefused(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.agent.Machine.Storage = protocol.Storage{{Host: "storage.googleapis.com", Name: "ligax-runs"}}
+	base := `{"base":{"repo_id":"o/m","revision":"` + strings.Repeat("a", 40) + `","files":[{"name":"m.safetensors","link":"https://storage.googleapis.com/elsewhere/m.safetensors","sha256":"` + strings.Repeat("1", 64) + `"}]}}`
+	r.wedge.orders = []protocol.Signed{r.order("o-1", 1, "prepare", base)}
+	r.run(1)
+	if len(r.reports()) != 0 || !strings.Contains(r.log.String(), "bad_link") {
+		t.Fatalf("reports = %v, log = %s", r.reports(), r.log.String())
+	}
+}
+
+func TestARemoveOrderDeletesTheKeyAndStops(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.wedge.orders = []protocol.Signed{r.order("o-1", 1, "remove", "{}")}
+	if err := r.run(3); !errors.Is(err, ErrRemoved) {
+		t.Fatalf("err = %v", err)
+	}
+	if r.agent.Store.HasKey() {
+		t.Fatal("the key is still there")
+	}
+	if got := r.reports(); len(got) != 1 || got[0] != "o-1:done:" {
+		t.Fatalf("reports = %v", got)
 	}
 }
 
