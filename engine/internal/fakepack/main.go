@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -68,10 +69,23 @@ func main() {
 			"adapter_formats": formats, "methods": []string{"lora"}, "resumable": kind == "train"})
 	case "selftest":
 		emit(map[string]any{"t": "progress", "progress": 50, "message": "checking"})
-		if kind == "train" {
-			emit(map[string]any{"t": "result", "proved": []string{"train"}, "train_up_to_b": 4, "run_up_to_b": nil, "first_word_ms": nil})
-		} else {
-			emit(map[string]any{"t": "result", "proved": []string{"run"}, "train_up_to_b": nil, "run_up_to_b": 14, "first_word_ms": 420})
+		size := 0.6
+		if bases, ok := req["bases"].([]any); ok && len(bases) > 0 {
+			if b, ok := bases[0].(map[string]any); ok {
+				size, _ = b["params_b"].(float64)
+			}
+		}
+		if fault == "guesses" {
+			size = 70 // a size it never tried
+		}
+		switch {
+		case fault == "always_fails":
+			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "other", "detail": "no reason"})
+			os.Exit(1)
+		case kind == "train":
+			emit(map[string]any{"t": "result", "proved": []string{"train"}, "train_up_to_b": size, "run_up_to_b": nil, "first_word_ms": nil})
+		default:
+			emit(map[string]any{"t": "result", "proved": []string{"run"}, "train_up_to_b": nil, "run_up_to_b": size, "first_word_ms": 420})
 		}
 	case "train":
 		train(req, stop)
@@ -85,12 +99,32 @@ func train(req map[string]any, stop chan struct{}) {
 	for k := range settings {
 		if k != "epochs" && k != "learning_rate" && fault != "accepts_unknown_setting" {
 			emit(map[string]any{"t": "error", "code": "bad_request", "message": "unknown setting " + k})
+			if fault == "error_exit0" {
+				os.Exit(0)
+			}
 			os.Exit(1)
 		}
 	}
-	if fault == "leaks_prompt" {
+	if fault == "leaks_prompt" || fault == "leaks_early" {
 		b, _ := os.ReadFile(req["dataset_path"].(string))
 		fmt.Fprintln(os.Stderr, "example:", string(b))
+		if fault == "leaks_early" { // then enough noise to push it out of any short tail
+			fmt.Fprintln(os.Stderr, strings.Repeat("loading weights ... ok\n", 2000))
+		}
+	}
+	if fault == "floods" {
+		for i := 0; i < 2000; i++ {
+			emit(map[string]any{"t": "metric", "step": 0, "loss": 1.0})
+		}
+	}
+	if fault == "long_line" {
+		fmt.Println(`{"v":1,"t":"metric","pad":"` + strings.Repeat("x", 5<<20) + `"}`)
+	}
+	if fault == "leaves_child" { // a worker that keeps our standard output open and outlives us
+		child := exec.Command("sleep", "30")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		_ = child.Start()
+		_ = os.WriteFile(filepath.Join(req["output_dir"].(string), "child.pid"), []byte(fmt.Sprint(child.Process.Pid)), 0o644)
 	}
 	out := req["output_dir"].(string)
 	start := 0

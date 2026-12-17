@@ -16,11 +16,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ligaxai/ligax-node/engine"
@@ -44,8 +46,13 @@ type Options struct {
 	Timeout time.Duration
 	// StopWithin is how fast a stop must end the pack. Default engine.StopGrace.
 	StopWithin time.Duration
-	// Port is where a server pack is asked to listen. Default 39411.
+	// Port is where a server pack is asked to listen. Default: a free one.
 	Port int
+	// MemoryCap is memory_cap_bytes in every request. Default 8 GiB.
+	MemoryCap int64
+	// AllowSelftestFailure passes an honest failed self-test (a machine with no GPU). Off by
+	// default: a pack that always says "failed" must not pass.
+	AllowSelftestFailure bool
 	// WorkDir holds datasets and outputs. Default a new temporary folder.
 	WorkDir string
 }
@@ -77,6 +84,17 @@ type checker struct {
 	canary string
 }
 
+func freePort() int {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 39411
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func (c *checker) maxParams() float64 { return c.o.Base.ParamsB }
+
 func (c *checker) pass(check string) { c.r = append(c.r, Finding{Check: check, OK: true}) }
 
 func (c *checker) fail(check, format string, a ...any) {
@@ -92,7 +110,10 @@ func Verify(ctx context.Context, o Options) Report {
 		o.StopWithin = engine.StopGrace
 	}
 	if o.Port == 0 {
-		o.Port = 39411
+		o.Port = freePort()
+	}
+	if o.MemoryCap == 0 {
+		o.MemoryCap = 8 << 30
 	}
 	if o.WorkDir == "" {
 		o.WorkDir, _ = os.MkdirTemp("", "ligax-conformance-")
@@ -123,6 +144,33 @@ type finished struct {
 	final  engine.Event
 	log    string
 	took   time.Duration
+	leaked bool
+	broke  []string
+}
+
+// leakWatch finds the canary anywhere in a stream, even split across two writes.
+type leakWatch struct {
+	mu     sync.Mutex
+	canary []byte
+	carry  map[string][]byte
+	found  bool
+}
+
+func (w *leakWatch) see(stream string, b []byte) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	buf := append(append([]byte(nil), w.carry[stream]...), b...)
+	if stream == "stdout" {
+		buf = append(buf, '\n') // stdout comes in whole lines
+	}
+	if bytes.Contains(buf, w.canary) {
+		w.found = true
+	}
+	keep := len(w.canary) - 1
+	if len(buf) < keep {
+		keep = len(buf)
+	}
+	w.carry[stream] = append([]byte(nil), buf[len(buf)-keep:]...)
 }
 
 // run starts a verb, optionally calls during(run, event) on each event, and waits for the end.
@@ -130,7 +178,10 @@ func (c *checker) run(ctx context.Context, verb string, req any, during func(*en
 	ctx, cancel := context.WithTimeout(ctx, c.o.Timeout)
 	defer cancel()
 	start := time.Now()
-	r, err := c.o.Pack.Start(ctx, verb, req)
+	watch := &leakWatch{canary: []byte(c.canary), carry: map[string][]byte{}}
+	pack := c.o.Pack
+	pack.Watch = watch.see
+	r, err := pack.Start(ctx, verb, req)
 	if err != nil {
 		return finished{}, err
 	}
@@ -141,20 +192,21 @@ func (c *checker) run(ctx context.Context, verb string, req any, during func(*en
 			during(r, e)
 		}
 	}
-	f.final, f.log, f.took = r.Final(), r.Log(), time.Since(start)
+	f.final, f.log, f.took, f.broke = r.Final(), r.Log(), time.Since(start), r.Broke()
+	watch.mu.Lock()
+	f.leaked = watch.found
+	watch.mu.Unlock()
 	return f, nil
 }
 
 // rules checks the event stream against SPEC rules 2 and 3, and that the canary never appears.
 func (c *checker) rules(check string, f finished) bool {
-	for _, e := range f.events {
-		if bytes.Contains(e.Raw, []byte(c.canary)) {
-			c.fail(check+": privacy", "an event holds training or chat text")
-			return false
-		}
+	if f.leaked {
+		c.fail(check+": privacy", "the pack's output or log holds training or chat text")
+		return false
 	}
-	if strings.Contains(f.log, c.canary) {
-		c.fail(check+": privacy", "the log holds training or chat text")
+	if len(f.broke) > 0 {
+		c.fail(check+": final event", "%s", strings.Join(f.broke, "; "))
 		return false
 	}
 	last := -1.0
@@ -211,7 +263,8 @@ func (c *checker) describe(ctx context.Context) (engine.Describe, bool) {
 }
 
 func (c *checker) selftest(ctx context.Context, d engine.Describe) {
-	f, err := c.run(ctx, "selftest", map[string]any{"v": 1, "bases": []Base{c.o.Base}, "agent_message_tokens": 3000}, nil)
+	f, err := c.run(ctx, "selftest", map[string]any{"v": 1, "bases": []Base{c.o.Base}, "agent_message_tokens": 3000,
+		"memory_cap_bytes": c.o.MemoryCap}, nil)
 	if err != nil {
 		c.fail("selftest", "could not start: %v", err)
 		return
@@ -222,6 +275,10 @@ func (c *checker) selftest(ctx context.Context, d engine.Describe) {
 	if f.final.T == engine.EvError {
 		if f.final.Code != "selftest_failed" || !engine.SelftestReasons[f.final.Reason] || len(f.final.Detail) > 200 {
 			c.fail("selftest", "a failed self-test needs code selftest_failed, a known reason and detail up to 200 characters")
+			return
+		}
+		if !c.o.AllowSelftestFailure {
+			c.fail("selftest", "the self-test failed (%s); set AllowSelftestFailure only on a machine that cannot pass", f.final.Reason)
 			return
 		}
 		c.pass("selftest (failed honestly: " + f.final.Reason + ")")
@@ -236,13 +293,20 @@ func (c *checker) selftest(ctx context.Context, d engine.Describe) {
 	for _, p := range res.Proved {
 		proved[p] = true
 	}
+	over := func(v *float64) bool { return v != nil && *v > c.maxParams()+1e-9 }
 	switch {
-	case d.Kind == engine.KindTrain && proved["train"] && (res.TrainUpToB == nil || *res.TrainUpToB <= 0):
+	case d.Kind == engine.KindTrain && (!proved["train"] || proved["run"]):
+		c.fail("selftest", "a trainer proves train, and only train")
+	case d.Kind == engine.KindServe && (!proved["run"] || proved["train"]):
+		c.fail("selftest", "a server proves run, and only run")
+	case proved["train"] && (res.TrainUpToB == nil || *res.TrainUpToB <= 0):
 		c.fail("selftest", "proved train but train_up_to_b is empty")
-	case d.Kind == engine.KindServe && proved["run"] && (res.FirstWordMS == nil || *res.FirstWordMS <= 0):
+	case proved["run"] && (res.RunUpToB == nil || *res.RunUpToB <= 0):
+		c.fail("selftest", "proved run but run_up_to_b is empty")
+	case proved["run"] && (res.FirstWordMS == nil || *res.FirstWordMS <= 0):
 		c.fail("selftest", "proved run but first_word_ms was not measured")
-	case !proved["train"] && !proved["run"]:
-		c.fail("selftest", "a passed self-test must prove train or run")
+	case over(res.TrainUpToB) || over(res.RunUpToB):
+		c.fail("selftest", "claims a larger base than the %.1fB it was given: proved, never guessed", c.maxParams())
 	default:
 		c.pass("selftest")
 	}
@@ -276,7 +340,7 @@ func (c *checker) trainReq(dataset, out string, settings map[string]any, resume 
 	}
 	return map[string]any{"v": 1, "job_id": "conformance", "attempt": 1, "base": c.o.Base, "method": "lora",
 		"settings": settings, "dataset_path": dataset, "held_out_path": nil, "output_dir": out,
-		"resume_from": resume, "a_field_from_the_future": true}
+		"resume_from": resume, "memory_cap_bytes": c.o.MemoryCap, "a_field_from_the_future": true}
 }
 
 func (c *checker) train(ctx context.Context, d engine.Describe, dataset string) {
@@ -320,6 +384,9 @@ func (c *checker) unknownSetting(ctx context.Context, dataset string) {
 	f, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-unknown"), s, nil), nil)
 	if err != nil {
 		c.fail("unknown setting refused", "could not start: %v", err)
+		return
+	}
+	if !c.rules("unknown setting refused", f) {
 		return
 	}
 	if f.final.T != engine.EvError || f.final.Code != engine.CodeBadInput {
@@ -395,13 +462,21 @@ func (c *checker) serve(ctx context.Context) {
 	var chatErr error
 	done := make(chan finished, 1)
 	go func() {
-		f, err := c.run(ctx, "serve", map[string]any{"v": 1, "base": c.o.Base, "adapters": []any{}, "port": c.o.Port},
+		f, err := c.run(ctx, "serve", map[string]any{"v": 1, "base": c.o.Base, "adapters": []any{}, "port": c.o.Port,
+			"memory_cap_bytes": c.o.MemoryCap},
 			func(r *engine.Run, e engine.Event) {
-				if e.T == engine.EvReady {
-					ready <- e.Port
-					chatErr = c.chat(ctx, e.Port)
-					r.Stop()
+				if e.T != engine.EvReady {
+					return
 				}
+				select {
+				case ready <- e.Port:
+				default:
+					return // ready twice: the first one counts
+				}
+				cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+				chatErr = c.chat(cctx, e.Port)
+				cancel()
+				r.Stop()
 			})
 		if err != nil {
 			c.fail("serve", "could not start: %v", err)

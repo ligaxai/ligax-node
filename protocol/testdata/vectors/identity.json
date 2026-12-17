@@ -2,16 +2,19 @@
   {
     "seed_hex": "147a8e9ea63c1fea04e4e6bd2dbd3084a768aef3f392f250ebd8b907c2cf36ec",
     "public_key": "5ReO5xJdi8wCIrrXIEyEFnuM8qEwBlQRJTK1yFhcTQw",
-    "match_code": "2KRZ-WNNK"
+    "match_salt": "4nFOVPhyXqtTXye9G7Fkuw",
+    "match_code": "IRMF-RVBB"
   },
   {
     "seed_hex": "b21779644c733a091fec8315a2e8a7e30f801bca8c274af73fac1539d548dc49",
     "public_key": "zOBmIrb0H94mCV82nNS0vugx6ASEUApA7DZSDiWDa1Q",
-    "match_code": "Y4T3-Y7TE"
+    "match_salt": "IoqvUbgIx9CpWQQC6nPaSg",
+    "match_code": "PILO-QWML"
   },
   {
     "seed_hex": "e08cfb8ae6af83bfb6eeaeacba65f7dd795794367214dd1a7120dcd50e1a45cd",
     "public_key": "QfzQII7dAdqWFVYQ0yHte8CMq4uajBSijltUoI2ZYzs",
-    "match_code": "6A5T-UAEF"
+    "match_salt": "fbZYp49C3y242sW8Nef_rw",
+    "match_code": "RNSW-4L2F"
   }
 ]

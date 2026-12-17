@@ -19,6 +19,9 @@ are Python, `serve-llamacpp` wraps a native server), and a pack that misbehaves 
 control lines (rule 4). Standard output is **JSON lines**: one event per line, each with `"v": 1` and a type `t`. Standard error is the pack's own log; the program
 keeps the last part of it for "what went wrong", so it must never hold a prompt, an answer or a training example.
 
+A pack is installed by the program as a whole, signed release (M8): its own runtime included (a native Python for
+the trainers), so there is no setup step and nothing to download at run time.
+
 Rules:
 
 1. Unknown fields in the request are ignored. Unknown event types are ignored by the program.
@@ -30,9 +33,15 @@ Rules:
    reaching its end (the program went away) also means stop, so a pack never outlives the program. `SIGTERM` means
    the same where it exists. The pack stops within **30 s**: a resumable trainer first saves and reports a
    `checkpoint`; then it ends with `error` `stopped`. After 30 s the program kills it.
-5. Paths in requests are local and already exist; the program downloads and checks files before it starts a pack.
+5. Write every line at once and in UTF-8: a Python pack runs unbuffered (`PYTHONUNBUFFERED=1`) with
+   `PYTHONIOENCODING=utf-8`, which the program sets. A pack gets only a short list of environment variables
+   (`PATH`, `HOME`, locale, temp folders, `CUDA_VISIBLE_DEVICES`), never the program's own tokens.
+6. **Everything a pack starts belongs to it.** The program starts each pack in its own process group (on Windows, a Job Object
+   with kill-on-close, from M3) and, when the pack ends or is killed, ends the whole group. A worker the pack started never outlives
+   it, so memory is always given back.
+7. Paths in requests are local and already exist; the program downloads and checks files before it starts a pack.
    A pack makes no network calls, except that a server answers on `127.0.0.1` only.
-6. The memory a pack may use is `memory_cap_bytes`. A trainer applies it inside its framework (on PyTorch,
+8. The memory a pack may use is `memory_cap_bytes`, sent in every `selftest`, `train` and `serve` request. A trainer applies it inside its framework (on PyTorch,
    `torch.cuda.set_per_process_memory_fraction`), so it fails with `out_of_memory` before the machine runs short.
    The program's own memory guard (R1.11) is the second line, not the first.
 
@@ -65,9 +74,10 @@ What the machine can do, **proved by doing it**, never guessed from the GPU's na
 ```
 
 - `proved` lists only what it did. A trainer proves `train`, a server proves `run`.
-- `train_up_to_b` / `run_up_to_b`: the largest base, in billions of parameters, it trained or ran in this test.
-  `null` when it did not.
+- `train_up_to_b` / `run_up_to_b`: the largest base, in billions of parameters, it trained or ran in this test,
+  so never more than the largest `params_b` it was given. Required for what it proved, `null` otherwise.
 - `first_word_ms`: time to the first word for a message of `agent_message_tokens` tokens, measured, servers only.
+  Whether that is quick enough for agents is Wedge's call (`quick_enough_for_agents`), not the pack's.
 - On failure: `{"t":"error","code":"selftest_failed","reason":"no_gpu","detail":"…"}` with `reason` one of
   `driver_too_old`, `no_gpu`, `low_memory`, `low_disk`, `no_network`, `other`; `detail` at most 200 characters.
 
@@ -101,7 +111,7 @@ Events:
  "dir":"/…"}],"port":9412,"memory_cap_bytes":…}
 ```
 
-The pack prints `{"v":1,"t":"ready","port":9412}` once it answers, then keeps running. It serves the OpenAI chat route
+`port` is free when it is sent. The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
 `POST /v1/chat/completions` (streaming, tool calls) on `127.0.0.1:<port>` and nothing the program does not need: no
 route that loads an adapter from a path a caller names. On stop it lets running answers finish, up to the 30 s.
 

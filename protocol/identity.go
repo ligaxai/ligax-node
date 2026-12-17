@@ -20,13 +20,21 @@ const Version = 1
 var B64 = base64.RawURLEncoding
 
 // MatchCode is the short code people compare on the screen and in the machine's terminal before they
-// approve it. It is made from the 32 raw public-key bytes, so another machine cannot show the same one.
-func MatchCode(pub ed25519.PublicKey) (string, error) {
+// approve it. It is made from the 32 raw public-key bytes and a salt Wedge sends only after the key
+// was committed in the join request, so nobody can search in advance for a key that shows a chosen
+// code (SPEC "Identity").
+func MatchCode(pub ed25519.PublicKey, salt []byte) (string, error) {
 	if len(pub) != ed25519.PublicKeySize {
 		return "", fmt.Errorf("public key is %d bytes, want %d", len(pub), ed25519.PublicKeySize)
 	}
-	sum := sha256.Sum256(pub)
-	s := base32.StdEncoding.EncodeToString(sum[:])[:8]
+	if len(salt) < 16 {
+		return "", errors.New("match salt must be at least 16 bytes")
+	}
+	h := sha256.New()
+	h.Write([]byte("ligax-node match v1\n"))
+	h.Write(salt)
+	h.Write(pub)
+	s := base32.StdEncoding.EncodeToString(h.Sum(nil))[:8]
 	return s[:4] + "-" + s[4:], nil
 }
 

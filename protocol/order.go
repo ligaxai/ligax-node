@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"reflect"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -29,8 +31,22 @@ type Order struct {
 	Args      any             `json:"-"`
 }
 
-// MaxOrderLife is the longest an order may be valid for.
-const MaxOrderLife = 10 * time.Minute
+// MaxOrderLife is the longest an order may be valid for, and MaxSkew how far ahead of this machine's
+// clock an order may say it was issued. A machine must remember the ids it carried out, across
+// restarts, until each one's expires_at: that is what stops a replay.
+const (
+	MaxOrderLife = 10 * time.Minute
+	MaxSkew      = 60 * time.Second
+)
+
+// Expect is what an order must match on this machine.
+type Expect struct {
+	MachineID string
+	Now       time.Time
+	// LinkHost says whether a link may point at a host. Every link in an order must be https to a
+	// host it allows (R5.2: downloads and uploads only from a fixed list of storage addresses).
+	LinkHost func(host string) bool
+}
 
 type Base struct {
 	RepoID   string `json:"repo_id"`
@@ -69,6 +85,7 @@ type AdapterLoad struct {
 	Base   Base   `json:"base"`
 	Format string `json:"format"`
 	Link   string `json:"link"`
+	SHA256 string `json:"sha256"`
 }
 
 type Update struct {
@@ -79,8 +96,9 @@ type Update struct {
 
 type Empty struct{}
 
-// Actions is the fixed list of what an order may ask. The program never runs a command it was sent.
-var Actions = map[string]func() any{
+// actions is the fixed list of what an order may ask. The program never runs a command it was sent.
+// Unexported so nothing linked into the program can add one.
+var actions = map[string]func() any{
 	"train.start":    func() any { return &TrainStart{} },
 	"train.stop":     func() any { return &TrainStop{} },
 	"model.start":    func() any { return &ModelName{} },
@@ -112,9 +130,9 @@ func SignOrder(key ed25519.PrivateKey, order []byte) Signed {
 
 // VerifyOrder checks a signed order for this machine and returns it with its args decoded. The bytes
 // that were signed are the bytes that are read: nothing is re-encoded before the check. Every field is
-// required, no other is allowed, and the same key twice is refused (two parsers could keep different
-// ones). Replays are the caller's to refuse, by id.
-func VerifyOrder(orderKey ed25519.PublicKey, s Signed, machineID string, now time.Time) (*Order, error) {
+// required, no other is allowed (names compared exactly), and the same key twice is refused (two
+// parsers could keep different ones). Replays are the caller's to refuse, by id, until expires_at.
+func VerifyOrder(orderKey ed25519.PublicKey, s Signed, want Expect) (*Order, error) {
 	raw, err := B64.DecodeString(s.Order)
 	if err != nil {
 		return nil, refuse("bad_encoding", "order is not base64url")
@@ -135,14 +153,18 @@ func VerifyOrder(orderKey ed25519.PublicKey, s Signed, machineID string, now tim
 		return nil, refuse("bad_version", "order version %d", o.V)
 	case o.ID == "":
 		return nil, refuse("bad_order", "empty id")
-	case o.MachineID != machineID:
+	case !utc(o.IssuedAt) || !utc(o.ExpiresAt):
+		return nil, refuse("bad_order", "times must be in UTC")
+	case o.MachineID != want.MachineID:
 		return nil, refuse("wrong_machine", "order is for another machine")
 	case !o.ExpiresAt.After(o.IssuedAt) || o.ExpiresAt.Sub(o.IssuedAt) > MaxOrderLife:
 		return nil, refuse("bad_order", "order life must be over 0 and at most %s", MaxOrderLife)
-	case !now.Before(o.ExpiresAt):
+	case o.IssuedAt.After(want.Now.Add(MaxSkew)):
+		return nil, refuse("not_yet", "order issued in the future")
+	case !want.Now.Before(o.ExpiresAt):
 		return nil, refuse("expired", "order expired at %s", o.ExpiresAt.Format(time.RFC3339))
 	}
-	newArgs, ok := Actions[o.Action]
+	newArgs, ok := actions[o.Action]
 	if !ok {
 		return nil, refuse("unknown_action", "action %q is not one this program carries out", o.Action)
 	}
@@ -150,8 +172,78 @@ func VerifyOrder(orderKey ed25519.PublicKey, s Signed, machineID string, now tim
 	if err := strictDecode(o.RawArgs, args); err != nil {
 		return nil, err
 	}
+	if err := checkValues(args, want.LinkHost); err != nil {
+		return nil, err
+	}
 	o.Args = args
 	return &o, nil
+}
+
+func utc(t time.Time) bool {
+	_, off := t.Zone()
+	return off == 0
+}
+
+var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// checkValues refuses values the types alone allow: empty names, attempts below 1, hashes that are
+// not SHA-256, and links that are not https to an allowed host.
+func checkValues(args any, linkHost func(string) bool) error {
+	link := func(field, u string) error {
+		p, err := url.Parse(u)
+		if err != nil || p.Scheme != "https" || p.Host == "" || p.User != nil {
+			return refuse("bad_link", "%s is not an https link", field)
+		}
+		if linkHost == nil || !linkHost(p.Hostname()) {
+			return refuse("bad_link", "%s points at a host this program does not use", field)
+		}
+		return nil
+	}
+	nonEmpty := func(field, v string) error {
+		if strings.TrimSpace(v) == "" {
+			return refuse("bad_order", "%s is empty", field)
+		}
+		return nil
+	}
+	sum := func(field, v string) error {
+		if !hex64.MatchString(v) {
+			return refuse("bad_order", "%s is not a lowercase SHA-256", field)
+		}
+		return nil
+	}
+	var errs []error
+	switch a := args.(type) {
+	case *TrainStart:
+		errs = append(errs, nonEmpty("job_id", a.JobID), nonEmpty("engine", a.Engine),
+			nonEmpty("base.repo_id", a.Base.RepoID), nonEmpty("base.revision", a.Base.Revision),
+			nonEmpty("method", a.Method), link("links.dataset", a.Links.Dataset),
+			link("links.events", a.Links.Events), link("links.uploads", a.Links.Uploads))
+		if a.Links.HeldOut != nil {
+			errs = append(errs, link("links.held_out", *a.Links.HeldOut))
+		}
+		if a.Attempt < 1 {
+			errs = append(errs, refuse("bad_order", "attempt must be 1 or more"))
+		}
+	case *TrainStop:
+		errs = append(errs, nonEmpty("job_id", a.JobID))
+		if a.Attempt < 1 {
+			errs = append(errs, refuse("bad_order", "attempt must be 1 or more"))
+		}
+	case *ModelName:
+		errs = append(errs, nonEmpty("name", a.Name))
+	case *AdapterLoad:
+		errs = append(errs, nonEmpty("name", a.Name), nonEmpty("format", a.Format),
+			nonEmpty("base.repo_id", a.Base.RepoID), nonEmpty("base.revision", a.Base.Revision),
+			link("link", a.Link), sum("sha256", a.SHA256))
+	case *Update:
+		errs = append(errs, nonEmpty("version", a.Version), link("link", a.Link), sum("sha256", a.SHA256))
+	}
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 // strictDecode refuses unknown fields, missing fields, wrong types and repeated keys, at every level
@@ -186,6 +278,20 @@ func allPresent(raw []byte, t reflect.Type, at string) error {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
 		return refuse("bad_order", "%s is not a JSON object", where(at))
+	}
+	// Go's decoder matches names regardless of case, so "Action" would fill `action`. Every key must
+	// be exactly one of the struct's names, byte for byte, or another parser could read the same
+	// bytes differently.
+	names := map[string]bool{}
+	for i := 0; i < t.NumField(); i++ {
+		if n, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ","); n != "" && n != "-" {
+			names[n] = true
+		}
+	}
+	for k := range m {
+		if !names[k] {
+			return refuse("bad_order", "unknown field %q", at+k)
+		}
 	}
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
