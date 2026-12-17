@@ -1,0 +1,108 @@
+package protocol
+
+import "encoding/json"
+
+// These are read loosely: an unknown field is ignored (SPEC "Rules" 2). Only orders are strict.
+
+type System struct {
+	OS           string `json:"os"`
+	Arch         string `json:"arch"`
+	GPU          string `json:"gpu,omitempty"`
+	SharedMemory *bool  `json:"shared_memory"`
+	IsLaptop     *bool  `json:"is_laptop"`
+}
+
+type JoinRequest struct {
+	Protocol  int    `json:"protocol"`
+	JoinCode  string `json:"join_code"`
+	PublicKey string `json:"public_key"`
+	Version   string `json:"version"`
+	Name      string `json:"name"`
+	System    System `json:"system"`
+}
+
+type JoinAnswer struct {
+	MachineID   string `json:"machine_id"`
+	MatchCode   string `json:"match_code"`
+	State       string `json:"state"`
+	OrderKey    string `json:"order_key"`
+	PollSeconds int    `json:"poll_seconds"`
+}
+
+type TokenRequest struct {
+	Protocol  int    `json:"protocol"`
+	MachineID string `json:"machine_id"`
+	At        string `json:"at"`
+	Nonce     string `json:"nonce"`
+	Signature string `json:"signature"`
+}
+
+type TokenAnswer struct {
+	AccessToken string   `json:"access_token"`
+	ExpiresIn   int      `json:"expires_in"`
+	Relays      []string `json:"relays"`
+}
+
+// MaxTokenSeconds is the longest an access token may last (R2.2).
+const MaxTokenSeconds = 3600
+
+type Running struct {
+	OrderID  string `json:"order_id"`
+	Attempt  int    `json:"attempt"`
+	State    string `json:"state"`
+	Progress int    `json:"progress"`
+}
+
+// Heartbeat's readings, models, bases and self_test keep the shapes of Wedge's machines contract
+// (wedge-machines-v1); they pass through this program as JSON.
+type Heartbeat struct {
+	Protocol int             `json:"protocol"`
+	Version  string          `json:"version"`
+	Readings json.RawMessage `json:"readings"`
+	Models   json.RawMessage `json:"models"`
+	Bases    json.RawMessage `json:"bases"`
+	SelfTest json.RawMessage `json:"self_test"`
+	Running  []Running       `json:"running"`
+}
+
+type HeartbeatAnswer struct {
+	Orders      []Signed `json:"orders"`
+	NextSeconds int      `json:"next_seconds"`
+}
+
+type ErrorBody struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// Error codes a machine acts on.
+const (
+	CodeJoinCodeInvalid   = "join_code_invalid"
+	CodeVersionTooOld     = "version_too_old"
+	CodeWaitingApproval   = "waiting_approval"
+	CodeRejected          = "rejected"
+	CodeRemoved           = "removed"
+	CodeAttemptSuperseded = "attempt_superseded"
+	CodeMachineOffline    = "machine_offline"
+	CodeRelayDraining     = "relay_draining"
+)
+
+// Frame is one message on a relay socket (SPEC "Chat relays").
+type Frame struct {
+	T    string          `json:"t"`
+	ID   string          `json:"id,omitempty"`
+	Data string          `json:"data,omitempty"`
+	Body json.RawMessage `json:"body,omitempty"`
+	Msg  string          `json:"msg,omitempty"`
+}
+
+const (
+	FrameHello     = "hello"
+	FrameChat      = "chat"
+	FrameChunk     = "chunk"
+	FrameEnd       = "end"
+	FrameError     = "error"
+	FrameReconnect = "reconnect"
+)

@@ -1,0 +1,469 @@
+// Package conformance checks an engine pack against engine/SPEC.md. Every pack must pass it before it
+// ships: ligax-node's own (train-torch, serve-vllm) and lane 2's (train-mlx, serve-llamacpp).
+//
+// Run it on a real pack:
+//
+//	LIGAX_PACK='["python3","-m","train_mlx"]' \
+//	LIGAX_PACK_BASE='{"repo_id":"Qwen/Qwen3-0.6B","revision":"…","path":"/models/qwen3-0.6b","params_b":0.6}' \
+//	go test ./engine/conformance -run TestPack -v -timeout 60m
+package conformance
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ligaxai/ligax-node/engine"
+)
+
+// Base is the base model the checks train or serve.
+type Base struct {
+	RepoID   string  `json:"repo_id"`
+	Revision string  `json:"revision"`
+	Path     string  `json:"path"`
+	ParamsB  float64 `json:"params_b"`
+}
+
+// Options says which pack to check and with what.
+type Options struct {
+	Pack engine.Pack
+	Base Base
+	// Settings is a training run's settings; a small run keeps the check short.
+	Settings map[string]any
+	// Timeout bounds each verb. Default 30 minutes.
+	Timeout time.Duration
+	// StopWithin is how fast a stop must end the pack. Default engine.StopGrace.
+	StopWithin time.Duration
+	// Port is where a server pack is asked to listen. Default 39411.
+	Port int
+	// WorkDir holds datasets and outputs. Default a new temporary folder.
+	WorkDir string
+}
+
+// Finding is one check's outcome.
+type Finding struct {
+	Check  string
+	OK     bool
+	Detail string
+}
+
+// Report is every check that ran.
+type Report []Finding
+
+// Failed lists the checks that did not pass.
+func (r Report) Failed() []Finding {
+	var out []Finding
+	for _, f := range r {
+		if !f.OK {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+type checker struct {
+	o      Options
+	r      Report
+	canary string
+}
+
+func (c *checker) pass(check string) { c.r = append(c.r, Finding{Check: check, OK: true}) }
+
+func (c *checker) fail(check, format string, a ...any) {
+	c.r = append(c.r, Finding{Check: check, Detail: fmt.Sprintf(format, a...)})
+}
+
+// Verify runs every check that applies to the pack's kind and returns what it found.
+func Verify(ctx context.Context, o Options) Report {
+	if o.Timeout <= 0 {
+		o.Timeout = 30 * time.Minute
+	}
+	if o.StopWithin <= 0 {
+		o.StopWithin = engine.StopGrace
+	}
+	if o.Port == 0 {
+		o.Port = 39411
+	}
+	if o.WorkDir == "" {
+		o.WorkDir, _ = os.MkdirTemp("", "ligax-conformance-")
+	}
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	c := &checker{o: o, canary: "LIGAX-CANARY-" + hex.EncodeToString(b)}
+
+	d, ok := c.describe(ctx)
+	if !ok {
+		return c.r
+	}
+	c.selftest(ctx, d)
+	switch d.Kind {
+	case engine.KindTrain:
+		dataset := c.dataset()
+		c.train(ctx, d, dataset)
+		c.unknownSetting(ctx, dataset)
+		c.stopAndResume(ctx, d, dataset)
+	case engine.KindServe:
+		c.serve(ctx)
+	}
+	return c.r
+}
+
+type finished struct {
+	events []engine.Event
+	final  engine.Event
+	log    string
+	took   time.Duration
+}
+
+// run starts a verb, optionally calls during(run, event) on each event, and waits for the end.
+func (c *checker) run(ctx context.Context, verb string, req any, during func(*engine.Run, engine.Event)) (finished, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.o.Timeout)
+	defer cancel()
+	start := time.Now()
+	r, err := c.o.Pack.Start(ctx, verb, req)
+	if err != nil {
+		return finished{}, err
+	}
+	var f finished
+	for e := range r.Events() {
+		f.events = append(f.events, e)
+		if during != nil {
+			during(r, e)
+		}
+	}
+	f.final, f.log, f.took = r.Final(), r.Log(), time.Since(start)
+	return f, nil
+}
+
+// rules checks the event stream against SPEC rules 2 and 3, and that the canary never appears.
+func (c *checker) rules(check string, f finished) bool {
+	for _, e := range f.events {
+		if bytes.Contains(e.Raw, []byte(c.canary)) {
+			c.fail(check+": privacy", "an event holds training or chat text")
+			return false
+		}
+	}
+	if strings.Contains(f.log, c.canary) {
+		c.fail(check+": privacy", "the log holds training or chat text")
+		return false
+	}
+	last := -1.0
+	for _, e := range f.events {
+		if e.Progress != nil {
+			if *e.Progress < 0 || *e.Progress > 100 || *e.Progress < last {
+				c.fail(check+": progress", "progress went from %v to %v", last, *e.Progress)
+				return false
+			}
+			last = *e.Progress
+		}
+	}
+	if f.final.T == engine.EvError && f.final.Code == engine.CodeCrashed {
+		c.fail(check+": final event", "the pack %s; log: %s", f.final.Message, lastLine(f.log))
+		return false
+	}
+	if f.final.T == engine.EvError && !engine.ErrorCodes[f.final.Code] {
+		c.fail(check+": error code", "unknown error code %q", f.final.Code)
+		return false
+	}
+	return true
+}
+
+func (c *checker) describe(ctx context.Context) (engine.Describe, bool) {
+	var d engine.Describe
+	// An unknown request field must be ignored (SPEC rule 1).
+	f, err := c.run(ctx, "describe", map[string]any{"v": 1, "a_field_from_the_future": true}, nil)
+	if err != nil {
+		c.fail("describe", "could not start: %v", err)
+		return d, false
+	}
+	if len(f.events) == 0 || f.events[0].T != engine.EvDescribe || f.events[0].Decode(&d) != nil {
+		c.fail("describe", "no describe event (final: %s %s)", f.final.T, f.final.Code)
+		return d, false
+	}
+	switch {
+	case d.Name == "" || d.Version == "":
+		c.fail("describe", "name and version are required")
+	case d.Kind != engine.KindTrain && d.Kind != engine.KindServe:
+		c.fail("describe", "kind %q is not train or serve", d.Kind)
+	case len(d.AdapterFormats) == 0:
+		c.fail("describe", "no adapter formats")
+	default:
+		for _, fm := range d.AdapterFormats {
+			if !engine.AdapterFormats[fm] {
+				c.fail("describe", "adapter format %q is not in SPEC", fm)
+				return d, false
+			}
+		}
+		c.pass("describe")
+		return d, true
+	}
+	return d, false
+}
+
+func (c *checker) selftest(ctx context.Context, d engine.Describe) {
+	f, err := c.run(ctx, "selftest", map[string]any{"v": 1, "bases": []Base{c.o.Base}, "agent_message_tokens": 3000}, nil)
+	if err != nil {
+		c.fail("selftest", "could not start: %v", err)
+		return
+	}
+	if !c.rules("selftest", f) {
+		return
+	}
+	if f.final.T == engine.EvError {
+		if f.final.Code != "selftest_failed" || !engine.SelftestReasons[f.final.Reason] || len(f.final.Detail) > 200 {
+			c.fail("selftest", "a failed self-test needs code selftest_failed, a known reason and detail up to 200 characters")
+			return
+		}
+		c.pass("selftest (failed honestly: " + f.final.Reason + ")")
+		return
+	}
+	var res engine.SelftestResult
+	if f.final.Decode(&res) != nil {
+		c.fail("selftest", "result is not readable")
+		return
+	}
+	proved := map[string]bool{}
+	for _, p := range res.Proved {
+		proved[p] = true
+	}
+	switch {
+	case d.Kind == engine.KindTrain && proved["train"] && (res.TrainUpToB == nil || *res.TrainUpToB <= 0):
+		c.fail("selftest", "proved train but train_up_to_b is empty")
+	case d.Kind == engine.KindServe && proved["run"] && (res.FirstWordMS == nil || *res.FirstWordMS <= 0):
+		c.fail("selftest", "proved run but first_word_ms was not measured")
+	case !proved["train"] && !proved["run"]:
+		c.fail("selftest", "a passed self-test must prove train or run")
+	default:
+		c.pass("selftest")
+	}
+}
+
+func (c *checker) dataset() string {
+	dir := filepath.Join(c.o.WorkDir, "data")
+	_ = os.MkdirAll(dir, 0o755)
+	var b strings.Builder
+	for i := 0; i < 16; i++ {
+		row := map[string]any{"messages": []map[string]string{
+			{"role": "user", "content": fmt.Sprintf("Question %d about %s?", i, c.canary)},
+			{"role": "assistant", "content": fmt.Sprintf("Answer %d.", i)},
+		}}
+		j, _ := json.Marshal(row)
+		b.Write(j)
+		b.WriteByte('\n')
+	}
+	p := filepath.Join(dir, "train.jsonl")
+	_ = os.WriteFile(p, []byte(b.String()), 0o644)
+	return p
+}
+
+func (c *checker) trainReq(dataset, out string, settings map[string]any, resume any) map[string]any {
+	_ = os.MkdirAll(out, 0o755)
+	if settings == nil {
+		settings = c.o.Settings
+	}
+	if settings == nil {
+		settings = map[string]any{}
+	}
+	return map[string]any{"v": 1, "job_id": "conformance", "attempt": 1, "base": c.o.Base, "method": "lora",
+		"settings": settings, "dataset_path": dataset, "held_out_path": nil, "output_dir": out,
+		"resume_from": resume, "a_field_from_the_future": true}
+}
+
+func (c *checker) train(ctx context.Context, d engine.Describe, dataset string) {
+	f, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-train"), nil, nil), nil)
+	if err != nil {
+		c.fail("train", "could not start: %v", err)
+		return
+	}
+	if !c.rules("train", f) {
+		return
+	}
+	if f.final.T != engine.EvResult {
+		c.fail("train", "ended with %s %s: %s", f.final.T, f.final.Code, f.final.Message)
+		return
+	}
+	var res struct {
+		Adapter engine.Adapter `json:"adapter"`
+	}
+	if f.final.Decode(&res) != nil || !contains(d.AdapterFormats, res.Adapter.Format) {
+		c.fail("train", "the adapter's format is missing or not one describe named")
+		return
+	}
+	for _, name := range res.Adapter.Files {
+		if _, err := os.Stat(filepath.Join(res.Adapter.Dir, name)); err != nil {
+			c.fail("train", "adapter file %s is missing", name)
+			return
+		}
+	}
+	if len(res.Adapter.Files) == 0 {
+		c.fail("train", "the adapter lists no files")
+		return
+	}
+	c.pass("train")
+}
+
+func (c *checker) unknownSetting(ctx context.Context, dataset string) {
+	s := map[string]any{"a_setting_nobody_knows": 1}
+	for k, v := range c.o.Settings {
+		s[k] = v
+	}
+	f, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-unknown"), s, nil), nil)
+	if err != nil {
+		c.fail("unknown setting refused", "could not start: %v", err)
+		return
+	}
+	if f.final.T != engine.EvError || f.final.Code != engine.CodeBadInput {
+		c.fail("unknown setting refused", "a setting the trainer does not know must end with bad_request, got %s %s", f.final.T, f.final.Code)
+		return
+	}
+	c.pass("unknown setting refused")
+}
+
+func (c *checker) stopAndResume(ctx context.Context, d engine.Describe, dataset string) {
+	var stoppedAt time.Time
+	f, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-stop"), nil, nil),
+		func(r *engine.Run, e engine.Event) {
+			if stoppedAt.IsZero() && e.T == engine.EvProgress && e.State == "training" {
+				stoppedAt = time.Now()
+				r.Stop()
+			}
+		})
+	ended := time.Now()
+	if err != nil {
+		c.fail("stop", "could not start: %v", err)
+		return
+	}
+	if stoppedAt.IsZero() {
+		c.fail("stop", "no training progress to stop on")
+		return
+	}
+	took := ended.Sub(stoppedAt)
+	if f.final.T != engine.EvError || f.final.Code != engine.CodeStopped {
+		c.fail("stop", "a stop must end with error stopped, got %s %s", f.final.T, f.final.Code)
+		return
+	}
+	if took > c.o.StopWithin {
+		c.fail("stop", "took %s to stop, more than %s", took, c.o.StopWithin)
+		return
+	}
+	c.pass("stop")
+	if !d.Resumable {
+		return
+	}
+	var ck struct {
+		Dir  string `json:"dir"`
+		Step int    `json:"step"`
+	}
+	for _, e := range f.events {
+		if e.T == engine.EvCheckpoint {
+			_ = e.Decode(&ck)
+		}
+	}
+	if ck.Dir == "" {
+		c.fail("resume", "a resumable trainer must report a checkpoint when stopped")
+		return
+	}
+	g, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-stop"), nil, ck.Dir), nil)
+	if err != nil || g.final.T != engine.EvResult {
+		c.fail("resume", "resuming did not finish: %s %s", g.final.T, g.final.Code)
+		return
+	}
+	for _, e := range g.events {
+		if e.Step != nil && e.T == engine.EvProgress && e.State == "training" {
+			if *e.Step <= ck.Step {
+				c.fail("resume", "resumed at step %d, the checkpoint was step %d", *e.Step, ck.Step)
+				return
+			}
+			break
+		}
+	}
+	c.pass("resume")
+}
+
+func (c *checker) serve(ctx context.Context) {
+	ready := make(chan int, 1)
+	var chatErr error
+	done := make(chan finished, 1)
+	go func() {
+		f, err := c.run(ctx, "serve", map[string]any{"v": 1, "base": c.o.Base, "adapters": []any{}, "port": c.o.Port},
+			func(r *engine.Run, e engine.Event) {
+				if e.T == engine.EvReady {
+					ready <- e.Port
+					chatErr = c.chat(ctx, e.Port)
+					r.Stop()
+				}
+			})
+		if err != nil {
+			c.fail("serve", "could not start: %v", err)
+		}
+		done <- f
+	}()
+	f := <-done
+	select {
+	case <-ready:
+	default:
+		c.fail("serve", "never said ready (final: %s %s)", f.final.T, f.final.Code)
+		return
+	}
+	if !c.rules("serve", f) {
+		return
+	}
+	if chatErr != nil {
+		c.fail("serve: chat", "%v", chatErr)
+		return
+	}
+	c.pass("serve")
+}
+
+func (c *checker) chat(ctx context.Context, port int) error {
+	body, _ := json.Marshal(map[string]any{"model": c.o.Base.RepoID, "stream": true, "max_tokens": 8,
+		"messages": []map[string]string{{"role": "user", "content": "Say hi. " + c.canary}}})
+	u := url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port), Path: "/v1/chat/completions"}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("chat answered %d", res.StatusCode)
+	}
+	sc := bufio.NewScanner(res.Body)
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), "data:") {
+			return nil
+		}
+	}
+	return fmt.Errorf("the chat streamed nothing")
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func lastLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
+		s = s[i+1:]
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}

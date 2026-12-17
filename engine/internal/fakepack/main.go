@@ -1,0 +1,151 @@
+// fakepack is a pack that follows engine/SPEC.md, for tests. FAKEPACK_KIND picks train or serve;
+// FAKEPACK_FAULT makes it break one rule, so the conformance tests can prove they catch it.
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var fault = os.Getenv("FAKEPACK_FAULT")
+
+func emit(v map[string]any) {
+	v["v"] = 1
+	b, _ := json.Marshal(v)
+	fmt.Println(string(b))
+}
+
+func main() {
+	kind := os.Getenv("FAKEPACK_KIND")
+	if kind == "" {
+		kind = "train"
+	}
+	verb := os.Args[len(os.Args)-1]
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 64<<10), 4<<20)
+	if !in.Scan() {
+		os.Exit(2)
+	}
+	var req map[string]any
+	_ = json.Unmarshal(in.Bytes(), &req)
+	stop := make(chan struct{})
+	go func() { // control lines, end of input, or SIGTERM: all mean stop
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM)
+		lines := make(chan struct{})
+		go func() {
+			for in.Scan() {
+				if strings.Contains(in.Text(), `"stop"`) {
+					break
+				}
+			}
+			close(lines)
+		}()
+		select {
+		case <-sig:
+		case <-lines:
+		}
+		if fault != "ignores_stop" {
+			close(stop)
+		}
+	}()
+	switch verb {
+	case "describe":
+		formats := []string{"peft-safetensors"}
+		if fault == "bad_format" {
+			formats = []string{"pickle"}
+		}
+		emit(map[string]any{"t": "describe", "name": "fake-" + kind, "kind": kind, "version": "0.0.1",
+			"adapter_formats": formats, "methods": []string{"lora"}, "resumable": kind == "train"})
+	case "selftest":
+		emit(map[string]any{"t": "progress", "progress": 50, "message": "checking"})
+		if kind == "train" {
+			emit(map[string]any{"t": "result", "proved": []string{"train"}, "train_up_to_b": 4, "run_up_to_b": nil, "first_word_ms": nil})
+		} else {
+			emit(map[string]any{"t": "result", "proved": []string{"run"}, "train_up_to_b": nil, "run_up_to_b": 14, "first_word_ms": 420})
+		}
+	case "train":
+		train(req, stop)
+	case "serve":
+		serve(req, stop)
+	}
+}
+
+func train(req map[string]any, stop chan struct{}) {
+	settings, _ := req["settings"].(map[string]any)
+	for k := range settings {
+		if k != "epochs" && k != "learning_rate" && fault != "accepts_unknown_setting" {
+			emit(map[string]any{"t": "error", "code": "bad_request", "message": "unknown setting " + k})
+			os.Exit(1)
+		}
+	}
+	if fault == "leaks_prompt" {
+		b, _ := os.ReadFile(req["dataset_path"].(string))
+		fmt.Fprintln(os.Stderr, "example:", string(b))
+	}
+	out := req["output_dir"].(string)
+	start := 0
+	if from, ok := req["resume_from"].(string); ok && from != "" {
+		b, _ := os.ReadFile(filepath.Join(from, "step"))
+		fmt.Sscan(string(b), &start)
+	}
+	total := 10
+	for step := start + 1; step <= total; step++ {
+		select {
+		case <-stop:
+			ck := filepath.Join(out, "checkpoint")
+			_ = os.MkdirAll(ck, 0o755)
+			_ = os.WriteFile(filepath.Join(ck, "step"), []byte(fmt.Sprint(step-1)), 0o644)
+			emit(map[string]any{"t": "checkpoint", "dir": ck, "step": step - 1})
+			emit(map[string]any{"t": "error", "code": "stopped", "message": "stopped on request"})
+			os.Exit(1)
+		case <-time.After(150 * time.Millisecond):
+		}
+		p := 10 + step*8
+		if fault == "progress_down" && step == 5 {
+			p = 1
+		}
+		emit(map[string]any{"t": "progress", "state": "training", "progress": p, "step": step, "total_steps": total})
+		emit(map[string]any{"t": "metric", "step": step, "loss": 2.0 / float64(step)})
+	}
+	if fault == "no_final" {
+		os.Exit(0)
+	}
+	dir := filepath.Join(out, "adapter")
+	_ = os.MkdirAll(dir, 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "adapter_model.safetensors"), []byte("x"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "adapter_config.json"), []byte("{}"), 0o644)
+	emit(map[string]any{"t": "result", "adapter": map[string]any{"format": "peft-safetensors", "dir": dir,
+		"files": []string{"adapter_model.safetensors", "adapter_config.json"}}, "train_loss": 0.2, "tokens_seen": 1000})
+}
+
+func serve(req map[string]any, stop chan struct{}) {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%v", req["port"]))
+	if err != nil {
+		emit(map[string]any{"t": "error", "code": "failed", "message": "port taken"})
+		os.Exit(1)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		if fault == "leaks_prompt" {
+			var b map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			fmt.Fprintln(os.Stderr, "chat:", b)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	go http.Serve(ln, mux)
+	emit(map[string]any{"t": "ready", "port": req["port"]})
+	<-stop
+	os.Exit(0)
+}
