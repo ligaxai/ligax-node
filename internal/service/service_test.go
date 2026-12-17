@@ -1,8 +1,11 @@
+//go:build linux
+
 package service
 
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -43,6 +46,9 @@ func TestInstallWritesTheUnitAndStartsIt(t *testing.T) {
 }
 
 func TestASystemServiceRunsARootOwnedCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("systemd units are Linux only; Windows paths and file modes do not apply")
+	}
 	src := filepath.Join(t.TempDir(), "ligax-node")
 	os.WriteFile(src, []byte("program"), 0o777)
 	s := &Service{System: true, Exe: src, StateDir: "/var/lib/ligax-node", UnitDir: t.TempDir(),
