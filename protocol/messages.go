@@ -6,6 +6,7 @@ import "encoding/json"
 
 type System struct {
 	OS           string `json:"os"`
+	OSName       string `json:"os_name"` // what a person reads: "Ubuntu 24.04", "macOS 15.2", "Windows 11"
 	Arch         string `json:"arch"`
 	GPU          string `json:"gpu,omitempty"`
 	SharedMemory *bool  `json:"shared_memory"`

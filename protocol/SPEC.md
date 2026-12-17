@@ -43,8 +43,8 @@ Every connection is opened **by the machine**. A machine never listens on a publ
 
 ```json
 {"protocol": 1, "join_code": "…", "public_key": "<base64url, 32 bytes>", "version": "0.1.0",
- "name": "workstation-7", "system": {"os": "linux", "arch": "arm64", "gpu": "…", "shared_memory": true,
- "is_laptop": false}}
+ "name": "workstation-7", "system": {"os": "linux", "os_name": "Ubuntu 24.04", "arch": "arm64", "gpu": "…",
+ "shared_memory": true, "is_laptop": false}}
 ```
 
 `201` → `{"protocol": 1, "machine_id": "…", "match_salt": "<base64url>", "match_code": "ABCD-EFGH",
@@ -171,7 +171,12 @@ The machine keeps a WebSocket to **each** relay in `relays`, at `GET {relay}/v1/
 
 - A chat's answer goes back to the **same relay instance** the chat came from, on the newest socket to it. Chunks
   may move to a newer socket mid-answer; the relay matches them by `id`.
-- Sockets are renewed before the relay's 60-minute limit, the new one opened before the old one is closed.
+- Sockets are renewed every **10 minutes**, the new one opened before the old one is closed. The relay's host may
+  replace an instance at any time and run old and new side by side; a chat reaching the one without the machine's
+  socket is refused at once. Renewing often keeps that window short.
+- **The caller tries the other relay** when one refuses a chat before any words (`503`, `machine_offline` or
+  `relay_draining`): it is safe, as nothing was answered. Only when both refuse is the machine offline. Seen in the
+  P0 trial: one chat in 62 reached a freshly started instance.
 - A relay answers a caller with `503 {"error": {"code": "machine_offline" | "relay_draining", "message": "…",
   "retry": false}}` at once. `retry: false` is the point: the engine would otherwise retry three times with waits.
 - A chat that cannot be answered in full ends with an SSE `event: error`, never with words missing:
