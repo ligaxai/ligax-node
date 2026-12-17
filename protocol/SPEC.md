@@ -221,8 +221,13 @@ out would expire before a real run ends.
 
 `POST {wedge}/machines/agent/v1/uploads`, with the access token:
 `{"protocol": 1, "job_id", "attempt", "files": [{"name", "size", "sha256"}]}` →
-`200 {"protocol": 1, "links": [{"name", "link"}], "expires_at"}`, one link per file, for a `PUT` of exactly
-that file with `Content-Type: application/octet-stream` (the link is signed for that type). `409 attempt_superseded` as for reports; `422 invalid` for a file the format does not have or one over
+`200 {"protocol": 1, "links": [{"name", "link", "headers"}], "expires_at"}`, one link per file, for a `PUT` of
+exactly that file with `Content-Type: application/octet-stream` and every header in `headers`, sent exactly as
+given: the link is signed for them, and storage refuses an upload without them. They make each file writable
+once (`x-goog-if-generation-match: 0`), so nothing stored can be replaced before or after Wedge checks it, and cap
+its length (`x-goog-content-length-range`). Each attempt uploads into its own folder, so a machine whose attempt
+was replaced cannot touch the next one's files. A file stored once cannot be sent again: a failed check fails the
+run. `409 attempt_superseded` as for reports; `422 invalid` for a file the format does not have or one over
 its size limit.
 
 The program checks every link in the answer against the same bucket list as order links (`bad_link`): the answer
