@@ -1,0 +1,221 @@
+// Package state is what the program keeps on its own disk: its key, the machine it joined as, the
+// local pause, and its last status. Everything is readable by the program's own user only.
+package state
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"time"
+)
+
+const (
+	keyFile     = "machine.key"
+	machineFile = "machine.json"
+	pausedFile  = "paused"
+	statusFile  = "status.json"
+	LogFile     = "ligax-node.log"
+)
+
+// Dir is the program's folder. One program per user: a service installed as root keeps its state
+// in /var/lib, a user's in their own state folder.
+func Dir() (string, error) {
+	if d := os.Getenv("LIGAX_NODE_STATE"); d != "" {
+		return d, nil
+	}
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		return "/var/lib/ligax-node", nil
+	}
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "ligax-node"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(home, "Library", "Application Support", "ligax-node"), nil
+	}
+	return filepath.Join(home, ".local", "state", "ligax-node"), nil
+}
+
+// Machine is what Wedge said when this machine joined.
+type Machine struct {
+	Wedge     string    `json:"wedge"`
+	MachineID string    `json:"machine_id"`
+	MatchSalt string    `json:"match_salt"`
+	OrderKey  string    `json:"order_key"` // pinned at join; no other key is ever trusted (SPEC "Joining")
+	JoinedAt  time.Time `json:"joined_at"`
+	// PollSeconds is how often to ask while waiting for approval, as Wedge said at join.
+	PollSeconds int `json:"poll_seconds,omitempty"`
+}
+
+// Status is the run loop's last word, for `ligax-node status`.
+type Status struct {
+	State      string    `json:"state"` // waiting_approval, online, offline, removed
+	At         time.Time `json:"at"`
+	LastError  string    `json:"last_error,omitempty"`
+	MatchCode  string    `json:"match_code,omitempty"`
+	LastBeatAt time.Time `json:"last_beat_at,omitempty"`
+}
+
+type Store struct{ Dir string }
+
+func Open(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	// A folder made earlier with wider rights is narrowed: the key lives here.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	return &Store{Dir: dir}, nil
+}
+
+func (s *Store) path(name string) string { return filepath.Join(s.Dir, name) }
+
+// Key returns the machine's key, making one on first use. Only the private seed is stored.
+func (s *Store) Key() (ed25519.PrivateKey, error) {
+	b, err := os.ReadFile(s.path(keyFile))
+	if err == nil {
+		if len(b) != ed25519.SeedSize {
+			return nil, errors.New("the machine key file is damaged; run `ligax-node leave` and join again")
+		}
+		return ed25519.NewKeyFromSeed(b), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		return nil, err
+	}
+	if err := writeFile(s.path(keyFile), seed); err != nil {
+		return nil, err
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+// LoadKey reads the key and never makes one: for a machine that has joined, a missing key is a
+// fault to report, not a reason to start again with a key Wedge has never seen.
+func (s *Store) LoadKey() (ed25519.PrivateKey, error) {
+	b, err := os.ReadFile(s.path(keyFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("this machine's key is missing; run `ligax-node leave` and join again")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(b) != ed25519.SeedSize {
+		return nil, errors.New("the machine key file is damaged; run `ligax-node leave` and join again")
+	}
+	return ed25519.NewKeyFromSeed(b), nil
+}
+
+// DropKey deletes a key made for a join that did not finish, so the next try starts clean.
+func (s *Store) DropKey() error {
+	if err := os.Remove(s.path(keyFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// HasKey says whether a key exists, without making one.
+func (s *Store) HasKey() bool {
+	_, err := os.Stat(s.path(keyFile))
+	return err == nil
+}
+
+func (s *Store) Machine() (*Machine, error) {
+	var m Machine
+	if err := s.readJSON(machineFile, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (s *Store) SaveMachine(m Machine) error { return s.writeJSON(machineFile, m) }
+
+func (s *Store) Paused() bool {
+	_, err := os.Stat(s.path(pausedFile))
+	return err == nil
+}
+
+func (s *Store) SetPaused(on bool) error {
+	if on {
+		return writeFile(s.path(pausedFile), []byte("paused\n"))
+	}
+	if err := os.Remove(s.path(pausedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) Status() (*Status, error) {
+	var st Status
+	if err := s.readJSON(statusFile, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+func (s *Store) SaveStatus(st Status) error { return s.writeJSON(statusFile, st) }
+
+// Forget deletes the key and everything Wedge told this machine: after it, the machine can only
+// join again with a new code. Used on `leave`, and when Wedge says the machine was removed.
+func (s *Store) Forget() error {
+	var first error
+	// The machine first: a crash part way leaves a key with no machine (join again works), never a
+	// machine with no key (every proof would fail).
+	for _, name := range []string{machineFile, keyFile, pausedFile, statusFile} {
+		if err := os.Remove(s.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+func (s *Store) readJSON(name string, v any) error {
+	b, err := os.ReadFile(s.path(name))
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, v); err != nil {
+		return fmt.Errorf("%s is damaged: %w", name, err)
+	}
+	return nil
+}
+
+func (s *Store) writeJSON(name string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFile(s.path(name), append(b, '\n'))
+}
+
+// writeFile writes whole or not at all: a crash mid-write never leaves half a key.
+func writeFile(path string, b []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}

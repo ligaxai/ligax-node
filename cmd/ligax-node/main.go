@@ -1,0 +1,514 @@
+// ligax-node lets this machine train and serve models for LigaX. Set-up asks for one thing, the join
+// code; everything else is detected or comes from LigaX (R1.6).
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/ligaxai/ligax-node/internal/agent"
+	"github.com/ligaxai/ligax-node/internal/check"
+	"github.com/ligaxai/ligax-node/internal/host"
+	"github.com/ligaxai/ligax-node/internal/policy"
+	"github.com/ligaxai/ligax-node/internal/service"
+	"github.com/ligaxai/ligax-node/internal/state"
+	"github.com/ligaxai/ligax-node/internal/wedge"
+	"github.com/ligaxai/ligax-node/protocol"
+)
+
+// Set by release builds: -ldflags "-X main.version=… -X main.defaultWedge=https://…".
+var (
+	version      = "dev"
+	defaultWedge = ""
+)
+
+const usage = `ligax-node lets this machine train and serve models for LigaX.
+
+  ligax-node join <code>   join LigaX with a code from the LigaX screen, and start
+  ligax-node check         what stands in the way, one line per problem with its fix
+  ligax-node status        whether this machine is waiting, online or offline
+  ligax-node pause         stop taking new work here (running work finishes)
+  ligax-node resume        take work again
+  ligax-node logs          the program's recent log
+  ligax-node leave         stop, and delete this machine's key
+  ligax-node uninstall     leave, and remove the service and the program's folder
+  ligax-node version
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	var err error
+	switch cmd {
+	case "join":
+		err = join(args)
+	case "run":
+		err = run()
+	case "check":
+		err = checkCmd(args)
+	case "status":
+		err = status()
+	case "pause", "resume":
+		err = pause(cmd == "pause")
+	case "logs":
+		err = logs()
+	case "leave":
+		err = leave(false)
+	case "uninstall":
+		err = leave(true)
+	case "version", "--version":
+		fmt.Println("ligax-node", version)
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+	default:
+		fmt.Fprintf(os.Stderr, "ligax-node: %q is not a command\n\n%s", cmd, usage)
+		os.Exit(2)
+	}
+	if errors.Is(err, agent.ErrRemoved) {
+		os.Exit(service.ExitRemoved)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ligax-node:", err)
+		os.Exit(1)
+	}
+}
+
+// open finds the program's folder for `cmd`. A machine joined with sudo keeps its state where only
+// root can write; run as anyone else, a command would act on an empty folder of its own and say it
+// worked, so it is refused with the way to run it.
+func open(cmd string) (*state.Store, error) {
+	dir, err := state.Dir()
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 && os.Getenv("LIGAX_NODE_STATE") == "" {
+		_, mine := os.Stat(filepath.Join(dir, "machine.json"))
+		_, root := os.Stat(filepath.Join(service.SystemState, "machine.json"))
+		_, unit := os.Stat(service.SystemUnit)
+		if mine != nil && (root == nil || unit == nil) {
+			return nil, fmt.Errorf("this machine's service runs as root: run `sudo ligax-node %s`", cmd)
+		}
+	}
+	return state.Open(dir)
+}
+
+func join(args []string) error {
+	fs := flag.NewFlagSet("join", flag.ContinueOnError)
+	base := fs.String("wedge", defaultWedge, "LigaX's address (for testing)")
+	name := fs.String("name", "", "the name LigaX shows (default: the host name)")
+	noService := fs.Bool("no-service", false, "do not install a service; start `ligax-node run` yourself")
+	code, rest := "", args
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		code, rest = rest[0], rest[1:]
+	}
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	if code == "" && fs.NArg() == 1 {
+		code = fs.Arg(0)
+	}
+	if code == "" {
+		// Asked for, not taken from the command line, when not given: it stays out of shell history.
+		fmt.Print("Join code: ")
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		code = strings.TrimSpace(line)
+	}
+	if code == "" || *base == "" {
+		return errors.New("usage: ligax-node join <code> (and --wedge <address> on a build without one)")
+	}
+	store, err := open("join")
+	if err != nil {
+		return err
+	}
+	if _, err := store.Machine(); err == nil {
+		return errors.New("this machine has joined already; run `ligax-node leave` first to join again")
+	}
+	client, err := wedge.New(*base, version)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	problems := check.Run(ctx, checkEnv(store.Dir, client.Base))
+	for _, p := range problems {
+		fmt.Println("-", p)
+	}
+	if check.Stops(problems) {
+		return errors.New("fix the problems above, then join again")
+	}
+
+	fresh := !store.HasKey()
+	key, err := store.Key()
+	if err != nil {
+		return err
+	}
+	joined := false
+	defer func() {
+		// A join that did not finish leaves no key behind: if Wedge kept it (an answer lost on the
+		// way), the next try with a new code and a new key is not refused as already joined.
+		if !joined && fresh {
+			store.DropKey()
+		}
+	}()
+	if *name == "" {
+		*name, _ = os.Hostname()
+	}
+	pub := key.Public().(ed25519.PublicKey)
+	answer, err := client.Join(ctx, protocol.JoinRequest{
+		JoinCode: code, PublicKey: protocol.B64.EncodeToString(pub), Name: *name, System: host.System(ctx),
+	})
+	switch wedge.Code(err) {
+	case protocol.CodeJoinCodeInvalid:
+		return errors.New("that join code is wrong, used or older than an hour; make a new one on the LigaX screen")
+	case protocol.CodeVersionTooOld:
+		return errors.New("this version is too old to join; install the latest ligax-node")
+	case protocol.CodeAlreadyJoined:
+		return errors.New("LigaX already has this machine's key from an earlier try; run `ligax-node leave`, then join with a new code")
+	}
+	if err != nil {
+		return err
+	}
+	salt, err := protocol.B64.DecodeString(answer.MatchSalt)
+	if err != nil {
+		return errors.New("LigaX's answer held a damaged match salt")
+	}
+	match, err := protocol.MatchCode(pub, salt)
+	if err != nil {
+		return err
+	}
+	if _, err := protocol.ParsePublicKey(answer.OrderKey); err != nil {
+		return errors.New("LigaX's answer held a damaged order key")
+	}
+	if err := store.SaveMachine(state.Machine{Wedge: client.Base, MachineID: answer.MachineID,
+		MatchSalt: answer.MatchSalt, OrderKey: answer.OrderKey, JoinedAt: time.Now().UTC(),
+		PollSeconds: answer.PollSeconds}); err != nil {
+		return err
+	}
+	joined = true
+	store.SaveStatus(state.Status{State: "waiting_approval", At: time.Now().UTC(), MatchCode: match})
+	fmt.Printf("\nJoined. Waiting for approval.\nThe person approving should see this code on the LigaX screen: %s\n"+
+		"If the code there is different, they should reject this machine.\n\n", match)
+
+	if *noService {
+		fmt.Println("Start it with: ligax-node run")
+		return nil
+	}
+	svc, err := service.Default(store.Dir)
+	if errors.Is(err, service.ErrUnsupported) {
+		fmt.Println("Start it with: ligax-node run")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := svc.Install(); err != nil {
+		return fmt.Errorf("joined, but the service did not start (%w); start it with `ligax-node run`", err)
+	}
+	if !svc.System {
+		fmt.Println("Started as this user's service. It runs while this user is logged in, unless an administrator",
+			"runs `loginctl enable-linger "+os.Getenv("USER")+"`.")
+	} else {
+		fmt.Println("Started as a system service. `ligax-node status` shows when it is approved.")
+	}
+	return nil
+}
+
+func run() error {
+	store, err := open("run")
+	if err != nil {
+		return err
+	}
+	m, err := store.Machine()
+	if errors.Is(err, os.ErrNotExist) {
+		// Exits as removed, so a service left enabled after a removal does not restart forever.
+		fmt.Fprintln(os.Stderr, "ligax-node: this machine has not joined; run `ligax-node join <code>`")
+		return agent.ErrRemoved
+	}
+	if err != nil {
+		return err
+	}
+	key, err := store.LoadKey()
+	if err != nil {
+		// Nothing a restart can mend: stop as removed, so the service does not loop.
+		fmt.Fprintln(os.Stderr, "ligax-node:", err)
+		return agent.ErrRemoved
+	}
+	client, err := wedge.New(m.Wedge, version)
+	if err != nil {
+		return err
+	}
+	logFile := &rotating{path: filepath.Join(store.Dir, state.LogFile)}
+	defer logFile.Close()
+	log := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logFile), nil))
+	log.Info("started", "version", version, "machine_id", m.MachineID)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
+		PolicyPath: policy.Path()}
+	err = a.Run(ctx)
+	if ctx.Err() != nil {
+		log.Info("stopped")
+		return nil
+	}
+	return err
+}
+
+// maxLog keeps one old log beside the current one, so the folder never grows without end.
+const maxLog = 10 << 20
+
+// rotating is the log file. Past maxLog it becomes .1 (replacing the older one) and a new file
+// starts, checked as it writes, so a service that runs for months stays within two files.
+type rotating struct {
+	mu   sync.Mutex
+	path string
+	f    *os.File
+	size int64
+}
+
+func (r *rotating) Write(b []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.f != nil && r.size+int64(len(b)) > maxLog {
+		r.f.Close()
+		r.f = nil
+		os.Rename(r.path, r.path+".1")
+	}
+	if r.f == nil {
+		f, err := os.OpenFile(r.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return 0, err
+		}
+		r.f, r.size = f, fi.Size()
+	}
+	n, err := r.f.Write(b)
+	r.size += int64(n)
+	return n, err
+}
+
+func (r *rotating) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.f == nil {
+		return nil
+	}
+	return r.f.Close()
+}
+
+func checkEnv(dir, base string) check.Env {
+	e := check.Env{GOOS: runtime.GOOS, StateDir: dir, PolicyPath: policy.Path(), LookPath: exec.LookPath,
+		Exists: func(p string) bool { _, err := os.Stat(p); return err == nil }}
+	if total, _, ok := host.Meminfo(); ok {
+		e.Memory = total
+	}
+	e.DiskFree = host.Read(context.Background(), dir).DiskFree
+	if base != "" {
+		e.Reach = func(ctx context.Context) error {
+			// Any answer at all, even "not found", proves the address and its certificate.
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/machines/agent/v1/join", nil)
+			if err != nil {
+				return err
+			}
+			res, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+			if err != nil {
+				return err
+			}
+			res.Body.Close()
+			return nil
+		}
+	}
+	return e
+}
+
+func checkCmd(args []string) error {
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	base := fs.String("wedge", defaultWedge, "LigaX's address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	dir, err := state.Dir()
+	if err != nil {
+		return err
+	}
+	if *base != "" {
+		if _, err := wedge.New(*base, version); err != nil {
+			return err
+		}
+	}
+	problems := check.Run(context.Background(), checkEnv(dir, strings.TrimRight(*base, "/")))
+	if len(problems) == 0 {
+		fmt.Println("No problems found.")
+		return nil
+	}
+	for _, p := range problems {
+		fmt.Println("-", p)
+	}
+	if check.Stops(problems) {
+		return errors.New("this machine cannot join until the problems above are fixed")
+	}
+	return nil
+}
+
+func status() error {
+	store, err := open("status")
+	if err != nil {
+		return err
+	}
+	m, err := store.Machine()
+	if errors.Is(err, os.ErrNotExist) {
+		if st, err := store.Status(); err == nil && st.State == "removed" {
+			fmt.Println("Removed from LigaX, and this machine's key was deleted. Join again with a new code to add it back.")
+			return nil
+		}
+		fmt.Println("Not joined. Run `ligax-node join <code>`.")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	st, err := store.Status()
+	if err != nil {
+		st = &state.Status{State: "not started"}
+	}
+	words := map[string]string{"waiting_approval": "Waiting for approval", "online": "Online",
+		"offline": "Offline: LigaX cannot be reached", "removed": "Removed from LigaX"}
+	say := words[st.State]
+	if say == "" {
+		say = "Not started: run `ligax-node run`, or join again to install the service"
+	}
+	fmt.Println(say)
+	if st.MatchCode != "" {
+		fmt.Println("Match code:", st.MatchCode)
+	}
+	fmt.Println("Machine:", m.MachineID)
+	if !st.LastBeatAt.IsZero() {
+		fmt.Println("Last heard by LigaX:", st.LastBeatAt.Local().Format(time.RFC1123))
+	}
+	if st.LastError != "" {
+		fmt.Println("Last problem:", st.LastError)
+	}
+	if store.Paused() {
+		fmt.Println("Paused on this machine: no new work is taken. `ligax-node resume` takes work again.")
+	}
+	if lim, err := policy.Load(policy.Path()); err != nil {
+		fmt.Println("Policy file:", err, "— LigaX is allowed nothing until it is fixed.")
+	} else if lim != nil {
+		fmt.Printf("Limited by this machine's policy: no training %t, no chat %t", lim.NoTraining, lim.NoChat)
+		if lim.MemoryCap > 0 {
+			fmt.Printf(", memory cap %.1f GiB", float64(lim.MemoryCap)/(1<<30))
+		}
+		fmt.Println()
+	}
+	return nil
+}
+
+func pause(on bool) error {
+	cmd := "resume"
+	if on {
+		cmd = "pause"
+	}
+	store, err := open(cmd)
+	if err != nil {
+		return err
+	}
+	if _, err := store.Machine(); err != nil {
+		return errors.New("this machine has not joined, so there is nothing to " + cmd)
+	}
+	if err := store.SetPaused(on); err != nil {
+		return err
+	}
+	if on {
+		fmt.Println("Paused. Work already running finishes; no new work is taken. LigaX shows this machine as paused.")
+	} else {
+		fmt.Println("Resumed. This machine takes work again.")
+	}
+	return nil
+}
+
+func logs() error {
+	store, err := open("logs")
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(filepath.Join(store.Dir, state.LogFile))
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Println("No log yet.")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// The last 200 lines; the file is at most maxLog.
+	var lines []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		if lines = append(lines, sc.Text()); len(lines) > 200 {
+			lines = lines[1:]
+		}
+	}
+	fmt.Println(strings.Join(lines, "\n"))
+	return sc.Err()
+}
+
+func leave(uninstall bool) error {
+	cmd := "leave"
+	if uninstall {
+		cmd = "uninstall"
+	}
+	store, err := open(cmd)
+	if err != nil {
+		return err
+	}
+	if svc, err := service.Default(store.Dir); err == nil {
+		if err := svc.Uninstall(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, service.ErrUnsupported) {
+		return err
+	}
+	if err := store.Forget(); err != nil {
+		return err
+	}
+	fmt.Println("Left. This machine's key is deleted; LigaX shows it offline until someone removes it there.")
+	if !uninstall {
+		return nil
+	}
+	for _, name := range []string{state.LogFile, state.LogFile + ".1"} {
+		if err := os.Remove(filepath.Join(store.Dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.Remove(store.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("the folder %s still holds files this program did not make: %w", store.Dir, err)
+	}
+	exe, _ := os.Executable()
+	fmt.Println("Uninstalled. Delete the program itself:", exe)
+	return nil
+}

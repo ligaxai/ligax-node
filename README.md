@@ -21,6 +21,37 @@ final.
 - Prompts, answers and training examples are never written to its logs.
 - Training is stopped before the machine runs short of memory; a running model is never stopped to make room.
 
+## Use
+
+```bash
+ligax-node check         # what stands in the way, one line per problem with its fix
+ligax-node join          # asks for the code from the LigaX screen, and for nothing else
+ligax-node status        # waiting for approval, online or offline
+ligax-node pause         # take no new work here; running work finishes
+ligax-node resume
+ligax-node logs
+ligax-node leave         # stop, and delete this machine's key
+ligax-node uninstall     # leave, and remove the service and the program's folder
+```
+
+Type the code when asked rather than after `join` on the command line: other users of the machine can see a
+command line while it runs. Run every command as the user who joined; joined with `sudo`, use `sudo` for the
+rest too.
+
+After `join` the machine waits until a person approves it in LigaX, comparing the code the program prints
+with the one on the screen. On Linux `join` installs a systemd service: as root, a system service that runs a copy of the
+program kept in `/usr/local/lib/ligax-node`; otherwise the user's own. In this version Windows and Mac join and report, but take no work.
+
+**The machine's own policy** (optional, owned by its administrator; `/etc/ligax-node/policy.yaml`) can only
+restrict what LigaX may do here, and LigaX cannot change it. A file the program cannot read fully means
+LigaX may do nothing until it is fixed, never "no limits".
+
+```yaml
+no_training: true      # true or false
+no_chat: false
+memory_cap_gb: 8       # the most memory LigaX's work may hold
+```
+
 ## Develop
 
 Go 1.24 or newer.

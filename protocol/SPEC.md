@@ -55,7 +55,10 @@ a code copied from the answer would prove nothing.
 
 `order_key` is Wedge's public key for signed orders. The machine pins it at join and uses no other.
 
-Refusals: `join_code_invalid` (wrong, used or expired: one code, so a guesser learns nothing), `version_too_old`.
+Refusals: `join_code_invalid` (`403`; wrong, used or expired: one code, so a guesser learns nothing),
+`version_too_old` (`400`), `already_joined` (`409`: Wedge already holds this public key, from an earlier try whose
+answer was lost; the person makes a new code, and the machine joins with a new key: `ligax-node leave`, then `join`). A waiting machine asks for a token again
+after `poll_seconds`, which it keeps from this answer.
 
 ## Access token
 
@@ -87,12 +90,21 @@ has seen in the last 10 minutes.
 - `now` is Wedge's clock. The machine keeps the difference from its own and checks order times against
   Wedge's time, so a machine whose clock is wrong neither refuses every order nor accepts expired ones.
 
-Refusals (`403`): `waiting_approval` (ask again after `poll_seconds`), `rejected`, `removed`. After `rejected` or
-`removed` the machine stops asking and deletes its key.
+Refusals:
+
+| Status | `code` | The machine |
+|---|---|---|
+| `403` | `waiting_approval` | asks again after `poll_seconds` |
+| `403` | `removed` | stops asking and deletes its key. A rejected machine gets `removed` too; `rejected` is reserved and is treated the same |
+| `401` | `clock_skew` | takes Wedge's time from the answer's `Date` header and proves once more |
+| `401` | `bad_proof` | unreadable proof, wrong signature or a nonce already used: waits and tries again |
+
+The machine checks order times against Wedge's clock only while it is within 5 minutes of its own. Past that it
+refuses orders and reports the clock, so an answer that moved Wedge's time cannot make expired orders valid again.
 
 ## Heartbeat
 
-`POST {wedge}/machines/agent/v1/heartbeat`, every 20 s.
+`POST {wedge}/machines/agent/v1/heartbeat`, every `next_seconds` (20), with `Authorization: Bearer <access_token>`.
 
 ```json
 {"protocol": 1, "version": "0.1.0", "readings": {…}, "models": […], "bases": […], "self_test": {…} | null,
@@ -104,6 +116,11 @@ Refusals (`403`): `waiting_approval` (ask again after `poll_seconds`), `rejected
 (`wedge-machines-v1`). `paused` is true when someone paused LigaX's work on the machine itself; `limits` is what
 the machine's own policy file allows (`null`: no limits; `memory_cap_bytes` left out: no cap). Wedge sends no order the limits refuse.
 `200` → `{"protocol": 1, "orders": [SignedOrder], "next_seconds": 20}`.
+
+Refusals: `401 token_invalid` (ask for a new token once; if the new one is refused too, wait as for an unreachable
+Wedge), `403 removed` (as for a token). On every route: `422 invalid` (a body Wedge cannot read) and
+`429 too_many_requests` (wait and try again). Any `5xx`, or an answer without this error shape, means Wedge was not
+reached: the machine keeps its work going and tries again later.
 
 ## Signed orders
 
