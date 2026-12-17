@@ -27,10 +27,12 @@ Every connection is opened **by the machine**. A machine never listens on a publ
 - **Match code.** People compare a short code on the screen with the one the machine prints, before they approve
   it. It is made from the public key, so a different machine cannot show the same code:
 
-  `match_code = first 8 characters of base32(SHA-256("ligax-node match v1\n" ‖ salt ‖ public key))`, upper
-  case, RFC 4648 alphabet, shown as `ABCD-EFGH`. The 32 raw key bytes are hashed, not their base64 text. `salt` is
-  at least 16 random bytes Wedge makes **after** it has stored the key from the join request, so nobody can search
-  in advance for a key that shows a chosen code.
+  `match_code = first 16 characters of base32(SHA-256("ligax-node match v2\n" ‖ salt ‖ public key))`, upper
+  case, RFC 4648 alphabet, shown as `ABCD-EFGH-JKLM-NPQR`. The 32 raw key bytes are hashed, not their base64 text.
+  `salt` is at least 16 random bytes Wedge makes **after** it has stored the key from the join request, so nobody
+  can search in advance for a key that shows a chosen code. Sixteen characters (80 bits), because the salt reaches
+  the machine through Wedge: with eight (40 bits), a taken-over Wedge could search salts for its own key until one
+  showed the real machine's code, in minutes. Format 1 (`match v1`, eight characters) is gone with order format 1.
 
 - **Join code.** Made by Wedge from at least 128 random bits, shown once, works once, lasts an hour, stored only
   as a hash. To the machine it is an opaque string of at most 128 characters. Wedge limits how often join and
@@ -47,13 +49,17 @@ Every connection is opened **by the machine**. A machine never listens on a publ
  "shared_memory": true, "is_laptop": false}}
 ```
 
-`201` → `{"protocol": 1, "machine_id": "…", "match_salt": "<base64url>", "match_code": "ABCD-EFGH",
+`201` → `{"protocol": 1, "machine_id": "…", "match_salt": "<base64url>", "match_code": "ABCD-EFGH-JKLM-NPQR",
 "state": "waiting_approval", "order_key": "<base64url>", "poll_seconds": 10}`
 
 The machine works the match code out itself from `match_salt` and prints its own, never the one in the answer:
 a code copied from the answer would prove nothing.
 
-`order_key` is Wedge's public key for signed orders. The machine pins it at join and uses no other.
+`order_key` is the public half of the key only LigaX's signer holds. The program **comes with** this key (set in
+the build; the signed release list from M8) and checks that the answer names the same key. An answer with another
+key ends the join and nothing is saved: the order key is never taken from Wedge, or a taken-over Wedge could hand a
+joining machine its own key and sign orders without the signer. The match code covers the machine's key only, so
+it would not show such a swap. The machine uses no other key.
 
 Refusals: `join_code_invalid` (`403`; wrong, used or expired: one code, so a guesser learns nothing),
 `version_too_old` (`400`), `already_joined` (`409`: Wedge already holds this public key, from an earlier try whose
