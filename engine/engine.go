@@ -1,0 +1,449 @@
+// Package engine runs engine packs: the separate processes that train or serve models (SPEC.md).
+// The program never links a trainer or a model server in. It starts the pack, sends one request line,
+// reads JSON-line events, and can stop it with a control line on every system.
+package engine
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sync"
+	"time"
+)
+
+// StopGrace is how long a pack has to stop before it is killed (SPEC rule 4).
+const StopGrace = 30 * time.Second
+
+// Kinds, verbs, event types, adapter formats and error codes from SPEC.md.
+const (
+	KindTrain = "train"
+	KindServe = "serve"
+
+	EvDescribe   = "describe"
+	EvProgress   = "progress"
+	EvMetric     = "metric"
+	EvCheckpoint = "checkpoint"
+	EvReady      = "ready"
+	EvResult     = "result"
+	EvError      = "error"
+	// EvEnd is the program's own: describe or serve ended cleanly, which has no final event of its own.
+	EvEnd = "end"
+
+	FormatPEFT   = "peft-safetensors"
+	FormatMLX    = "mlx-lora"
+	FormatGGUF   = "gguf-lora"
+	CodeStopped  = "stopped"
+	CodeCrashed  = "crashed"
+	CodeBadInput = "bad_request"
+)
+
+// AdapterFormats are the names a pack may use.
+var AdapterFormats = map[string]bool{FormatPEFT: true, FormatMLX: true, FormatGGUF: true}
+
+// ErrorCodes a pack may end with. CodeCrashed is the program's own.
+var ErrorCodes = map[string]bool{
+	"bad_request": true, "base_missing": true, "unsupported_method": true, "out_of_memory": true,
+	"stopped": true, "selftest_failed": true, "failed": true,
+}
+
+// SelftestReasons are the fixed reasons a failed self-test may give (Wedge shows a help page for each).
+var SelftestReasons = map[string]bool{
+	"driver_too_old": true, "no_gpu": true, "low_memory": true, "low_disk": true, "no_network": true, "other": true,
+}
+
+// Event is one line a pack wrote. Raw keeps the whole line so callers can read fields this type lacks.
+type Event struct {
+	V          int             `json:"v"`
+	T          string          `json:"t"`
+	State      string          `json:"state,omitempty"`
+	Progress   *float64        `json:"progress,omitempty"`
+	Message    string          `json:"message,omitempty"`
+	Step       *int            `json:"step,omitempty"`
+	TotalSteps *int            `json:"total_steps,omitempty"`
+	Dir        string          `json:"dir,omitempty"`
+	Port       int             `json:"port,omitempty"`
+	Code       string          `json:"code,omitempty"`
+	Reason     string          `json:"reason,omitempty"`
+	Detail     string          `json:"detail,omitempty"`
+	Raw        json.RawMessage `json:"-"`
+}
+
+// Describe is the answer to the describe verb.
+type Describe struct {
+	Name           string   `json:"name"`
+	Kind           string   `json:"kind"`
+	Version        string   `json:"version"`
+	AdapterFormats []string `json:"adapter_formats"`
+	Methods        []string `json:"methods"`
+	Resumable      bool     `json:"resumable"`
+}
+
+// SelftestResult is a passed self-test's result event.
+type SelftestResult struct {
+	Proved      []string `json:"proved"`
+	TrainUpToB  *float64 `json:"train_up_to_b"`
+	RunUpToB    *float64 `json:"run_up_to_b"`
+	FirstWordMS *int     `json:"first_word_ms"`
+}
+
+// Adapter is what a finished training run wrote.
+type Adapter struct {
+	Format string   `json:"format"`
+	Dir    string   `json:"dir"`
+	Files  []string `json:"files"`
+}
+
+// Pack is how to start one pack: its command (without the verb) and environment.
+type Pack struct {
+	Command []string
+	// Env is the pack's whole environment. Nil gives it only SafeEnv: a pack is someone else's
+	// code, and the program's own environment may hold its tokens.
+	Env []string
+	Dir string
+	// Grace overrides StopGrace (tests only; the program always uses StopGrace).
+	Grace time.Duration
+	// Watch, when set, sees every line the pack wrote to standard output and every piece of its
+	// standard error, as they come (conformance checks all of it for training and chat text).
+	Watch func(stream string, b []byte)
+}
+
+// safeNames are the only variables a pack inherits when Pack.Env is nil.
+var safeNames = []string{"PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP",
+	"SYSTEMROOT", "WINDIR", "COMSPEC", "CUDA_VISIBLE_DEVICES", "LD_LIBRARY_PATH"}
+
+// SafeEnv is the environment a pack gets by default: a few harmless variables from the program's own,
+// and Python told to write each line at once, in UTF-8 (SPEC "Running a pack").
+func SafeEnv() []string {
+	env := []string{"PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8"}
+	for _, n := range safeNames {
+		if v, ok := os.LookupEnv(n); ok {
+			env = append(env, n+"="+v)
+		}
+	}
+	return env
+}
+
+// MaxLine is the longest event line read. A longer one ends the run as crashed.
+const MaxLine = 4 << 20
+
+// Run is one running verb of a pack.
+type Run struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	events chan Event
+	log    *tail
+	errOut *os.File      // the pack's standard error, read into log
+	logged chan struct{} // closed when standard error has been read to its end
+	done   chan struct{}
+	final  *Event
+	mu     sync.Mutex
+	stopMu sync.Once
+	grace  time.Duration
+	verb   string
+	watch  func(string, []byte)
+	broke  []string
+
+	qmu     sync.Mutex
+	queue   []Event
+	more    chan struct{}
+	closed  bool
+	discard chan struct{}
+	dOnce   sync.Once
+	exited  chan struct{}
+}
+
+// Start runs `<command> <verb>` and sends req as the first line of standard input.
+func (p Pack) Start(ctx context.Context, verb string, req any) (*Run, error) {
+	if len(p.Command) == 0 {
+		return nil, errors.New("pack has no command")
+	}
+	line, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	args := append(append([]string{}, p.Command[1:]...), verb)
+	cmd := exec.Command(p.Command[0], args...)
+	cmd.Env, cmd.Dir = p.Env, p.Dir
+	if cmd.Env == nil {
+		cmd.Env = SafeEnv()
+	}
+	ownGroup(cmd)
+	// Both outputs are our own pipes, so Wait returns when the pack exits, whatever its children
+	// still hold open; WaitDelay is only a backstop.
+	cmd.WaitDelay = 2 * time.Second
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	// Our own pipe, not StdoutPipe: Wait must not close what the reader is still reading, and a
+	// child that keeps the write end open is dealt with by killing the group.
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stdout = outW
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outR.Close()
+		outW.Close()
+		return nil, err
+	}
+	cmd.Stderr = errW
+	grace := p.Grace
+	if grace <= 0 {
+		grace = StopGrace
+	}
+	r := &Run{cmd: cmd, stdin: stdin, events: make(chan Event), log: &tail{max: 8 << 10, watch: p.Watch},
+		done: make(chan struct{}), grace: grace, verb: verb, watch: p.Watch, more: make(chan struct{}, 1),
+		discard: make(chan struct{}), exited: make(chan struct{})}
+	r.errOut = errR
+	if err := cmd.Start(); err != nil {
+		outR.Close()
+		outW.Close()
+		errR.Close()
+		errW.Close()
+		return nil, err
+	}
+	outW.Close() // only the pack holds the write ends now
+	errW.Close()
+	r.logged = make(chan struct{})
+	go func() { _, _ = io.Copy(r.log, errR); close(r.logged) }()
+	if _, err := stdin.Write(append(line, '\n')); err != nil {
+		killGroup(cmd)
+		_ = cmd.Wait()
+		outR.Close()
+		errR.Close()
+		return nil, fmt.Errorf("pack did not take its request: %w", err)
+	}
+	var waitErr error
+	go func() { waitErr = cmd.Wait(); close(r.exited) }()
+	go r.forward()
+	go r.read(outR, &waitErr)
+	go func() {
+		select {
+		case <-ctx.Done():
+			r.Stop()
+		case <-r.done:
+		}
+	}()
+	return r, nil
+}
+
+// Events delivers every event, the final one last, then closes. Read it to the end, or call Discard:
+// the run itself never waits for a reader.
+func (r *Run) Events() <-chan Event { return r.events }
+
+// Discard drops events nobody will read.
+func (r *Run) Discard() { r.dOnce.Do(func() { close(r.discard) }) }
+
+// Final is the run's final event once the run has ended: result or error from the pack, error
+// crashed when it ended without one, or end when describe or serve ended cleanly. It does not
+// depend on anyone reading Events.
+func (r *Run) Final() Event {
+	<-r.done
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return *r.final
+}
+
+// Broke lists the SPEC rules the pack broke without failing outright (conformance reports them).
+func (r *Run) Broke() []string {
+	<-r.done
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.broke...)
+}
+
+// Log is the end of what the pack wrote to standard error.
+func (r *Run) Log() string { return r.log.String() }
+
+// Stop asks the pack to stop, then kills it and everything it started after the grace period.
+func (r *Run) Stop() {
+	r.stopMu.Do(func() {
+		_, _ = r.stdin.Write([]byte(`{"v":1,"t":"stop"}` + "\n"))
+		go func() {
+			select {
+			case <-r.done:
+			case <-time.After(r.grace):
+				killGroup(r.cmd)
+			}
+		}()
+	})
+}
+
+func (r *Run) push(e Event) {
+	r.qmu.Lock()
+	r.queue = append(r.queue, e)
+	r.qmu.Unlock()
+	select {
+	case r.more <- struct{}{}:
+	default:
+	}
+}
+
+// forward hands queued events to Events in order, so the reader never blocks on a slow caller.
+func (r *Run) forward() {
+	defer close(r.events)
+	for {
+		r.qmu.Lock()
+		if len(r.queue) == 0 {
+			closed := r.closed
+			r.qmu.Unlock()
+			if closed {
+				return
+			}
+			<-r.more
+			continue
+		}
+		e := r.queue[0]
+		r.queue = r.queue[1:]
+		r.qmu.Unlock()
+		select {
+		case r.events <- e:
+		case <-r.discard:
+		}
+	}
+}
+
+func (r *Run) read(out *os.File, waitErr *error) {
+	lines := make(chan []byte)
+	scanErr := make(chan error, 1)
+	go func() {
+		sc := bufio.NewScanner(out)
+		sc.Buffer(make([]byte, 64<<10), MaxLine)
+		for sc.Scan() {
+			lines <- append([]byte(nil), sc.Bytes()...)
+		}
+		scanErr <- sc.Err()
+		close(lines)
+	}()
+	var final *Event
+	var broke []string
+	crashed := ""
+	exited := r.exited
+	var late <-chan time.Time
+loop:
+	for {
+		select {
+		case b, ok := <-lines:
+			if !ok {
+				break loop
+			}
+			if r.watch != nil {
+				r.watch("stdout", b)
+			}
+			b = bytes.TrimSpace(b)
+			var e Event
+			if len(b) == 0 || json.Unmarshal(b, &e) != nil || e.T == "" {
+				continue // not an event: ignored, never fatal
+			}
+			e.Raw = append(json.RawMessage(nil), b...)
+			if final != nil {
+				broke = append(broke, "an event came after the final event")
+				continue
+			}
+			if e.T == EvResult || e.T == EvError {
+				f := e
+				final = &f // delivered once the process has ended, so its exit status can overrule it
+				continue
+			}
+			r.push(e)
+		case <-exited:
+			// The pack has ended. Whatever it started dies with it (SPEC: a pack never outlives
+			// the program), then the output is read to its end; a writer that lingers anyway is
+			// given a short time.
+			exited = nil
+			killGroup(r.cmd)
+			late = time.After(2 * time.Second)
+		case <-late:
+			out.Close()
+			late = nil
+		}
+	}
+	if err := <-scanErr; err != nil && errors.Is(err, bufio.ErrTooLong) {
+		crashed = "an event line was longer than the limit"
+	}
+	if crashed != "" {
+		killGroup(r.cmd)
+	}
+	<-r.exited
+	out.Close()
+	select { // read standard error to its end; a writer that lingers gets a short time
+	case <-r.logged:
+	case <-time.After(2 * time.Second):
+		r.errOut.Close()
+		<-r.logged
+	}
+	err := *waitErr
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil // the pack itself exited; only its output was held open
+	}
+	switch {
+	case crashed != "":
+		final = &Event{V: 1, T: EvError, Code: CodeCrashed, Message: crashed}
+	case final == nil && err == nil && (r.verb == "describe" || r.verb == "serve"):
+		final = &Event{V: 1, T: EvEnd}
+	case final == nil:
+		final = &Event{V: 1, T: EvError, Code: CodeCrashed, Message: exitText(err)}
+	case final.T == EvResult && err != nil:
+		final = &Event{V: 1, T: EvError, Code: CodeCrashed, Message: "result then " + exitText(err)}
+	case final.T == EvError && err == nil:
+		broke = append(broke, "ended with an error event but exit code 0")
+	}
+	_ = r.stdin.Close()
+	r.push(*final)
+	r.qmu.Lock()
+	r.closed = true
+	r.qmu.Unlock()
+	select {
+	case r.more <- struct{}{}:
+	default:
+	}
+	r.mu.Lock()
+	r.final, r.broke = final, broke
+	r.mu.Unlock()
+	close(r.done)
+}
+
+func exitText(err error) string {
+	if err == nil {
+		return "ended without a final event"
+	}
+	return "ended: " + err.Error()
+}
+
+// Decode reads a final or describe event into v.
+func (e Event) Decode(v any) error { return json.Unmarshal(e.Raw, v) }
+
+// tail keeps the last max bytes written.
+type tail struct {
+	mu    sync.Mutex
+	max   int
+	buf   []byte
+	watch func(string, []byte)
+}
+
+func (t *tail) Write(p []byte) (int, error) {
+	if t.watch != nil {
+		t.watch("stderr", p)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.max {
+		t.buf = append([]byte(nil), t.buf[len(t.buf)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}

@@ -1,0 +1,196 @@
+# ligax-node protocol, version 1
+
+How a machine running `ligax-node` talks to Wedge (LigaX's fine-tuning and serving service), and to the two chat
+relays. The Go package in this folder implements it; [`testdata/vectors/`](testdata/vectors/) holds byte-exact
+examples that every implementation (this program, Wedge) must pass.
+
+Every connection is opened **by the machine**. A machine never listens on a public port.
+
+## Rules that apply to every message
+
+1. **Each side states its protocol version.** Requests carry `"protocol": 1`. An answer from a newer Wedge keeps
+   version 1 shapes for a version 1 machine.
+2. **Unknown fields are ignored, never refused**, in both directions, so either side can add a field without
+   breaking the other.
+3. **Except inside a signed order.** An order is checked field by field; an unknown field, a missing field, a
+   wrong type or the same key twice means the order is refused. Keys are compared **exactly**, byte for byte and
+   case-sensitively: `Action` is an unknown field, not `action`. The bytes that were signed are the bytes that are
+   read: an order is never re-encoded before it is checked.
+4. **Errors** are `{"error": {"code": "…", "message": "…"}}`. `message` is for people and may change; act on `code`.
+5. **Prompts and answers are never logged or stored** by the program or the relays. Logs carry ids, sizes and times.
+6. Times are RFC 3339 in UTC (`Z`); inside an order, another offset is refused. Sizes are bytes. Base64 is base64url **without** padding (RFC 4648 §5).
+
+## Identity
+
+- The machine makes its own **Ed25519** key pair on first start and keeps the private half on its disk, readable
+  by the program's own user only. Wedge keeps only the public half.
+- **Match code.** People compare a short code on the screen with the one the machine prints, before they approve
+  it. It is made from the public key, so a different machine cannot show the same code:
+
+  `match_code = first 8 characters of base32(SHA-256("ligax-node match v1\n" ‖ salt ‖ public key))`, upper
+  case, RFC 4648 alphabet, shown as `ABCD-EFGH`. The 32 raw key bytes are hashed, not their base64 text. `salt` is
+  at least 16 random bytes Wedge makes **after** it has stored the key from the join request, so nobody can search
+  in advance for a key that shows a chosen code.
+
+- **Join code.** Made by Wedge from at least 128 random bits, shown once, works once, lasts an hour, stored only
+  as a hash. To the machine it is an opaque string of at most 128 characters. Wedge limits how often join and
+  token requests may be tried. It only lets a machine *ask*: nothing is sent to a machine until a
+  person approves it.
+
+## Joining
+
+`POST {wedge}/machines/agent/v1/join`
+
+```json
+{"protocol": 1, "join_code": "…", "public_key": "<base64url, 32 bytes>", "version": "0.1.0",
+ "name": "workstation-7", "system": {"os": "linux", "os_name": "Ubuntu 24.04", "arch": "arm64", "gpu": "…",
+ "shared_memory": true, "is_laptop": false}}
+```
+
+`201` → `{"protocol": 1, "machine_id": "…", "match_salt": "<base64url>", "match_code": "ABCD-EFGH",
+"state": "waiting_approval", "order_key": "<base64url>", "poll_seconds": 10}`
+
+The machine works the match code out itself from `match_salt` and prints its own, never the one in the answer:
+a code copied from the answer would prove nothing.
+
+`order_key` is Wedge's public key for signed orders. The machine pins it at join and uses no other.
+
+Refusals: `join_code_invalid` (wrong, used or expired: one code, so a guesser learns nothing), `version_too_old`.
+
+## Access token
+
+`POST {wedge}/machines/agent/v1/token`
+
+```json
+{"protocol": 1, "machine_id": "…", "at": "2026-12-17T10:00:00Z", "nonce": "<base64url, 16 bytes>",
+ "signature": "<base64url>"}
+```
+
+The signature is Ed25519 over the UTF-8 bytes of
+
+```
+ligax-node token v1
+<machine_id>
+<at>
+<nonce>
+```
+
+(four lines joined by `\n`, no trailing newline). Wedge refuses an `at` more than 60 s from its clock and a nonce it
+has seen in the last 10 minutes.
+
+`200` → `{"protocol": 1, "access_token": "…", "relay_token": "…", "expires_in": 3600, "relays": ["wss://…",
+"wss://…"], "now": "2026-12-17T10:00:01Z"}`. `expires_in` is never more than 3600.
+
+- `access_token` is for Wedge only, `relay_token` for the relays only, so a relay cannot act as the machine
+  towards Wedge.
+- Every relay address is `wss://` to a host on the list built into the program; others are ignored.
+- `now` is Wedge's clock. The machine keeps the difference from its own and checks order times against
+  Wedge's time, so a machine whose clock is wrong neither refuses every order nor accepts expired ones.
+
+Refusals (`403`): `waiting_approval` (ask again after `poll_seconds`), `rejected`, `removed`. After `rejected` or
+`removed` the machine stops asking and deletes its key.
+
+## Heartbeat
+
+`POST {wedge}/machines/agent/v1/heartbeat`, every 20 s.
+
+```json
+{"protocol": 1, "version": "0.1.0", "readings": {…}, "models": […], "bases": […], "self_test": {…} | null,
+ "running": [{"order_id": "…", "attempt": 1, "state": "training", "progress": 42}],
+ "paused": false, "limits": {"no_training": false, "no_chat": false, "memory_cap_bytes": 8589934592} | null}
+```
+
+`readings`, `models`, `bases` and `self_test` have the shapes of the same fields in Wedge's machines contract
+(`wedge-machines-v1`). `paused` is true when someone paused LigaX's work on the machine itself; `limits` is what
+the machine's own policy file allows (`null`: no limits; `memory_cap_bytes` left out: no cap). Wedge sends no order the limits refuse.
+`200` → `{"protocol": 1, "orders": [SignedOrder], "next_seconds": 20}`.
+
+## Signed orders
+
+Wedge tells a machine to do something only through a signed order. The program carries out a **fixed list of
+actions**; it never runs a command it was sent.
+
+```json
+{"order": "<base64url of the order's exact JSON bytes>", "sig": "<base64url Ed25519 signature of those bytes>"}
+```
+
+The order itself, every field required, no others allowed:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `v` | int | `1` |
+| `id` | string | unique; the machine refuses an id it has already carried out, and remembers ids, across restarts, until their `expires_at` |
+| `machine_id` | string | must be this machine |
+| `action` | string | one of the actions below |
+| `issued_at`, `expires_at` | time | refused after `expires_at`; if `expires_at` is more than 10 minutes after `issued_at`; or if `issued_at` is more than 60 s ahead of Wedge's time (`not_yet`) |
+| `args` | object | the action's own fields, checked as strictly as the order |
+
+| `action` | `args` |
+|---|---|
+| `train.start` | `{"job_id", "attempt", "engine", "base": {"repo_id", "revision"}, "method", "settings": {…}, "links": {"dataset", "held_out", "events", "uploads"}}` |
+| `train.stop` | `{"job_id", "attempt"}` |
+| `model.start`, `model.stop`, `model.restart` | `{"name"}` |
+| `adapter.load` | `{"name", "base": {"repo_id", "revision"}, "format", "link", "sha256"}` |
+| `adapter.unload` | `{"name"}` |
+| `recheck` | `{}` |
+| `update` | `{"version", "link", "sha256"}`. The download is also checked against the release signature (M8) |
+| `remove` | `{}`. The machine stops everything, deletes its key and LigaX's files, and stops asking |
+
+`attempt` rises every time Wedge hands a run to another machine. Reports and uploads carry it, so a machine that
+lost a run cannot overwrite newer work.
+
+**Values are checked too:** names and ids are not empty, `attempt` is 1 or more, `sha256` is 64 lowercase hex,
+and every link is `https` to a host on the list built into the program (`bad_link` otherwise): the program
+fetches and sends files only from and to LigaX's own storage. A downloaded file whose hash differs is deleted.
+
+Refusal codes: `bad_encoding`, `bad_signature`, `bad_order`, `bad_version`, `wrong_machine`, `not_yet`,
+`expired`, `unknown_action`, `bad_link`.
+
+`settings` inside `train.start` is the one place that is not checked field by field: its keys are the trainer's
+(`epochs`, `learning_rate`, …) and the engine refuses what it does not know.
+
+## Reports
+
+`POST {wedge}/machines/agent/v1/report` `{"protocol": 1, "order_id", "attempt", "state", "progress", "message",
+"metrics": […], "usage": {…}}`. `409 attempt_superseded` means the run moved: stop it and delete its files.
+
+## Chat relays
+
+The machine keeps a WebSocket to **each** relay in `relays`, at `GET {relay}/v1/machine?machine=<machine_id>` with
+`relay_token`, never the access token. Frames are JSON text messages:
+
+| `t` | From | Fields | Meaning |
+|---|---|---|---|
+| `hello` | relay | `msg`: this relay **instance's** id | first frame on every socket |
+| `chat` | relay | `id`, `body` | a chat request, passed through unchanged, for the local model server's chat route only |
+| `chunk` | machine | `id`, `data` | part of the answer, in order |
+| `end` | machine | `id` | the answer is complete |
+| `error` | machine | `id`, `msg` | the answer failed; `msg` is a code, never the prompt |
+| `cancel` | relay | `id` | the caller went away or the chat failed: stop working on it |
+| `reconnect` | relay | | this instance is being replaced: open a new socket, finish answers in flight on this one |
+
+- A chat's answer goes back to the **same relay instance** the chat came from, on the newest socket to it. Chunks
+  may move to a newer socket mid-answer; the relay matches them by `id`.
+- Sockets are renewed every **10 minutes**, the new one opened before the old one is closed. The relay's host may
+  replace an instance at any time and run old and new side by side; a chat reaching the one without the machine's
+  socket is refused at once. Renewing often keeps that window short.
+- **The caller tries the other relay** (the caller is Wedge's chat client, from M5; the engine and the platform
+  only ever call Wedge, and see one answer or one error) when one refuses a chat before any words (`503`, `machine_offline` or
+  `relay_draining`): it is safe, as nothing was answered. Only when both refuse is the machine offline. Seen in the
+  P0 trial: one chat in 62 reached a freshly started instance.
+- A relay answers a caller with `503 {"error": {"code": "machine_offline" | "relay_draining", "message": "…",
+  "retry": false}}` at once. `retry: false` is the point: the engine would otherwise retry three times with waits.
+- A chat that cannot be answered in full ends with an SSE `event: error`, never with words missing:
+  `machine_offline` (no socket from the machine for 45 s), `no_answer` (5 minutes with nothing), `too_long`
+  (58 minutes: the relay's host cuts any request at 60), `caller_too_slow`, `relay_stopping`. The machine then
+  gets `cancel` for that chat.
+- A relay closes the socket of a machine that was removed with close code `4001`; the machine then asks for a
+  token, gets `removed`, and stops (R2.3).
+- A machine connects only with `relay_token`. A relay that receives a frame for a chat it does not hold, or from a
+  machine the chat was not sent to, drops it.
+
+## Versioning
+
+A change that an older peer could misread is a new version (`/v2/…`, `"protocol": 2`, `"v": 2`); both versions are
+served until no machine on the old one is left. Adding an optional field is not a new version, except inside a
+signed order, where it is.

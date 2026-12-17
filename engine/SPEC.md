@@ -1,0 +1,132 @@
+# Engine packs, version 1
+
+An **engine pack** trains or serves models for `ligax-node`. The program never links one in: it runs the pack as a
+separate process and speaks to it over standard input and output. A pack can be written in anything (the trainers
+are Python, `serve-llamacpp` wraps a native server), and a pack that misbehaves cannot take the program down.
+
+| Pack | Kind | Systems | Owner |
+|---|---|---|---|
+| `train-torch` | train | Linux, Windows (NVIDIA) | lane 1 |
+| `serve-vllm` | serve | LigaX's own boxes | lane 1 |
+| `train-mlx` | train | macOS (Apple silicon) | lane 2 |
+| `serve-llamacpp` | serve | Linux, Windows, macOS | lane 2 |
+
+[`conformance`](conformance/) checks a pack against this page. Every pack must pass it before it ships.
+
+## Running a pack
+
+`<pack command> <verb>`, and the request as the **first line** of standard input, which then stays open for
+control lines (rule 4). Standard output is **JSON lines**: one event per line, each with `"v": 1` and a type `t`. Standard error is the pack's own log; the program
+keeps the last part of it for "what went wrong", so it must never hold a prompt, an answer or a training example.
+
+A pack is installed by the program as a whole, signed release (M8): its own runtime included (a native Python for
+the trainers), so there is no setup step and nothing to download at run time.
+
+Rules:
+
+1. Unknown fields in the request are ignored. Unknown event types are ignored by the program.
+2. Every run of `selftest` and `train` ends with **exactly one** final event, `result` or `error`, and nothing
+   after it. Exit code 0 with `result`, non-zero with `error`. Exiting without a final event is reported as
+   `error` `crashed`.
+3. `progress` never goes down within one run and stays within 0–100.
+4. **Stop** is the line `{"v":1,"t":"stop"}` on standard input, the same on every system. Standard input
+   reaching its end (the program went away) also means stop, so a pack never outlives the program. `SIGTERM` means
+   the same where it exists. The pack stops within **30 s**: a resumable trainer first saves and reports a
+   `checkpoint`; then it ends with `error` `stopped`. After 30 s the program kills it.
+5. Write every line at once and in UTF-8: a Python pack runs unbuffered (`PYTHONUNBUFFERED=1`) with
+   `PYTHONIOENCODING=utf-8`, which the program sets. A pack gets only a short list of environment variables
+   (`PATH`, `HOME`, `USER`, locale, temp folders, `CUDA_VISIBLE_DEVICES`, `LD_LIBRARY_PATH`, and on Windows
+   `SYSTEMROOT`, `WINDIR`, `COMSPEC`), never the program's own tokens.
+6. **Everything a pack starts belongs to it.** The program starts each pack in its own process group (on Windows, a Job Object
+   with kill-on-close, from M3) and, when the pack ends or is killed, ends the whole group. A worker the pack started never outlives
+   it, so memory is always given back.
+7. Paths in requests are local and already exist; the program downloads and checks files before it starts a pack.
+   A pack makes no network calls, except that a server answers on `127.0.0.1` only.
+8. The memory a pack may use is `memory_cap_bytes`, sent in every `selftest`, `train` and `serve` request. A trainer applies it inside its framework (on PyTorch,
+   `torch.cuda.set_per_process_memory_fraction`), so it fails with `out_of_memory` before the machine runs short.
+   The program's own memory guard (R1.11) is the second line, not the first.
+
+## Verbs
+
+### `describe`
+
+Request `{}`. One event, then exit 0:
+
+```json
+{"v":1,"t":"describe","name":"train-torch","kind":"train","version":"0.1.0",
+ "adapter_formats":["peft-safetensors"],"methods":["lora","qlora"],"resumable":true}
+```
+
+`kind` is `train` or `serve`. `methods` is for trainers only.
+
+### `selftest`
+
+What the machine can do, **proved by doing it**, never guessed from the GPU's name.
+
+```json
+{"v":1,"bases":[{"repo_id":"Qwen/Qwen3-1.7B","revision":"…","path":"/…","params_b":1.7}],
+ "agent_message_tokens":3000,"memory_cap_bytes":12884901888}
+```
+
+`progress` events while it runs, then:
+
+```json
+{"v":1,"t":"result","proved":["run","train"],"train_up_to_b":4,"run_up_to_b":14,"first_word_ms":850}
+```
+
+- `proved` lists only what it did. A trainer proves `train`, a server proves `run`.
+- `train_up_to_b` / `run_up_to_b`: the largest base, in billions of parameters, it trained or ran in this test,
+  so never more than the largest `params_b` it was given. Required for what it proved, `null` otherwise.
+- `first_word_ms`: time to the first word for a message of `agent_message_tokens` tokens, measured, servers only.
+  Whether that is quick enough for agents is Wedge's call (`quick_enough_for_agents`), not the pack's.
+- On failure: `{"t":"error","code":"selftest_failed","reason":"no_gpu","detail":"…"}` with `reason` one of
+  `driver_too_old`, `no_gpu`, `low_memory`, `low_disk`, `no_network`, `other`; `detail` at most 200 characters.
+
+### `train` (trainers)
+
+```json
+{"v":1,"job_id":"j-1","attempt":2,"base":{"repo_id":"Qwen/Qwen3-4B","revision":"…","path":"/…"},
+ "method":"lora","settings":{"epochs":2,"learning_rate":0.0002},"dataset_path":"/…/train.jsonl",
+ "held_out_path":"/…/held.jsonl","output_dir":"/…/out","resume_from":null,"memory_cap_bytes":17179869184}
+```
+
+The dataset is chat JSON lines (`{"messages":[{"role","content"}…]}`). A setting the trainer does not know is an
+error `bad_request`, never ignored, because a silently dropped setting trains the wrong model.
+
+Events:
+
+| `t` | Fields |
+|---|---|
+| `progress` | `state` (`preparing`, `training`, `saving`), `progress`, `message`, `step`, `total_steps` |
+| `metric` | `step` and any of `loss`, `eval_loss`, `learning_rate`, `epoch`, `tokens_seen` |
+| `checkpoint` | `dir`, `step`: a saved state `resume_from` can start from, **on the same machine only** (R1.10) |
+| `result` | `adapter`: `{"format","dir","files":[…]}`, and `train_loss`, `eval_loss`, `tokens_seen` |
+| `error` | `code`, `message` |
+
+`resume_from` names a `checkpoint` `dir` from an earlier attempt on this machine. The run goes on from that step.
+
+### `serve` (servers)
+
+```json
+{"v":1,"base":{"repo_id":"…","revision":"…","path":"/…"},"adapters":[{"name":"m-1","format":"peft-safetensors",
+ "dir":"/…"}],"port":9412,"memory_cap_bytes":…}
+```
+
+`port` is free when it is sent. The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
+`POST /v1/chat/completions` (streaming, tool calls) on `127.0.0.1:<port>` and nothing the program does not need: no
+route that loads an adapter from a path a caller names. On stop it lets running answers finish, up to the 30 s.
+
+## Adapter formats
+
+| Name | What it is |
+|---|---|
+| `peft-safetensors` | `adapter_model.safetensors` + `adapter_config.json`, as Hugging Face PEFT writes them |
+| `mlx-lora` | `adapters.safetensors` + `adapter_config.json`, as mlx-lm writes them |
+| `gguf-lora` | a llama.cpp LoRA in GGUF |
+
+Converting between them is a separate, tested step (lane 2 R6a.4); a pack only names what it writes and reads.
+
+## Error codes
+
+`bad_request`, `base_missing`, `unsupported_method`, `out_of_memory`, `stopped`, `selftest_failed`, `failed`,
+and `crashed` (set by the program, never by a pack).

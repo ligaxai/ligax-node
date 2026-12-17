@@ -1,0 +1,62 @@
+// Package protocol is version 1 of how a machine running ligax-node talks to Wedge and to the chat
+// relays. SPEC.md is the contract; this package is its Go implementation, and testdata/vectors holds
+// byte-exact examples every other implementation (Wedge's included) must also pass.
+package protocol
+
+import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// Version is the protocol version this package speaks.
+const Version = 1
+
+// B64 is the one base64 used on the wire: URL alphabet, no padding (SPEC "Rules" 6).
+var B64 = base64.RawURLEncoding
+
+// MatchCode is the short code people compare on the screen and in the machine's terminal before they
+// approve it. It is made from the 32 raw public-key bytes and a salt Wedge sends only after the key
+// was committed in the join request, so nobody can search in advance for a key that shows a chosen
+// code (SPEC "Identity").
+func MatchCode(pub ed25519.PublicKey, salt []byte) (string, error) {
+	if len(pub) != ed25519.PublicKeySize {
+		return "", fmt.Errorf("public key is %d bytes, want %d", len(pub), ed25519.PublicKeySize)
+	}
+	if len(salt) < 16 {
+		return "", errors.New("match salt must be at least 16 bytes")
+	}
+	h := sha256.New()
+	h.Write([]byte("ligax-node match v1\n"))
+	h.Write(salt)
+	h.Write(pub)
+	s := base32.StdEncoding.EncodeToString(h.Sum(nil))[:8]
+	return s[:4] + "-" + s[4:], nil
+}
+
+// ParsePublicKey reads a public key as sent on the wire.
+func ParsePublicKey(s string) (ed25519.PublicKey, error) {
+	b, err := B64.DecodeString(s)
+	if err != nil {
+		return nil, errors.New("public key is not base64url without padding")
+	}
+	if len(b) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("public key is %d bytes, want %d", len(b), ed25519.PublicKeySize)
+	}
+	return ed25519.PublicKey(b), nil
+}
+
+// TokenProof is the exact text a machine signs to ask for an access token (SPEC "Access token").
+// Each part is refused if it holds a line break, so one request cannot be read as another.
+func TokenProof(machineID, at, nonce string) ([]byte, error) {
+	for _, p := range []string{machineID, at, nonce} {
+		if p == "" || strings.ContainsAny(p, "\r\n") {
+			return nil, errors.New("token proof parts must be non-empty single lines")
+		}
+	}
+	return []byte("ligax-node token v1\n" + machineID + "\n" + at + "\n" + nonce), nil
+}
