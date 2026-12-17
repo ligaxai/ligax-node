@@ -19,8 +19,13 @@ are Python, `serve-llamacpp` wraps a native server), and a pack that misbehaves 
 control lines (rule 4). Standard output is **JSON lines**: one event per line, each with `"v": 1` and a type `t`. Standard error is the pack's own log; the program
 keeps the last part of it for "what went wrong", so it must never hold a prompt, an answer or a training example.
 
-A pack is installed by the program as a whole, signed release (M8): its own runtime included (a native Python for
-the trainers), so there is no setup step and nothing to download at run time.
+A pack comes whole, with its own runtime, so there is no setup step and nothing it downloads itself. On Linux a
+pack is a container image, pulled by digest from LigaX's public registry, whose path is built into the program;
+it runs as a user that is not root, read-only, with no extra rights, no Docker socket and, for trainers, no
+network (R5.5). Where a container cannot reach the GPU (a Mac), a pack is a native folder with its own Python.
+Either way, the digest or hash a machine may run comes from the **release list signed with the release key**
+(M8), never from anything Wedge's order key signs: a taken-over Wedge can switch a pairing of engine and
+hardware off (R1.4), but cannot choose or downgrade the code that runs.
 
 Rules:
 

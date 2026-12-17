@@ -215,7 +215,8 @@ func (a *Agent) orders(key ed25519.PublicKey, signed []protocol.Signed) {
 	}
 	for _, s := range signed {
 		o, err := protocol.VerifyOrder(key, s, protocol.Expect{
-			MachineID: a.Machine.MachineID, Now: now, LinkHost: func(string) bool { return false },
+			// No storage list and no carried-out seq yet: orders are only checked until M4c runs them.
+			MachineID: a.Machine.MachineID, Now: now,
 		})
 		if err != nil {
 			a.Log.Warn("order refused", "error", err.Error())

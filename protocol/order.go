@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"path"
 	"reflect"
 	"regexp"
 	"strings"
@@ -19,10 +20,15 @@ type Signed struct {
 	Sig   string `json:"sig"`
 }
 
+// OrderVersion is the order format this program reads. Version 2 (M4) added `seq`, hashes for every
+// file a run fetches, `prepare`, `adapter.delete`, and links scoped to a storage bucket.
+const OrderVersion = 2
+
 // Order is a checked order. Args is the action's own struct (see Actions).
 type Order struct {
 	V         int             `json:"v"`
 	ID        string          `json:"id"`
+	Seq       int64           `json:"seq"`
 	MachineID string          `json:"machine_id"`
 	Action    string          `json:"action"`
 	IssuedAt  time.Time       `json:"issued_at"`
@@ -43,29 +49,62 @@ const (
 type Expect struct {
 	MachineID string
 	Now       time.Time
-	// LinkHost says whether a link may point at a host. Every link in an order must be https to a
-	// host it allows (R5.2: downloads and uploads only from a fixed list of storage addresses).
-	LinkHost func(host string) bool
+	// LastSeq is the highest seq this machine carried out. An order whose seq is not higher is refused
+	// (old_seq), so an order kept back and sent later cannot undo a newer one.
+	LastSeq int64
+	// Storage is where links may point (R5.2): every link in an order must be https into one of these
+	// buckets. Empty refuses every link.
+	Storage Storage
 }
 
+// Bucket is one storage bucket a machine may read from and write to.
+type Bucket struct {
+	Host string `json:"host"`
+	Name string `json:"name"`
+}
+
+// Storage is the list of buckets built into a release (until M8, written at join).
+type Storage []Bucket
+
+// File is one file a run fetches: its name on disk, where it comes from and its SHA-256.
+type File struct {
+	Name   string `json:"name"`
+	Link   string `json:"link"`
+	SHA256 string `json:"sha256"`
+}
+
+// Base names a base model at a pinned revision.
 type Base struct {
 	RepoID   string `json:"repo_id"`
 	Revision string `json:"revision"`
 }
 
+// BaseFiles is a base with every file it needs, each checked by hash (R5.4).
+type BaseFiles struct {
+	RepoID   string `json:"repo_id"`
+	Revision string `json:"revision"`
+	Files    []File `json:"files"`
+}
+
+// FileLink is one file fetched by link and checked by hash.
+type FileLink struct {
+	Link   string `json:"link"`
+	SHA256 string `json:"sha256"`
+}
+
+// TrainLinks are the run's data. Events and uploads go to Wedge, not to storage: the program sends
+// reports to its own Wedge address and asks for upload links when it uploads (SPEC "Uploads").
 type TrainLinks struct {
-	Dataset string  `json:"dataset"`
-	HeldOut *string `json:"held_out"` // may be null: no held-out set
-	Events  string  `json:"events"`
-	Uploads string  `json:"uploads"`
+	Dataset FileLink  `json:"dataset"`
+	HeldOut *FileLink `json:"held_out"` // may be null: no held-out set
 }
 
 type TrainStart struct {
-	JobID   string `json:"job_id"`
-	Attempt int    `json:"attempt"`
-	Engine  string `json:"engine"`
-	Base    Base   `json:"base"`
-	Method  string `json:"method"`
+	JobID   string    `json:"job_id"`
+	Attempt int       `json:"attempt"`
+	Engine  string    `json:"engine"`
+	Base    BaseFiles `json:"base"`
+	Method  string    `json:"method"`
 	// Settings is the trainer's own keys: the one part not checked field by field (SPEC).
 	Settings map[string]any `json:"settings"`
 	Links    TrainLinks     `json:"links"`
@@ -78,6 +117,11 @@ type TrainStop struct {
 
 type ModelName struct {
 	Name string `json:"name"`
+}
+
+// Prepare fetches and checks a base ahead of a run, a self-test or a model (R5.1 "prepare model").
+type Prepare struct {
+	Base BaseFiles `json:"base"`
 }
 
 type AdapterLoad struct {
@@ -106,6 +150,8 @@ var actions = map[string]func() any{
 	"model.restart":  func() any { return &ModelName{} },
 	"adapter.load":   func() any { return &AdapterLoad{} },
 	"adapter.unload": func() any { return &ModelName{} },
+	"adapter.delete": func() any { return &ModelName{} },
+	"prepare":        func() any { return &Prepare{} },
 	"recheck":        func() any { return &Empty{} },
 	"update":         func() any { return &Update{} },
 	"remove":         func() any { return &Empty{} },
@@ -144,6 +190,17 @@ func VerifyOrder(orderKey ed25519.PublicKey, s Signed, want Expect) (*Order, err
 	if len(orderKey) != ed25519.PublicKeySize || !ed25519.Verify(orderKey, raw, sig) {
 		return nil, refuse("bad_signature", "signature does not match")
 	}
+	// The version is read before the strict decode, so an order of another version is refused as
+	// bad_version, not as bad_order for a field this version does not know.
+	var peek struct {
+		V *int `json:"v"`
+	}
+	if err := json.Unmarshal(raw, &peek); err != nil {
+		return nil, refuse("bad_order", "the order is not a JSON object")
+	}
+	if peek.V == nil || *peek.V != OrderVersion {
+		return nil, refuse("bad_version", "order version is not %d", OrderVersion)
+	}
 	var o Order
 	if err := strictDecode(raw, &o); err != nil {
 		return nil, err
@@ -157,14 +214,16 @@ func VerifyOrder(orderKey ed25519.PublicKey, s Signed, want Expect) (*Order, err
 	case !strings.HasSuffix(times.IssuedAt, "Z") || !strings.HasSuffix(times.ExpiresAt, "Z"):
 		// Written as Z, never +00:00: every implementation reads the same bytes the same way.
 		return nil, refuse("bad_order", "times must be in UTC, written with Z")
-	case o.V != 1:
-		return nil, refuse("bad_version", "order version %d", o.V)
 	case o.ID == "":
 		return nil, refuse("bad_order", "empty id")
+	case o.Seq < 1:
+		return nil, refuse("bad_order", "seq must be 1 or more")
 	case !utc(o.IssuedAt) || !utc(o.ExpiresAt):
 		return nil, refuse("bad_order", "times must be in UTC")
 	case o.MachineID != want.MachineID:
 		return nil, refuse("wrong_machine", "order is for another machine")
+	case o.Seq <= want.LastSeq:
+		return nil, refuse("old_seq", "seq %d is not after %d", o.Seq, want.LastSeq)
 	case !o.ExpiresAt.After(o.IssuedAt) || o.ExpiresAt.Sub(o.IssuedAt) > MaxOrderLife:
 		return nil, refuse("bad_order", "order life must be over 0 and at most %s", MaxOrderLife)
 	case o.IssuedAt.After(want.Now.Add(MaxSkew)):
@@ -180,7 +239,7 @@ func VerifyOrder(orderKey ed25519.PublicKey, s Signed, want Expect) (*Order, err
 	if err := strictDecode(o.RawArgs, args); err != nil {
 		return nil, err
 	}
-	if err := checkValues(args, want.LinkHost); err != nil {
+	if err := checkValues(args, want.Storage); err != nil {
 		return nil, err
 	}
 	o.Args = args
@@ -192,21 +251,53 @@ func utc(t time.Time) bool {
 	return off == 0
 }
 
-var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var (
+	hex64    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	fileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+)
+
+// fileKinds are the only files a base may hold: safetensors weights and plain text (R5.4). No
+// pickled weights, nothing that runs code when it is read.
+var fileKinds = []string{".safetensors", ".json", ".txt", ".model", ".jinja"}
+
+// MaxBaseFiles caps the files of one base.
+const MaxBaseFiles = 64
+
+// CheckLink refuses a link that is not https into one of the storage buckets. Orders are checked with
+// it, and so is every upload link Wedge answers with, which is not a signed order (SPEC "Uploads").
+//
+// Only path-style links are taken: https://<host>/<bucket>/<object>. A host serves every bucket in
+// the world, so the bucket is what is checked; the path must be clean (no "..", "//" or escaped
+// slashes) so that the bucket read here is the bucket the storage service reads.
+func CheckLink(field, u string, storage Storage) error {
+	p, err := url.Parse(u)
+	if err != nil || p.Scheme != "https" || p.Host == "" || p.User != nil || p.Fragment != "" || p.Opaque != "" {
+		return refuse("bad_link", "%s is not an https link", field)
+	}
+	if p.Port() != "" {
+		return refuse("bad_link", "%s names a port", field)
+	}
+	esc := strings.ToLower(p.EscapedPath())
+	if strings.Contains(esc, "%2f") || strings.Contains(esc, "%5c") || strings.Contains(p.Path, "\\") ||
+		path.Clean(p.Path) != p.Path || !strings.HasPrefix(p.Path, "/") {
+		return refuse("bad_link", "%s has a path that is not clean", field)
+	}
+	bucket, object, ok := strings.Cut(strings.TrimPrefix(p.Path, "/"), "/")
+	if !ok || bucket == "" || object == "" {
+		return refuse("bad_link", "%s does not name a bucket and an object", field)
+	}
+	for _, b := range storage {
+		if p.Host == b.Host && bucket == b.Name {
+			return nil
+		}
+	}
+	return refuse("bad_link", "%s points at storage this program does not use", field)
+}
 
 // checkValues refuses values the types alone allow: empty names, attempts below 1, hashes that are
-// not SHA-256, and links that are not https to an allowed host.
-func checkValues(args any, linkHost func(string) bool) error {
-	link := func(field, u string) error {
-		p, err := url.Parse(u)
-		if err != nil || p.Scheme != "https" || p.Host == "" || p.User != nil {
-			return refuse("bad_link", "%s is not an https link", field)
-		}
-		if linkHost == nil || !linkHost(p.Hostname()) {
-			return refuse("bad_link", "%s points at a host this program does not use", field)
-		}
-		return nil
-	}
+// not SHA-256, files a base may not hold, and links outside the storage list.
+func checkValues(args any, storage Storage) error {
+	link := func(field, u string) error { return CheckLink(field, u, storage) }
 	nonEmpty := func(field, v string) error {
 		if strings.TrimSpace(v) == "" {
 			return refuse("bad_order", "%s is empty", field)
@@ -219,15 +310,46 @@ func checkValues(args any, linkHost func(string) bool) error {
 		}
 		return nil
 	}
+	fileLink := func(field string, f FileLink) []error {
+		return []error{link(field+".link", f.Link), sum(field+".sha256", f.SHA256)}
+	}
+	base := func(b BaseFiles) []error {
+		errs := []error{nonEmpty("base.repo_id", b.RepoID), nonEmpty("base.revision", b.Revision)}
+		if len(b.Files) == 0 || len(b.Files) > MaxBaseFiles {
+			return append(errs, refuse("bad_order", "base.files must hold 1 to %d files", MaxBaseFiles))
+		}
+		seen, weights := map[string]bool{}, false
+		for _, f := range b.Files {
+			if !fileName.MatchString(f.Name) || seen[f.Name] {
+				errs = append(errs, refuse("bad_order", "base file name %q is not allowed or appears twice", f.Name))
+				continue
+			}
+			seen[f.Name] = true
+			kind := ""
+			for _, k := range fileKinds {
+				if strings.HasSuffix(f.Name, k) {
+					kind = k
+				}
+			}
+			if kind == "" {
+				errs = append(errs, refuse("bad_order", "base file %q is not a kind a base may hold", f.Name))
+			}
+			weights = weights || kind == ".safetensors"
+			errs = append(errs, link("base.files.link", f.Link), sum("base.files.sha256", f.SHA256))
+		}
+		if !weights {
+			errs = append(errs, refuse("bad_order", "base has no safetensors weights"))
+		}
+		return errs
+	}
 	var errs []error
 	switch a := args.(type) {
 	case *TrainStart:
-		errs = append(errs, nonEmpty("job_id", a.JobID), nonEmpty("engine", a.Engine),
-			nonEmpty("base.repo_id", a.Base.RepoID), nonEmpty("base.revision", a.Base.Revision),
-			nonEmpty("method", a.Method), link("links.dataset", a.Links.Dataset),
-			link("links.events", a.Links.Events), link("links.uploads", a.Links.Uploads))
+		errs = append(errs, nonEmpty("job_id", a.JobID), nonEmpty("engine", a.Engine), nonEmpty("method", a.Method))
+		errs = append(errs, base(a.Base)...)
+		errs = append(errs, fileLink("links.dataset", a.Links.Dataset)...)
 		if a.Links.HeldOut != nil {
-			errs = append(errs, link("links.held_out", *a.Links.HeldOut))
+			errs = append(errs, fileLink("links.held_out", *a.Links.HeldOut)...)
 		}
 		if a.Attempt < 1 {
 			errs = append(errs, refuse("bad_order", "attempt must be 1 or more"))
@@ -237,6 +359,8 @@ func checkValues(args any, linkHost func(string) bool) error {
 		if a.Attempt < 1 {
 			errs = append(errs, refuse("bad_order", "attempt must be 1 or more"))
 		}
+	case *Prepare:
+		errs = append(errs, base(a.Base)...)
 	case *ModelName:
 		errs = append(errs, nonEmpty("name", a.Name))
 	case *AdapterLoad:
@@ -275,10 +399,23 @@ func strictDecode(raw []byte, into any) error {
 }
 
 // allPresent checks that every field a struct names in JSON is in the object, recursing into nested
-// structs. A field may be null only when its Go type is a pointer (TrainLinks.HeldOut).
+// structs and into each element of a slice of structs. A field may be null only when its Go type is a
+// pointer (TrainLinks.HeldOut).
 func allPresent(raw []byte, t reflect.Type, at string) error {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
+	}
+	if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Struct {
+		var items []json.RawMessage
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return refuse("bad_order", "%s is not a list", where(at))
+		}
+		for _, item := range items {
+			if err := allPresent(item, t.Elem(), at); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if t.Kind() != reflect.Struct || t == reflect.TypeOf(time.Time{}) {
 		return nil

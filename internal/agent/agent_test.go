@@ -248,7 +248,7 @@ func TestOrdersAreCheckedButNotCarriedOut(t *testing.T) {
 	r := newRig(t)
 	r.wedge.set("approved")
 	now := time.Now().UTC()
-	order := `{"v":1,"id":"o-1","machine_id":"m-1","action":"recheck","issued_at":"` +
+	order := `{"v":2,"id":"o-1","seq":1,"machine_id":"m-1","action":"recheck","issued_at":"` +
 		now.Format("2006-01-02T15:04:05Z") + `","expires_at":"` + now.Add(5*time.Minute).Format("2006-01-02T15:04:05Z") + `","args":{}}`
 	_, forger, _ := ed25519.GenerateKey(rand.Reader)
 	r.wedge.orders = []protocol.Signed{
