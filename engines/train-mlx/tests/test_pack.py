@@ -191,6 +191,13 @@ def test_a_stop_from_another_run_is_refused(base: Path, tmp_path: Path) -> None:
     assert rc != 0 and final(events)["code"] == "bad_request"
 
 
+def _metal() -> bool:
+    import mlx.core as mx
+
+    return bool(mx.metal.is_available())
+
+
+@pytest.mark.skipif(not _metal(), reason="the self-test proves training on the GPU only")
 def test_the_selftest_proves_training_and_names_the_largest_base(base: Path) -> None:
     events, rc, log = pack(
         "selftest",

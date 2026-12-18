@@ -1,0 +1,65 @@
+name: adapters
+
+# The adapter converter (R6a.4): its tests, including the ones that break a conversion on purpose and must be caught,
+# with llama.cpp's converter from the pinned build; then the image, converting for real with no network.
+on:
+  pull_request:
+    paths: ["adapters/**", ".github/workflows/adapters.yml"]
+  push:
+    branches: [main]
+    paths: ["adapters/**", ".github/workflows/adapters.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adapters-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLAMA_CPP_TAG: b13368
+  LLAMA_CPP_COMMIT: 7b923e60af99239b876f33c192b736623ab573cf
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: The pinned versions (CPU PyTorch), every package hash-checked
+        working-directory: adapters
+        run: |
+          python3.12 -m venv /tmp/ad
+          /tmp/ad/bin/pip install --quiet --no-deps --require-hashes \
+            --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-ci.lock
+      - name: llama.cpp's converter, checked by commit
+        run: |
+          git clone --quiet --depth 1 --branch "$LLAMA_CPP_TAG" https://github.com/ggml-org/llama.cpp /tmp/llama.cpp
+          test "$(git -C /tmp/llama.cpp rev-parse HEAD)" = "$LLAMA_CPP_COMMIT"
+      - name: Tests
+        working-directory: adapters
+        run: LIGAX_LLAMA_CPP_DIR=/tmp/llama.cpp PYTHONPATH=. /tmp/ad/bin/python -m pytest -q tests
+      - name: Build the image and convert with it, offline
+        working-directory: adapters
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          docker build --platform linux/amd64 -f package/Dockerfile -t ligax-adapters:ci .
+          w=$(mktemp -d); chmod 777 "$w"
+          PYTHONPATH=. /tmp/ad/bin/python -c "
+          from pathlib import Path
+          from tests.test_convert import make_base, mlx_adapter
+          b = make_base(Path('$w/base')); mlx_adapter(Path('$w/in'), b)"
+          for to in peft-safetensors gguf-lora; do
+            docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+              -v "$w/base:/base:ro" -v "$w/in:/in:ro" -v "$w:/work" ligax-adapters:ci \
+              convert --from mlx-lora --to "$to" --in /in --out "/work/out-$to" --base /base
+          done
+          ls "$w/out-peft-safetensors" "$w/out-gguf-lora"
+          # A failure is one JSON line on standard error and nothing else.
+          if docker run --rm --network none ligax-adapters:ci convert --from x 2>err.txt; then exit 1; fi
+          test "$(wc -l < err.txt)" -eq 1 && python3 -c 'import json; json.load(open("err.txt"))["code"]'

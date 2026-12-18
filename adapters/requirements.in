@@ -1,0 +1,11 @@
+# What the converter image installs. Pinned with hashes in requirements-x86_64.lock (uv pip compile --generate-hashes
+# --torch-backend cpu). Kept on train-torch's versions so a PEFT adapter is read here as it was written there.
+torch==2.16.0
+transformers==5.27.1
+peft==0.22.0
+safetensors==0.8.0
+numpy==2.2.6
+# llama.cpp's gguf-py and convert_lora_to_gguf.py (b13368) need these as well.
+pyyaml==6.0.3
+tqdm==4.67.1
+sentencepiece==0.2.1
