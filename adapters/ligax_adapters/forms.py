@@ -122,7 +122,8 @@ def base_hashes(base: str) -> dict[str, str | None]:
     template: str | None = None
     jinja = os.path.join(base, "chat_template.jinja")
     if os.path.isfile(jinja):
-        with open(jinja, encoding="utf-8") as f:
+        # newline="": the file's own line ends, so Windows and a Mac hash the same bytes.
+        with open(jinja, encoding="utf-8", newline="") as f:
             template = f.read()
     else:
         cfg = os.path.join(base, "tokenizer_config.json")
