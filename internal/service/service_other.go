@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !darwin && !windows
 
 package service
 
@@ -13,4 +13,5 @@ func Default(string) (*Service, error) { return nil, ErrUnsupported }
 func (s *Service) Install() error   { return ErrUnsupported }
 func (s *Service) Restart() error   { return ErrUnsupported }
 func (s *Service) Installed() bool  { return false }
+func (s *Service) Note() string     { return "" }
 func (s *Service) Uninstall() error { return ErrUnsupported }

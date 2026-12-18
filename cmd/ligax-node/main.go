@@ -71,7 +71,7 @@ func main() {
 	case "join":
 		err = join(args)
 	case "run":
-		err = run()
+		err = runService(run)
 	case "check":
 		err = checkCmd(args)
 	case "status":
@@ -93,6 +93,7 @@ func main() {
 		os.Exit(2)
 	}
 	if errors.Is(err, agent.ErrRemoved) {
+		service.Removed()
 		os.Exit(service.ExitRemoved)
 	}
 	if err != nil {
@@ -244,12 +245,7 @@ func join(args []string) error {
 	if err := svc.Install(); err != nil {
 		return fmt.Errorf("joined, but the service did not start (%w); start it with `ligax-node run`", err)
 	}
-	if !svc.System {
-		fmt.Println("Started as this user's service. It runs while this user is logged in, unless an administrator",
-			"runs `loginctl enable-linger "+os.Getenv("USER")+"`.")
-	} else {
-		fmt.Println("Started as a system service. `ligax-node status` shows when it is approved.")
-	}
+	fmt.Println(svc.Note())
 	return nil
 }
 
@@ -282,7 +278,7 @@ func run() error {
 	log := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logFile), nil))
 	log.Info("started", "version", version, "machine_id", m.MachineID)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(runContext(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
 		PolicyPath: policy.Path()}

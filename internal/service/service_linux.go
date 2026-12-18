@@ -135,6 +135,15 @@ func (s *Service) Install() error {
 	return s.ctl("enable", "--now", Name+".service")
 }
 
+// Note is what `join` prints once the service has started.
+func (s *Service) Note() string {
+	if !s.System {
+		return "Started as this user's service. It runs while this user is logged in, unless an administrator " +
+			"runs `loginctl enable-linger " + os.Getenv("USER") + "`."
+	}
+	return "Started as a system service. `ligax-node status` shows when it is approved."
+}
+
 // Restart picks up a new join (the service may be waiting for one already).
 func (s *Service) Restart() error { return s.ctl("restart", Name+".service") }
 

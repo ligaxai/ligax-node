@@ -34,6 +34,10 @@ func Dir() (string, error) {
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
 		return "/var/lib/ligax-node", nil
 	}
+	if runtime.GOOS == "windows" {
+		// Always the machine's service (R6a.8): one folder for the machine, not one per user.
+		return filepath.Join(programData(), "ligax-node"), nil
+	}
 	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
 		return filepath.Join(d, "ligax-node"), nil
 	}
@@ -86,6 +90,9 @@ func Open(dir string) (*Store, error) {
 	}
 	// A folder made earlier with wider rights is narrowed: the key lives here.
 	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := narrow(dir); err != nil {
 		return nil, err
 	}
 	return &Store{Dir: dir}, nil

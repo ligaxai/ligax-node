@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 const Name = "ligax-node"
@@ -36,7 +37,7 @@ func install(src, dir string) (string, error) {
 	if err := os.Chmod(dir, 0o755); err != nil {
 		return "", err
 	}
-	dst := filepath.Join(dir, Name)
+	dst := filepath.Join(dir, Name+exeSuffix())
 	if src == dst {
 		return dst, nil
 	}
@@ -62,4 +63,12 @@ func install(src, dir string) (string, error) {
 		return "", err
 	}
 	return dst, os.Rename(tmp.Name(), dst)
+}
+
+// exeSuffix is what Windows needs on a program's name to start it.
+func exeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
 }
