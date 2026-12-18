@@ -1,0 +1,14 @@
+# The llama.cpp build each serve-llamacpp archive or image carries: llama.cpp's own release
+# binaries, checked by sha256 before they are used (package/package.sh). b13368 is the build behind
+# llama.cpp v1.2.0; the digests are on https://github.com/ggml-org/llama.cpp/releases/tag/b13368.
+# Move all lines together, with LLAMA_BUILD in .github/workflows/serve-llamacpp.yml.
+#
+# target                asset                                                sha256
+darwin-arm64-metal     llama-b13368-bin-macos-arm64.tar.gz                  615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c
+windows-amd64-cpu      llama-b13368-bin-win-cpu-x64.zip                     6ddc1b22f4d41c191097cb1474e6ccc64d76f006c2b178cb04c61e64cddc103f
+windows-amd64-cuda12   llama-b13368-bin-win-cuda-12.4-x64.zip               3295675782a69300436556f588fc56c3bd09200c6c9a259aca1114c0bcd56654
+windows-amd64-cuda12   cudart-llama-bin-win-cuda-12.4-x64.zip               8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6
+linux-amd64-cpu        llama-b13368-bin-ubuntu-x64.tar.gz                   20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83
+linux-arm64-cpu        llama-b13368-bin-ubuntu-arm64.tar.gz                 d8d87879ea308f4f3e6bfcd2ed2b913e39da20d1da890958607be6aa51494580
+linux-amd64-cuda12     llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz         ded84158a9ea5af84349398dee449a17ab266584a2aa77ddfd1cf8dd7729cf82
+linux-amd64-cuda12     cudart-llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz  c9bd3c9415eecbd5295e160845264d153e6715977be83b3469130d2900f5bc22

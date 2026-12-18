@@ -62,7 +62,8 @@ func main() {
 	switch verb {
 	case "describe":
 		emit(map[string]any{"t": "describe", "name": "serve-llamacpp", "kind": "serve", "version": Version,
-			"adapter_formats": []string{FormatGGUF}, "methods": []string{}, "resumable": false})
+			"adapter_formats": []string{FormatGGUF}, "base_formats": []string{"gguf"},
+			"methods": []string{}, "resumable": false})
 	case "selftest":
 		selftest(ctx, line)
 	case "serve":

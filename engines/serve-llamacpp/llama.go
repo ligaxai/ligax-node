@@ -70,8 +70,14 @@ type startLog struct {
 func (l *startLog) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.open && l.buf.Len() < 64<<10 {
+	if l.open {
+		// Only the tail: llama.cpp prints a great deal while loading, and the reason it failed is last.
 		l.buf.Write(p)
+		if l.buf.Len() > 128<<10 {
+			tail := append([]byte(nil), l.buf.Bytes()[l.buf.Len()-64<<10:]...)
+			l.buf.Reset()
+			l.buf.Write(tail)
+		}
 	}
 	return len(p), nil
 }
@@ -136,7 +142,8 @@ func startLlama(ctx context.Context, base string, adapters []string) (*llama, er
 	for {
 		select {
 		case <-l.exited:
-			return nil, &Problem{Code: "failed", Message: "llama-server ended while loading: " + lastLine(l.out.close())}
+			code, msg := loadReason(l.out.close(), append([]string{base}, adapters...))
+			return nil, &Problem{Code: code, Message: msg}
 		case <-wait.Done():
 			l.stop()
 			if ctx.Err() != nil {
@@ -201,15 +208,4 @@ func (l *llama) tokens(ctx context.Context, text string) (int, error) {
 		return 0, errors.New("no tokens")
 	}
 	return len(out.Tokens), nil
-}
-
-func lastLine(s string) string {
-	s = string(bytes.TrimSpace([]byte(s)))
-	if i := bytes.LastIndexByte([]byte(s), '\n'); i >= 0 {
-		s = s[i+1:]
-	}
-	if len(s) > 200 {
-		s = s[:200]
-	}
-	return s
 }

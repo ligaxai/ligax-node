@@ -1,0 +1,98 @@
+name: serve-llamacpp
+
+# The serve-llamacpp pack against a **real** llama-server and a real model, on each system the pack
+# ships for. ci.yml tests it against a fake; this proves the fake has not drifted from llama.cpp, that
+# adapters really route per chat, and that a machine with no graphics card answers (AT-14: CPU only).
+#
+# Every download is pinned: llama.cpp by engines/serve-llamacpp/PINNED (build and sha256, the same
+# list the packs are built from), the models by Hugging Face commit and sha256.
+
+on:
+  pull_request:
+    paths: ["engines/serve-llamacpp/**", "engine/**", ".github/workflows/serve-llamacpp.yml"]
+  push:
+    branches: [main]
+    paths: ["engines/serve-llamacpp/**", "engine/**", ".github/workflows/serve-llamacpp.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: serve-llamacpp-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MODEL_REPO: ggml-org-dev/stories15M_MOE
+  MODEL_COMMIT: b79d85fd44cb281d525c0f75e79b522b9fdf714b
+  BASE_FILE: stories15M_MOE-F16.gguf
+  BASE_SHA256: 1240dfc1957df9f3550dd6c1d9e64b466fc2f452d8bc34bd4e45e1a1e2ca6055
+  LORA_FILE: moe_shakespeare15M.gguf
+  LORA_SHA256: d1e0617d7e10de960639d18a4620ec8c6bb56343f45692830d3634a1a3e1fe1a
+
+jobs:
+  real:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: linux-amd64-cpu }
+          - { os: macos-latest, target: darwin-arm64-metal }
+          - { os: windows-latest, target: windows-amd64-cpu }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Fetch pinned llama.cpp and models
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/real"; mkdir -p "$d/llama"
+          read -r ASSET ASSET_SHA256 < <(awk -v t="$TARGET" '$1 == t { print $2, $3; exit }' engines/serve-llamacpp/PINNED)
+          LLAMA_BUILD=$(echo "$ASSET" | sed 's/^llama-\(b[0-9]*\)-.*/\1/')
+          check() { # file sha256
+            got=$( (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1)
+            [ "$got" = "$2" ] || { echo "::error::$1 has sha256 $got, want $2"; exit 1; }
+          }
+          curl -fsSL --retry 3 -o "$d/$ASSET" "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD/$ASSET"
+          check "$d/$ASSET" "$ASSET_SHA256"
+          case "$ASSET" in
+            *.zip) unzip -q "$d/$ASSET" -d "$d/llama" ;;
+            *) tar -xzf "$d/$ASSET" -C "$d/llama" ;;
+          esac
+          server=$(find "$d/llama" -type f \( -name llama-server -o -name llama-server.exe \) | head -1)
+          [ -n "$server" ] || { echo "::error::no llama-server in $ASSET"; exit 1; }
+          for f in "$BASE_FILE:$BASE_SHA256" "$LORA_FILE:$LORA_SHA256"; do
+            name=${f%%:*}; sum=${f#*:}
+            curl -fsSL --retry 3 -o "$d/$name" "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_COMMIT/$name"
+            check "$d/$name" "$sum"
+          done
+          {
+            echo "SERVE_LLAMACPP_REAL_SERVER=$server"
+            echo "SERVE_LLAMACPP_REAL_BASE=$d/$BASE_FILE"
+            echo "SERVE_LLAMACPP_REAL_LORA=$d/$LORA_FILE"
+          } >> "$GITHUB_ENV"
+      - name: Real llama-server tests
+        shell: bash
+        run: go test -count=1 -v -run '^TestReal' ./engines/serve-llamacpp/
+
+  # Every pack a release would ship, built from PINNED: proves each digest and that each archive
+  # holds a llama-server. Signing and publishing are the release workflow's.
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [darwin-arm64-metal, windows-amd64-cpu, windows-amd64-cuda12, linux-amd64-cpu, linux-arm64-cpu, linux-amd64-cuda12]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Package
+        run: engines/serve-llamacpp/package/package.sh "${{ matrix.target }}" "$RUNNER_TEMP/out"
