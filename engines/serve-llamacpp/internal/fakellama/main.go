@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -16,6 +17,7 @@ func main() {
 	fault := os.Getenv("FAKELLAMA_FAULT")
 	port := ""
 	var loras []string
+	key := ""
 	for i := 1; i < len(os.Args); i++ {
 		switch os.Args[i] {
 		case "--port":
@@ -24,6 +26,14 @@ func main() {
 		case "--lora":
 			i++
 			loras = append(loras, os.Args[i])
+		case "--api-key-file":
+			i++
+			b, err := os.ReadFile(os.Args[i])
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "no key file")
+				os.Exit(1)
+			}
+			key = strings.TrimSpace(string(b))
 		case "--model":
 			i++
 			if fault == "prints_args" {
@@ -35,6 +45,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "llama_model_load: error loading model: unknown model architecture")
 		os.Exit(1)
 	}
+	if f := os.Getenv("FAKELLAMA_PIDFILE"); f != "" {
+		_ = os.WriteFile(f, []byte(strconv.Itoa(os.Getpid())), 0o644)
+	}
 	started := time.Now()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -44,17 +57,27 @@ func main() {
 		}
 		fmt.Fprint(w, `{"status":"ok"}`)
 	})
-	mux.HandleFunc("POST /tokenize", func(w http.ResponseWriter, r *http.Request) {
+	// Like llama-server with --api-key: everything but /health needs the key.
+	keyed := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if key == "" || r.Header.Get("Authorization") != "Bearer "+key {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			h(w, r)
+		}
+	}
+	mux.HandleFunc("POST /tokenize", keyed(func(w http.ResponseWriter, r *http.Request) {
 		var b struct {
 			Content string `json:"content"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&b)
 		toks := make([]int, len(strings.Fields(b.Content)))
 		_ = json.NewEncoder(w).Encode(map[string]any{"tokens": toks})
-	})
+	}))
 	// A route the pack must never expose.
 	mux.HandleFunc("POST /lora-adapters", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "changed") })
-	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v1/chat/completions", keyed(func(w http.ResponseWriter, r *http.Request) {
 		var b struct {
 			Lora []struct {
 				ID    int     `json:"id"`
@@ -83,7 +106,7 @@ func main() {
 			}
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
-	})
+	}))
 	if err := http.ListenAndServe("127.0.0.1:"+port, mux); err != nil {
 		os.Exit(1)
 	}

@@ -11,6 +11,10 @@ var (
 	logPrefix = regexp.MustCompile(`^[0-9.]+ [DIWE] +`)
 	// What llama.cpp says when a model does not fit, on Metal, CUDA, Vulkan or the CPU.
 	noMemory = regexp.MustCompile(`(?i)out of memory|failed to allocate|unable to allocate|ErrorOutOfDeviceMemory`)
+	// llama.cpp's warning level: "failed to allocate ... pinned memory" there is a fallback, not a failure.
+	warnLine = regexp.MustCompile(`^[0-9.]+ [DIW] `)
+	// Any absolute path, Windows or Unix: a backend's DLL or a cache folder is in the user's folders too.
+	absPath = regexp.MustCompile(`(?:[A-Za-z]:\\|\\\\|/)[^\s'"]+`)
 )
 
 // loadReason turns what llama-server printed before it died into an SPEC error code and one line
@@ -25,7 +29,7 @@ func loadReason(out string, paths []string) (code, message string) {
 		if line == "" {
 			continue
 		}
-		if noMemory.MatchString(line) {
+		if noMemory.MatchString(line) && !warnLine.MatchString(line) {
 			code = "out_of_memory"
 		}
 		bare := logPrefix.ReplaceAllString(line, "")
@@ -43,6 +47,9 @@ func loadReason(out string, paths []string) (code, message string) {
 			message = strings.ReplaceAll(message, p, filepath.Base(p))
 		}
 	}
+	message = absPath.ReplaceAllStringFunc(message, func(p string) string {
+		return filepath.Base(strings.ReplaceAll(p, `\`, "/"))
+	})
 	if len(message) > 200 {
 		message = message[:200]
 	}

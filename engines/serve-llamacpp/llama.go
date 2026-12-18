@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,8 +53,11 @@ func serverBinary() (string, error) {
 
 // llama is one running llama-server, on a private port of 127.0.0.1.
 type llama struct {
-	cmd    *exec.Cmd
-	port   int
+	cmd  *exec.Cmd
+	port int
+	// key is this run's own API key: llama-server answers nothing but /health without it, so no other
+	// process on the machine can skip the proxy (and its one route) by calling llama-server directly.
+	key    string
 	exited chan struct{}
 	err    error
 	// out keeps llama-server's output **only until it is healthy**: loading messages, which hold no
@@ -127,9 +132,18 @@ func startLlama(ctx context.Context, base string, adapters []string) (*llama, er
 		// Loaded, applied to nothing: each chat names its own (Router.Rewrite).
 		args = append(args, "--lora-init-without-apply")
 	}
+	// The key goes in a file only this user can read, not on the command line, where any local user
+	// could read it (ps). llama-server reads it as it starts; the file is gone once it is healthy.
+	key, keyFile, cleanup, err := newKey()
+	if err != nil {
+		return nil, &Problem{Code: "failed", Message: "could not make the model server's key"}
+	}
+	defer cleanup()
+	// No /slots: its prompts are other chats' text.
+	args = append(args, "--api-key-file", keyFile, "--no-slots")
 	cmd := exec.Command(bin, args...)
 	cmd.Env = os.Environ() // already the program's SafeEnv
-	l := &llama{cmd: cmd, port: port, exited: make(chan struct{}), out: &startLog{open: true}}
+	l := &llama{cmd: cmd, port: port, key: key, exited: make(chan struct{}), out: &startLog{open: true}}
 	cmd.Stdout, cmd.Stderr = l.out, l.out
 	ownGroup(cmd)
 	if err := cmd.Start(); err != nil {
@@ -161,6 +175,34 @@ func startLlama(ctx context.Context, base string, adapters []string) (*llama, er
 
 func (l *llama) url(path string) string { return fmt.Sprintf("http://127.0.0.1:%d%s", l.port, path) }
 
+// post is a request to llama-server with this run's key.
+func (l *llama) post(ctx context.Context, path string, body []byte) *http.Request {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, l.url(path), bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+l.key)
+	return req
+}
+
+// newKey makes a random key in a new private folder, and the function that removes both.
+func newKey() (key, file string, cleanup func(), err error) {
+	b := make([]byte, 32)
+	if _, err = rand.Read(b); err != nil {
+		return "", "", nil, err
+	}
+	key = hex.EncodeToString(b)
+	dir, err := os.MkdirTemp("", "serve-llamacpp-")
+	if err != nil {
+		return "", "", nil, err
+	}
+	cleanup = func() { _ = os.RemoveAll(dir) }
+	file = filepath.Join(dir, "key")
+	if err = os.WriteFile(file, []byte(key+"\n"), 0o600); err != nil {
+		cleanup()
+		return "", "", nil, err
+	}
+	return key, file, cleanup, nil
+}
+
 func (l *llama) healthy(ctx context.Context) bool {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, l.url("/health"), nil)
 	res, err := http.DefaultClient.Do(req)
@@ -191,8 +233,7 @@ func (l *llama) stop() {
 // tokens counts a text's tokens with the base's own tokenizer.
 func (l *llama) tokens(ctx context.Context, text string) (int, error) {
 	body, _ := json.Marshal(map[string]any{"content": text})
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, l.url("/tokenize"), bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
+	req := l.post(ctx, "/tokenize", body)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return 0, err

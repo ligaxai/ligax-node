@@ -33,6 +33,9 @@ func TestNarrowedFolderHidesTheKey(t *testing.T) {
 				t.Fatalf("%s grants %s: %s", p, who, s)
 			}
 		}
+		if o, err := ownerOf(p); p == dir && (err != nil || !o.IsWellKnown(windows.WinBuiltinAdministratorsSid)) {
+			t.Fatalf("%s is owned by %v, want Administrators", p, o)
+		}
 		if !strings.Contains(s, ";;;SY)") || !strings.Contains(s, ";;;BA)") {
 			t.Fatalf("%s lost SYSTEM or Administrators: %s", p, s)
 		}

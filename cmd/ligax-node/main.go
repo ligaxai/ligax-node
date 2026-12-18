@@ -275,7 +275,9 @@ func run() error {
 	}
 	logFile := &rotating{path: filepath.Join(store.Dir, state.LogFile)}
 	defer logFile.Close()
-	log := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logFile), nil))
+	// The file first: MultiWriter stops at the first writer that fails, and a Windows service has no
+	// stderr at all.
+	log := slog.New(slog.NewTextHandler(io.MultiWriter(logFile, os.Stderr), nil))
 	log.Info("started", "version", version, "machine_id", m.MachineID)
 
 	ctx, stop := signal.NotifyContext(runContext(), os.Interrupt, syscall.SIGTERM)

@@ -30,7 +30,12 @@ func TestJobHelper(t *testing.T) {
 }
 
 // A stop ends the pack's children too: the job, not the pack, decides how long they live.
-func TestKillGroupEndsChildren(t *testing.T) {
+func TestKillGroupEndsChildren(t *testing.T) { endsChildren(t, true) }
+
+// Closing the job alone ends them: kill-on-close, which is what happens when the program dies.
+func TestClosingTheJobEndsChildren(t *testing.T) { endsChildren(t, false) }
+
+func endsChildren(t *testing.T, kill bool) {
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestJobHelper$")
 	cmd.Env = append(os.Environ(), "LIGAX_JOB_HELPER=pack", "LIGAX_JOB_PID="+pidFile)
@@ -56,9 +61,14 @@ func TestKillGroupEndsChildren(t *testing.T) {
 	}
 	defer windows.CloseHandle(child)
 
-	killGroup(cmd)
-	_ = cmd.Wait()
-	release(cmd)
+	if kill {
+		killGroup(cmd)
+		_ = cmd.Wait()
+		release(cmd)
+	} else {
+		release(cmd) // the pack itself is still running: only its job is closed
+		_ = cmd.Wait()
+	}
 	if ev, _ := windows.WaitForSingleObject(child, 10_000); ev != windows.WAIT_OBJECT_0 {
 		t.Fatal("the pack's child outlived the stop")
 	}

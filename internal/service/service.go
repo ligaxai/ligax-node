@@ -1,6 +1,6 @@
-// Package service installs the program as a systemd service on Linux, so it starts with the machine
-// and comes back after a crash. Run as root it is a system service; otherwise the user's own, which
-// needs no administrator but runs only while the user is logged in unless lingering is on.
+// Package service installs the program so it starts on its own and comes back after a crash: a
+// systemd service on Linux (service_linux.go), a LaunchAgent on a Mac (service_darwin.go), a Windows
+// service (service_windows.go). Elsewhere Default says ErrUnsupported.
 package service
 
 import (
@@ -13,12 +13,12 @@ import (
 
 const Name = "ligax-node"
 
-// ExitRemoved is the run's exit status when the machine was removed: systemd must not restart it.
+// ExitRemoved is the run's exit status when the machine was removed: no service manager restarts it.
 const ExitRemoved = 3
 
-var ErrUnsupported = errors.New("installing a service is Linux only in this version; start `ligax-node run` yourself")
+var ErrUnsupported = errors.New("installing a service is not supported on this system; start `ligax-node run` yourself")
 
-// Runner runs systemctl; tests replace it.
+// Runner runs systemctl or launchctl; tests replace it.
 type Runner func(name string, args ...string) error
 
 // SystemState and SystemBin are where a root-installed service keeps its state and its program.

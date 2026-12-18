@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,6 +41,7 @@ func selftest(ctx context.Context, line []byte) {
 
 	var provedB float64
 	var firstWord int
+	proved := false // not provedB == 0: a base sent without params_b is 0 and can still answer
 	tooBig, failures := 0, 0
 	for i, b := range bases {
 		emit(map[string]any{"t": "progress", "progress": float64(i*100) / float64(len(bases)),
@@ -53,7 +53,7 @@ func selftest(ctx context.Context, line []byte) {
 		var p *Problem
 		switch {
 		case err == nil:
-			provedB, firstWord = b.ParamsB, ms
+			provedB, firstWord, proved = b.ParamsB, ms, true
 		case errors.As(err, &p) && p.Code == "out_of_memory":
 			tooBig++
 		default:
@@ -64,7 +64,7 @@ func selftest(ctx context.Context, line []byte) {
 		}
 	}
 	emit(map[string]any{"t": "progress", "progress": 100, "message": "done"})
-	if provedB == 0 {
+	if !proved {
 		reason := "other"
 		if tooBig > 0 && failures == 0 {
 			reason = "low_memory"
@@ -107,8 +107,7 @@ func firstWordMS(ctx context.Context, l *llama, message string) (int, error) {
 		{"role": "user", "content": message + "\nSay hello."}}})
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(cctx, http.MethodPost, l.url("/v1/chat/completions"), bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
+	req := l.post(cctx, "/v1/chat/completions", body)
 	start := time.Now()
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {

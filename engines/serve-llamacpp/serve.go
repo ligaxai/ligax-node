@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,8 +14,9 @@ import (
 // MaxBody is the largest chat body accepted: an agent's messages and tools, with room to spare.
 const MaxBody = 16 << 20
 
-// DrainTimeout is how long running answers may finish after a stop, inside SPEC's 30 s.
-const DrainTimeout = 25 * time.Second
+// DrainTimeout is how long running answers may finish after a stop. With llama-server's polite stop
+// (up to 5 s) it stays well inside SPEC's 30 s, after which the program kills the whole group.
+const DrainTimeout = 20 * time.Second
 
 // serve loads the base and adapters, answers chats on 127.0.0.1:<port> until told to stop, then lets
 // running answers finish and ends llama-server. It returns only on a failure; a clean stop exits 0
@@ -49,7 +49,7 @@ func serve(ctx context.Context, req Request) error {
 		ln.Close()
 		return err
 	}
-	srv := &http.Server{Handler: proxy(l, NewRouter(req)), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: proxy(l, NewRouter(req), req.Port), ReadHeaderTimeout: 10 * time.Second}
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(ln) }()
 	emit(map[string]any{"t": "ready", "port": req.Port})
@@ -72,13 +72,27 @@ func serve(ctx context.Context, req Request) error {
 }
 
 // proxy is the one route the program needs: POST /v1/chat/completions, with `lora` set by the router.
-// Everything else of llama-server's (slots, props, adapter changes, tokenize) is unreachable.
-func proxy(l *llama, rt Router) http.Handler {
+// Nothing else of llama-server's (slots, props, adapter changes, tokenize) is reachable through it, and
+// llama-server itself answers only callers holding this run's key.
+//
+// Only the program calls it, so a request from a web page is refused: any Origin header, or a Host
+// that is not this port on loopback (DNS rebinding). Browsers always send Origin on a cross-site POST.
+func proxy(l *llama, rt Router, port int) http.Handler {
+	hosts := map[string]bool{fmt.Sprintf("127.0.0.1:%d", port): true, fmt.Sprintf("localhost:%d", port): true}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" || !hosts[r.Host] {
+			apiError(w, http.StatusForbidden, "forbidden", "only this machine's program may call this server")
+			return
+		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
-		if err != nil {
+		var tooLarge *http.MaxBytesError
+		switch {
+		case errors.As(err, &tooLarge):
 			apiError(w, http.StatusRequestEntityTooLarge, "too_large", "the message is too large")
+			return
+		case err != nil: // the caller went away mid-message
+			apiError(w, http.StatusBadRequest, "bad_request", "the message was cut off")
 			return
 		}
 		out, err := rt.Rewrite(body)
@@ -90,8 +104,7 @@ func proxy(l *llama, rt Router) http.Handler {
 			apiError(w, http.StatusBadRequest, "bad_request", "the body must be a JSON object")
 			return
 		}
-		up, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, l.url("/v1/chat/completions"), bytes.NewReader(out))
-		up.Header.Set("Content-Type", "application/json")
+		up := l.post(r.Context(), "/v1/chat/completions", out)
 		if a := r.Header.Get("Accept"); a != "" {
 			up.Header.Set("Accept", a)
 		}

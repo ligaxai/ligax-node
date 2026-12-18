@@ -85,6 +85,9 @@ type Status struct {
 type Store struct{ Dir string }
 
 func Open(dir string) (*Store, error) {
+	if err := mayOpen(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}

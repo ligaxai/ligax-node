@@ -16,7 +16,15 @@ import (
 // stop, a crash of the pack, or the program itself ending (its handles close) ends them all and no
 // child escapes. The pack starts suspended and is put in the job before its first instruction:
 // otherwise a child started in that moment would be outside it.
-var jobs sync.Map // *exec.Cmd -> windows.Handle
+var jobs sync.Map // *exec.Cmd -> *job
+
+// job guards its handle: a stop's kill and the wait's release can race, and a closed handle's value
+// can be reused at once by another pack's new job, which a late TerminateJobObject would then end.
+type job struct {
+	mu     sync.Mutex
+	h      windows.Handle
+	closed bool
+}
 
 func ownGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED}
@@ -24,15 +32,15 @@ func ownGroup(cmd *exec.Cmd) {
 
 // started puts the suspended pack in a new job and lets it run. On any error the pack is killed.
 func started(cmd *exec.Cmd) error {
-	job, err := newJob()
+	h, err := newJob()
 	if err == nil {
-		err = assign(job, uint32(cmd.Process.Pid))
+		err = assign(h, uint32(cmd.Process.Pid))
 		if err != nil {
-			windows.CloseHandle(job)
+			windows.CloseHandle(h)
 		}
 	}
 	if err == nil {
-		jobs.Store(cmd, job)
+		jobs.Store(cmd, &job{h: h})
 		err = resume(uint32(cmd.Process.Pid))
 	}
 	if err != nil {
@@ -100,8 +108,13 @@ func resume(pid uint32) error {
 
 // killGroup ends the pack and everything in its job.
 func killGroup(cmd *exec.Cmd) {
-	if job, ok := jobs.Load(cmd); ok {
-		_ = windows.TerminateJobObject(job.(windows.Handle), 1)
+	if v, ok := jobs.Load(cmd); ok {
+		j := v.(*job)
+		j.mu.Lock()
+		if !j.closed {
+			_ = windows.TerminateJobObject(j.h, 1)
+		}
+		j.mu.Unlock()
 	}
 	if cmd.Process != nil {
 		_ = cmd.Process.Kill()
@@ -110,7 +123,13 @@ func killGroup(cmd *exec.Cmd) {
 
 // release closes the job once the pack has been waited for; kill-on-close ends anything it left.
 func release(cmd *exec.Cmd) {
-	if job, ok := jobs.LoadAndDelete(cmd); ok {
-		windows.CloseHandle(job.(windows.Handle))
+	if v, ok := jobs.LoadAndDelete(cmd); ok {
+		j := v.(*job)
+		j.mu.Lock()
+		if !j.closed {
+			windows.CloseHandle(j.h)
+			j.closed = true
+		}
+		j.mu.Unlock()
 	}
 }

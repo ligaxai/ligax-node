@@ -131,3 +131,26 @@ func TestRewrite(t *testing.T) {
 		}
 	}
 }
+
+// Tool calls are llama-server's (--jinja and the model's own template): the router must hand every
+// tool field on exactly as sent.
+func TestRewriteKeepsTools(t *testing.T) {
+	rt := NewRouter(Request{Base: Base{RepoID: "b"}, Adapters: []Adapter{{Name: "ft-a", Format: FormatGGUF}}})
+	in := `{"model":"ft-a","messages":[{"role":"user","content":"hi"}],` +
+		`"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}}],` +
+		`"tool_choice":"auto","parallel_tool_calls":false}`
+	out, err := rt.Rewrite([]byte(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a, b map[string]any
+	_ = json.Unmarshal([]byte(in), &a)
+	_ = json.Unmarshal(out, &b)
+	for _, k := range []string{"tools", "tool_choice", "parallel_tool_calls", "messages"} {
+		x, _ := json.Marshal(a[k])
+		y, _ := json.Marshal(b[k])
+		if string(x) != string(y) {
+			t.Fatalf("%s changed: %s -> %s", k, x, y)
+		}
+	}
+}

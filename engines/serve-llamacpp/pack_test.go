@@ -255,3 +255,31 @@ func TestSelftest(t *testing.T) {
 		t.Fatalf("nothing fits: low_memory, got %s", string(f.Raw))
 	}
 }
+
+// Only the program may call the proxy: a web page's request (any Origin) or a rebound name (a Host
+// that is not loopback and this port) is refused before anything reaches llama-server.
+func TestRefusesBrowsers(t *testing.T) {
+	port := freeTestPort(t)
+	run, _ := running(t, "", map[string]any{"v": 1, "port": port,
+		"base": map[string]any{"repo_id": "b", "path": baseFile(t)}})
+	defer run.Stop()
+	body := `{"model":"b","messages":[{"role":"user","content":"hi"}]}`
+	for name, set := range map[string]func(*http.Request){
+		"origin": func(r *http.Request) { r.Header.Set("Origin", "https://example.com") },
+		"host":   func(r *http.Request) { r.Host = "attacker.example:" + itoa(port) },
+	} {
+		req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+itoa(port)+"/v1/chat/completions", strings.NewReader(body))
+		set(req)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: got %d, want 403", name, res.StatusCode)
+		}
+	}
+	if code, _ := chat(t, port, "b"); code != 200 {
+		t.Fatalf("the program's own call must still work, got %d", code)
+	}
+}

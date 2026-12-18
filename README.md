@@ -39,8 +39,16 @@ command line while it runs. Run every command as the user who joined; joined wit
 rest too.
 
 After `join` the machine waits until a person approves it in LigaX, comparing the code the program prints
-with the one on the screen. On Linux `join` installs a systemd service: as root, a system service that runs a copy of the
-program kept in `/usr/local/lib/ligax-node`; otherwise the user's own. In this version Windows and Mac join and report, but take no work.
+with the one on the screen. `join` then installs a service, so the program starts on its own and comes back after a crash:
+
+- **Linux:** a systemd service. As root, a system service that runs a copy of the program kept in
+  `/usr/local/lib/ligax-node`; otherwise the user's own.
+- **Windows:** a Windows service, so `join` needs PowerShell run as administrator. It runs as its own
+  account (`NT SERVICE\ligax-node`), starts with Windows, runs a copy in `%ProgramFiles%\LigaX\ligax-node`
+  and keeps its state in `%ProgramData%\ligax-node`, which only administrators and the service can open.
+  Run every command as administrator.
+- **Mac:** a LaunchAgent, started when you sign in. Join as yourself, never with `sudo`; the state is in
+  `~/Library/Application Support/ligax-node`.
 
 **The machine's own policy** (optional, owned by its administrator; `/etc/ligax-node/policy.yaml`) can only
 restrict what LigaX may do here, and LigaX cannot change it. A file the program cannot read fully means

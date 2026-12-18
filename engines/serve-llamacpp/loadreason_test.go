@@ -22,6 +22,17 @@ func TestLoadReason(t *testing.T) {
 		t.Fatalf("a model that does not fit is out_of_memory, got %s", code)
 	}
 
+	// A warning about pinned memory is not a model that does not fit.
+	warn := `0.01.000.000 W ggml_backend_cuda_host_malloc: failed to allocate 512.00 MiB of pinned memory
+0.01.000.100 E llama_model_load: error loading model: unknown model architecture: 'x'`
+	if code, _ := loadReason(warn, nil); code != "failed" {
+		t.Fatalf("a pinned-memory warning is not out_of_memory, got %s", code)
+	}
+	// Paths the pack did not pass are cut to names too.
+	dll := `0.00.001.000 E load_backend: failed to load C:\Users\someone\AppData\pack\ggml-cuda.dll from /Users/someone/x/libggml.dylib`
+	if _, msg := loadReason(dll, nil); strings.Contains(msg, "someone") || !strings.Contains(msg, "ggml-cuda.dll") {
+		t.Fatalf("%q", msg)
+	}
 	if _, msg := loadReason("", nil); !strings.HasSuffix(msg, "no output") {
 		t.Fatalf("%q", msg)
 	}

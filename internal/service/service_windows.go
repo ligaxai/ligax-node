@@ -39,6 +39,11 @@ func Default(stateDir string) (*Service, error) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		return nil, errNotAdmin
 	}
+	// The service always reads %ProgramData%\ligax-node; a join kept elsewhere would leave it with
+	// nothing to run.
+	if os.Getenv("LIGAX_NODE_STATE") != "" {
+		return nil, errors.New("LIGAX_NODE_STATE is for testing; the Windows service keeps its state in %ProgramData%\\ligax-node")
+	}
 	pf := os.Getenv("ProgramFiles")
 	if pf == "" {
 		pf = `C:\Program Files`
@@ -50,16 +55,24 @@ func Default(stateDir string) (*Service, error) {
 // service. It restarts after a crash; a stop it reports itself (removed, or told to stop) is final,
 // which is how a removed machine stays stopped.
 func (s *Service) Install() error {
-	exe, err := install(s.Exe, s.BinDir)
-	if err != nil {
-		return fmt.Errorf("copying the program to %s: %w", s.BinDir, err)
-	}
-	s.Exe = exe
 	m, err := mgr.Connect()
 	if err != nil {
 		return err
 	}
 	defer m.Disconnect()
+	old, oerr := m.OpenService(Name)
+	if oerr == nil {
+		// Joined again: stop the old service first, or Windows refuses to replace its running program.
+		_ = stopAndWait(old)
+	}
+	exe, err := install(s.Exe, s.BinDir)
+	if err != nil {
+		if old != nil {
+			old.Close()
+		}
+		return fmt.Errorf("copying the program to %s: %w", s.BinDir, err)
+	}
+	s.Exe = exe
 
 	cfg := mgr.Config{
 		DisplayName:      "LigaX node",
@@ -69,15 +82,25 @@ func (s *Service) Install() error {
 		ServiceStartName: state.ServiceAccount,
 		SidType:          windows.SERVICE_SID_TYPE_UNRESTRICTED,
 	}
-	sv, err := m.OpenService(Name)
-	if err == nil { // joined again: point the old service at this copy
-		_ = stopAndWait(sv)
-		cfg.BinaryPathName = `"` + exe + `" run`
-		err = sv.UpdateConfig(cfg)
-	} else {
-		sv, err = m.CreateService(Name, exe, cfg, "run")
-	}
-	if err != nil {
+	var sv *mgr.Service
+	if oerr == nil {
+		// UpdateConfig sends every field as it is, so start from the service's own (a ServiceType of
+		// 0 is refused by ChangeServiceConfig).
+		sv = old
+		cur, err := sv.Config()
+		if err != nil {
+			sv.Close()
+			return err
+		}
+		cur.BinaryPathName = `"` + exe + `" run`
+		cur.DisplayName, cur.Description = cfg.DisplayName, cfg.Description
+		cur.StartType, cur.DelayedAutoStart = cfg.StartType, cfg.DelayedAutoStart
+		cur.ServiceStartName, cur.SidType = cfg.ServiceStartName, cfg.SidType
+		if err := sv.UpdateConfig(cur); err != nil {
+			sv.Close()
+			return err
+		}
+	} else if sv, err = m.CreateService(Name, exe, cfg, "run"); err != nil {
 		return err
 	}
 	defer sv.Close()
