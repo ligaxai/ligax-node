@@ -25,8 +25,10 @@ import (
 
 	"github.com/ligaxai/ligax-node/internal/agent"
 	"github.com/ligaxai/ligax-node/internal/check"
+	"github.com/ligaxai/ligax-node/internal/guard"
 	"github.com/ligaxai/ligax-node/internal/host"
 	"github.com/ligaxai/ligax-node/internal/policy"
+	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/service"
 	"github.com/ligaxai/ligax-node/internal/state"
 	"github.com/ligaxai/ligax-node/internal/wedge"
@@ -34,8 +36,8 @@ import (
 )
 
 // Set by release builds: -ldflags "-X main.version=… -X main.defaultWedge=https://…
-// -X main.defaultStorage=host/bucket,… -X main.defaultOrderKey=<base64url>" (the storage list and the order
-// key move into the signed release list in M8).
+// -X main.defaultStorage=host/bucket,… -X main.defaultOrderKey=<base64url> -X main.defaultPacks=engine=image,…"
+// (the storage list, the order key and the pack images move into the signed release list in M8).
 //
 // The order key is the public half of the key only LigaX's signer holds. It comes with the program, never
 // from Wedge's join answer: a taken-over Wedge could otherwise hand a joining machine its own key and sign
@@ -45,6 +47,7 @@ var (
 	defaultWedge    = ""
 	defaultStorage  = ""
 	defaultOrderKey = ""
+	defaultPacks    = ""
 )
 
 const usage = `ligax-node lets this machine train and serve models for LigaX.
@@ -128,6 +131,7 @@ func join(args []string) error {
 	noService := fs.Bool("no-service", false, "do not install a service; start `ligax-node run` yourself")
 	storage := fs.String("storage", defaultStorage, "buckets order links may point into, host/bucket,… (for testing)")
 	orderKey := fs.String("order-key", defaultOrderKey, "LigaX's order key, base64url (for testing)")
+	packList := fs.String("packs", defaultPacks, "pack images by digest, engine=image,… (for testing)")
 	code, rest := "", args
 	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		code, rest = rest[0], rest[1:]
@@ -152,6 +156,10 @@ func join(args []string) error {
 		return err
 	}
 	pinned, err := parseOrderKey(*orderKey)
+	if err != nil {
+		return err
+	}
+	packs, err := parsePacks(*packList)
 	if err != nil {
 		return err
 	}
@@ -222,7 +230,7 @@ func join(args []string) error {
 	}
 	if err := store.SaveMachine(state.Machine{Wedge: client.Base, MachineID: answer.MachineID,
 		MatchSalt: answer.MatchSalt, OrderKey: protocol.B64.EncodeToString(pinned), JoinedAt: time.Now().UTC(),
-		PollSeconds: answer.PollSeconds, Storage: buckets}); err != nil {
+		PollSeconds: answer.PollSeconds, Storage: buckets, Packs: packs}); err != nil {
 		return err
 	}
 	joined = true
@@ -280,9 +288,26 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(runContext(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	mgr := &runs.Manager{
+		Dir: store.Dir, Storage: m.Storage, Packs: m.Packs, Launcher: runs.NewLauncher(ctx), Wedge: client,
+		Token: func(ctx context.Context) (string, error) { return client.Token(ctx, m.MachineID, key) },
+		Log:   log, Memory: host.Meminfo, Free: host.DiskFree, ReservePct: guard.DefaultReservePct,
+		Limits: func() *protocol.Limits {
+			l, err := policy.Load(policy.Path())
+			if err != nil {
+				return &protocol.Limits{NoTraining: true, NoChat: true} // broken: allow nothing (R1.7)
+			}
+			return l
+		},
+		Paused: store.Paused,
+	}
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
-		PolicyPath: policy.Path()}
+		PolicyPath: policy.Path(), Runs: mgr}
+	mgr.Resume(ctx)
+	go mgr.Send(ctx)
 	err = a.Run(ctx)
+	// Told to stop: the run saves a checkpoint and waits on disk for the next start.
+	mgr.Wait()
 	if ctx.Err() != nil {
 		log.Info("stopped")
 		return nil
@@ -527,6 +552,26 @@ func leave(uninstall bool) error {
 	exe, _ := os.Executable()
 	fmt.Println("Uninstalled. Delete the program itself:", exe)
 	return nil
+}
+
+// parsePacks reads `engine=image,…`, each image by digest (runs.CheckImage).
+func parsePacks(text string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, item := range strings.Split(text, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		name, image, ok := strings.Cut(item, "=")
+		if !ok || name == "" {
+			return nil, fmt.Errorf("--packs: %q is not engine=image", item)
+		}
+		if err := runs.CheckImage(image); err != nil {
+			return nil, fmt.Errorf("--packs %s: %w", name, err)
+		}
+		out[name] = image
+	}
+	return out, nil
 }
 
 // parseStorage reads `host/bucket,host/bucket`. An empty list is allowed: every order with a link is

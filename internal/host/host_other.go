@@ -31,6 +31,9 @@ func System(ctx context.Context) protocol.System {
 
 func Meminfo() (total, available uint64, ok bool) { return 0, 0, false }
 
+// DiskFree is not read here yet; nil, so a run's disk checks are skipped and the trainer's own hold.
+func DiskFree(string) *uint64 { return nil }
+
 func Pressure() *float64 { return nil }
 
 func Read(ctx context.Context, disk string) Readings {

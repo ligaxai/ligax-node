@@ -3,8 +3,8 @@
 // stops for good only when Wedge says the machine was removed or rejected.
 //
 // Orders are checked against the key pinned at join, the storage list and the order log (protocol
-// v2). This version carries out `recheck` and `remove`; every other action is reported refused as
-// "not in this version". Training and serving come with the packs (M4c, M5).
+// v2). This version carries out `recheck`, `remove`, `train.start` and `train.stop` (M4c, through
+// Runs); every other action is reported refused as "not in this version". Serving comes with M5.
 package agent
 
 import (
@@ -20,6 +20,7 @@ import (
 
 	"github.com/ligaxai/ligax-node/internal/host"
 	"github.com/ligaxai/ligax-node/internal/policy"
+	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/state"
 	"github.com/ligaxai/ligax-node/internal/wedge"
 	"github.com/ligaxai/ligax-node/protocol"
@@ -51,6 +52,8 @@ type Agent struct {
 	Read func(ctx context.Context) host.Readings
 	// Sleep waits, or returns early when ctx ends; tests make it instant.
 	Sleep func(ctx context.Context, d time.Duration) error
+	// Runs carries out training orders. Nil: they are refused as not in this version.
+	Runs *runs.Manager
 
 	window  host.Window
 	status  state.Status
@@ -170,10 +173,17 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		Models:   json.RawMessage("[]"),
 		Bases:    json.RawMessage("[]"),
 		SelfTest: json.RawMessage("null"),
-		Running:  []protocol.Running{},
+		Running:  a.running(),
 		Paused:   a.Store.Paused(),
 		Limits:   limits,
 	}
+}
+
+func (a *Agent) running() []protocol.Running {
+	if a.Runs == nil {
+		return []protocol.Running{}
+	}
+	return a.Runs.Running()
 }
 
 // waiting prints the match code the machine works out from its own key, never Wedge's copy.
@@ -195,6 +205,9 @@ func (a *Agent) waiting() {
 
 func (a *Agent) removed(code string) error {
 	a.Log.Warn("machine left LigaX", "reason", code)
+	if a.Runs != nil {
+		a.Runs.Forget() // stops the run and deletes LigaX's files: data, checkpoints, bases
+	}
 	if err := a.Store.Forget(); err != nil {
 		a.Log.Error("could not delete the machine key", "error", err.Error())
 	}
@@ -250,6 +263,11 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		}
 		switch o.Action {
 		case "recheck", "remove":
+		case "train.start", "train.stop":
+			if a.Runs != nil {
+				break
+			}
+			fallthrough
 		default:
 			a.Log.Info("order refused: not carried out by this version", "order_id", o.ID, "action", o.Action)
 			a.report(ctx, token, protocol.Report{
@@ -263,6 +281,19 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			return nil
 		}
 		a.Log.Info("order carried out", "order_id", o.ID, "action", o.Action, "seq", o.Seq)
+		switch o.Action {
+		case "train.start":
+			// Taken: the run's first report carries the order's id. Refused: Wedge places it elsewhere.
+			if code := a.Runs.Start(ctx, o.ID, *o.Args.(*protocol.TrainStart)); code != "" {
+				a.Log.Info("run refused", "order_id", o.ID, "code", code)
+				a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportRefused, Code: code})
+			}
+			continue
+		case "train.stop":
+			s := o.Args.(*protocol.TrainStop)
+			a.Runs.Stop(o.ID, s.JobID, s.Attempt)
+			continue
+		}
 		a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportDone})
 		if o.Action == "remove" {
 			return a.removed(protocol.CodeRemoved)

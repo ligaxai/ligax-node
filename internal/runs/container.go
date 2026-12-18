@@ -1,0 +1,127 @@
+package runs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"time"
+)
+
+// imageRef is a pack image by digest only (M4-D1): a tag can be moved to other code, a digest cannot.
+// A bare image id (sha256:<hex>, the hash of the image's config and so of its layers) is as fixed; it
+// names an image already on this machine, for test machines until the release list (M8).
+var imageRef = regexp.MustCompile(`^([a-z0-9][a-z0-9._/:-]{0,254}@)?sha256:[0-9a-f]{64}$`)
+
+// CheckImage says whether ref may name a pack image.
+func CheckImage(ref string) error {
+	if !imageRef.MatchString(ref) {
+		return errors.New("a pack image must be named by digest: <registry>/<path>@sha256:<64 hex>, or sha256:<64 hex>")
+	}
+	return nil
+}
+
+// Mount is a host folder the pack sees at the same path, read-only unless Write.
+type Mount struct {
+	Path  string
+	Write bool
+}
+
+// Launcher turns a pack image into the command that runs it, and removes what is left of a run.
+type Launcher interface {
+	Command(image, name string, mounts []Mount) ([]string, error)
+	Remove(name string)
+}
+
+// Docker runs a pack the way engine/SPEC.md and R5.5 ask: as this program's own user, never root; a
+// read-only root; no network; no capabilities and no way to gain any; no Docker socket; only the
+// run's own folders, the base read-only. /tmp is a tmpfs that cannot run code; Triton gets its own
+// small tmpfs that can, because it compiles its kernels there.
+type Docker struct {
+	// Binary is the docker client, "docker" unless set.
+	Binary string
+	// GPUs adds --gpus all; off on a machine with no NVIDIA GPU, where Docker would refuse the flag.
+	GPUs bool
+	UID  int
+	GID  int
+}
+
+func (d Docker) bin() string {
+	if d.Binary == "" {
+		return "docker"
+	}
+	return d.Binary
+}
+
+func (d Docker) Command(image, name string, mounts []Mount) ([]string, error) {
+	if err := CheckImage(image); err != nil {
+		return nil, err
+	}
+	cmd := []string{d.bin(), "run", "-i", "--rm", "--name", name, "--pull", "never",
+		"--user", strconv.Itoa(d.UID) + ":" + strconv.Itoa(d.GID),
+		"--read-only", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--pids-limit", "4096", "--ipc", "private",
+		"--tmpfs", "/tmp:rw,noexec,nosuid,size=4g",
+		"--tmpfs", "/var/cache/triton:rw,exec,nosuid,mode=1777,size=1g",
+	}
+	if d.GPUs {
+		cmd = append(cmd, "--gpus", "all")
+	}
+	for _, m := range mounts {
+		if !safePath(m.Path) {
+			return nil, fmt.Errorf("a pack folder path holds a character Docker reads specially: %q", m.Path)
+		}
+		v := m.Path + ":" + m.Path + ":ro"
+		if m.Write {
+			v = m.Path + ":" + m.Path + ":rw"
+		}
+		cmd = append(cmd, "-v", v)
+	}
+	return append(cmd, image), nil
+}
+
+// Remove takes away the run's container if it outlived its client: the engine kills the docker client,
+// and a killed client leaves its container running.
+func (d Docker) Remove(name string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, d.bin(), "rm", "-f", name).Run()
+}
+
+// Pull fetches a pack image by digest ahead of a run. The run itself never pulls (--pull never), so the
+// code that runs is exactly what was pulled by digest.
+func (d Docker) Pull(ctx context.Context, image string) error {
+	if err := CheckImage(image); err != nil {
+		return err
+	}
+	if exec.CommandContext(ctx, d.bin(), "image", "inspect", image).Run() == nil {
+		return nil
+	}
+	out, err := exec.CommandContext(ctx, d.bin(), "pull", "--quiet", image).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("pulling the pack image failed: %s", tail(string(out), 200))
+	}
+	return nil
+}
+
+// safePath keeps -v's own separators out of a path: the program's folders never hold them.
+func safePath(p string) bool {
+	if p == "" || p[0] != '/' {
+		return false
+	}
+	for _, c := range p {
+		if c == ':' || c == ',' || c < ' ' {
+			return false
+		}
+	}
+	return true
+}
+
+func tail(s string, n int) string {
+	if len(s) > n {
+		return s[len(s)-n:]
+	}
+	return s
+}

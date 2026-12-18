@@ -217,6 +217,15 @@ machine's log, never carried out twice. `adapter` is set only with `done`, after
 files against it (R5.5a) before it accepts the run. `409 attempt_superseded` means the run moved: stop it and
 delete its files. Reports that could not be sent are kept and sent in order when Wedge is back (R1.9).
 
+A `train.start` is taken by the run's first report (`preparing`, with the order's `order_id`), or refused with a
+code Wedge reads as "place it elsewhere": `busy` (a run is already here), `no_engine` (no pack for that engine on
+this machine), `no_training` (the machine's own policy) or `paused`. A `train.stop` for the run is reported `done`,
+and the run's own `stopped` report follows once its trainer saved and ended; a `train.stop` for a run this machine
+does not hold is answered with that run's `stopped` at once, so a cancel never waits on a machine that has nothing.
+A run's files (data, checkpoints, adapter) are deleted once Wedge took its last report (R5.6); bases stay for the
+next run, and go with everything else on `remove`. A run the program had to leave (it was stopped or restarted)
+goes on from its last checkpoint at the next start, without reporting its order again.
+
 ## Uploads
 
 Upload links are asked for when a run uploads, never carried in its order: a link made when a run is handed

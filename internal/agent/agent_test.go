@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ligaxai/ligax-node/internal/host"
+	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/state"
 	"github.com/ligaxai/ligax-node/internal/wedge"
 	"github.com/ligaxai/ligax-node/protocol"
@@ -372,5 +373,31 @@ func TestAServerErrorPageMeansOffline(t *testing.T) {
 	st, _ := r.agent.Store.Status()
 	if st.State != "offline" {
 		t.Fatalf("status = %+v", st)
+	}
+}
+
+func TestTrainOrdersGoToTheRunsAndARefusalSaysWhy(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.agent.Machine.Storage = protocol.Storage{{Host: "storage.googleapis.com", Name: "ligax-runs"}}
+	// A machine whose program carries out runs but has no trainer for this engine: refused by name, so
+	// Wedge places the run elsewhere at once.
+	r.agent.Runs = &runs.Manager{Dir: r.agent.Store.Dir, Log: r.agent.Log, Storage: r.agent.Machine.Storage}
+	link := func(n string) string { return "https://storage.googleapis.com/ligax-runs/" + n }
+	sum := strings.Repeat("1", 64)
+	start := `{"job_id":"j-1","attempt":1,"engine":"train-torch","base":{"repo_id":"o/m","revision":"r",` +
+		`"files":[{"name":"m.safetensors","link":"` + link("m") + `","sha256":"` + sum + `"}]},"method":"lora",` +
+		`"settings":{},"links":{"dataset":{"link":"` + link("d") + `","sha256":"` + sum + `"},"held_out":null}}`
+	r.wedge.orders = []protocol.Signed{r.order("o-1", 1, "train.start", start)}
+	r.run(1)
+	if got := r.reports(); len(got) != 1 || got[0] != "o-1:refused:"+runs.CodeNoEngine {
+		t.Fatalf("reports = %v", got)
+	}
+	// Without Runs (an older build), training is not in this version.
+	r.agent.Runs = nil
+	r.wedge.orders = []protocol.Signed{r.order("o-2", 2, "train.stop", `{"job_id":"j-1","attempt":1}`)}
+	r.run(1)
+	if got := r.reports(); len(got) != 2 || got[1] != "o-2:refused:not_in_this_version" {
+		t.Fatalf("reports = %v", got)
 	}
 }

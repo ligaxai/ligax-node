@@ -246,6 +246,17 @@ func (c *Client) Report(ctx context.Context, token string, r protocol.Report) er
 	return c.post(ctx, "/machines/agent/v1/report", token, r, &a)
 }
 
+// Uploads asks for a link per file of a finished run. Every link is still checked against the bucket
+// list by the caller: this answer is not signed.
+func (c *Client) Uploads(ctx context.Context, token string, r protocol.UploadRequest) (*protocol.UploadAnswer, error) {
+	r.Protocol = 1
+	var a protocol.UploadAnswer
+	if err := c.post(ctx, "/machines/agent/v1/uploads", token, r, &a); err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
 func short(s string, n int) string {
 	if r := []rune(s); len(r) > n {
 		return string(r[:n]) + "…"

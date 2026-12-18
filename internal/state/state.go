@@ -63,6 +63,9 @@ type Machine struct {
 	// Storage is where order links may point. Release builds carry LigaX's list (M8); until then
 	// `join --storage` writes it, for the lane's own test machines only. Never taken from Wedge.
 	Storage protocol.Storage `json:"storage,omitempty"`
+	// Packs are the pack images by digest, engine name to image. Release builds carry them in the signed
+	// release list (M8); until then `join --packs` writes them, for the lane's own test machines only.
+	Packs map[string]string `json:"packs,omitempty"`
 }
 
 // OrderLog is what this machine carried out, kept across restarts (protocol v2): the highest seq,

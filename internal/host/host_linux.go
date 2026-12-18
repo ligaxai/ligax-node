@@ -106,6 +106,9 @@ func Pressure() *float64 {
 	return nil
 }
 
+// DiskFree is the space a program may still write under path; nil when it cannot be read.
+func DiskFree(path string) *uint64 { return diskFree(path) }
+
 func diskFree(path string) *uint64 {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {

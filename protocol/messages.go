@@ -80,13 +80,80 @@ type Heartbeat struct {
 }
 
 // Report tells Wedge what became of an order, or how a run is going (SPEC "Reports"). An order that
-// is not a run's carries only OrderID, State (`done` or `refused`) and, when refused, Code.
+// is not a run's carries only OrderID, State (`done` or `refused`) and, when refused, Code. A run's
+// report carries JobID and Attempt, and the rest as the run has them.
 type Report struct {
-	Protocol int    `json:"protocol"`
-	OrderID  string `json:"order_id,omitempty"`
-	State    string `json:"state"`
-	Code     string `json:"code,omitempty"`
-	Message  string `json:"message,omitempty"`
+	Protocol int            `json:"protocol"`
+	OrderID  string         `json:"order_id,omitempty"`
+	JobID    string         `json:"job_id,omitempty"`
+	Attempt  int            `json:"attempt,omitempty"`
+	State    string         `json:"state"`
+	Progress *int           `json:"progress,omitempty"`
+	Code     string         `json:"code,omitempty"`
+	Message  string         `json:"message,omitempty"`
+	Metrics  []Metric       `json:"metrics,omitempty"`
+	Usage    *Usage         `json:"usage,omitempty"`
+	Adapter  *AdapterReport `json:"adapter,omitempty"`
+}
+
+// Metric is one point of a run's curve; a field the trainer did not give is left out.
+type Metric struct {
+	Step         int      `json:"step"`
+	Loss         *float64 `json:"loss,omitempty"`
+	EvalLoss     *float64 `json:"eval_loss,omitempty"`
+	LearningRate *float64 `json:"learning_rate,omitempty"`
+	Epoch        *float64 `json:"epoch,omitempty"`
+}
+
+// Usage only ever grows within a run: Wedge keeps the largest it was told.
+type Usage struct {
+	GPUSeconds    float64 `json:"gpu_seconds"`
+	TrainedTokens *int64  `json:"trained_tokens,omitempty"`
+}
+
+// AdapterReport names the files a finished run stored, for Wedge to check against storage (R5.5a).
+type AdapterReport struct {
+	Format string        `json:"format"`
+	Files  []PlannedFile `json:"files"`
+}
+
+// PlannedFile is one file to upload, or one uploaded.
+type PlannedFile struct {
+	Name   string `json:"name"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// Run states a report may carry (SPEC "Reports").
+const (
+	RunPreparing = "preparing"
+	RunTraining  = "training"
+	RunSaving    = "saving"
+	RunUploading = "uploading"
+	RunDone      = "done"
+	RunFailed    = "failed"
+	RunStopped   = "stopped"
+)
+
+// UploadRequest asks for one link per file of a finished run (SPEC "Uploads").
+type UploadRequest struct {
+	Protocol int           `json:"protocol"`
+	JobID    string        `json:"job_id"`
+	Attempt  int           `json:"attempt"`
+	Files    []PlannedFile `json:"files"`
+}
+
+// UploadLink is a PUT link for one file, with the headers it was signed for, sent exactly as given.
+type UploadLink struct {
+	Name    string            `json:"name"`
+	Link    string            `json:"link"`
+	Headers map[string]string `json:"headers"`
+}
+
+type UploadAnswer struct {
+	Protocol  int          `json:"protocol"`
+	Links     []UploadLink `json:"links"`
+	ExpiresAt string       `json:"expires_at"`
 }
 
 // ReportRefused is the state of an order that was checked and not carried out, and
