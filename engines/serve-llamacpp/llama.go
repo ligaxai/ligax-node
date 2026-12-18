@@ -125,6 +125,9 @@ func startLlama(ctx context.Context, base string, adapters []string) (*llama, er
 		"--n-gpu-layers", "999",
 		"--ctx-size", strconv.Itoa(ContextTokens),
 		"--no-webui",
+		// One KV cache shared by every slot, so a single chat may use the whole context (the pinned
+		// build's default only when the slot count is automatic; said here so it never changes under us).
+		"--kv-unified",
 	}
 	for _, a := range adapters {
 		args = append(args, "--lora", a)

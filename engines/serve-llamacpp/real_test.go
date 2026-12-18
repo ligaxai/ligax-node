@@ -154,3 +154,18 @@ func TestRealSelftest(t *testing.T) {
 		t.Fatalf("selftest: %s", string(fin.Raw))
 	}
 }
+
+// An agent-length message (SPEC's 3,000 tokens) on the test base: logged, not judged, because the
+// 15M test base was trained on a context far shorter than any base LigaX offers. Its detail says why.
+func TestRealSelftestAgentLength(t *testing.T) {
+	f := realOrSkip(t)
+	run, err := realPack(f).Start(context.Background(), "selftest", map[string]any{"v": 1,
+		"agent_message_tokens": 3000, "memory_cap_bytes": 4 << 30,
+		"bases": []any{map[string]any{"repo_id": "ggml-org-dev/stories15M_MOE", "path": f.base, "params_b": 0.015}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range run.Events() {
+	}
+	t.Logf("3,000-token self-test on the test base: %s", string(run.Final().Raw))
+}

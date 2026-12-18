@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"sort"
@@ -43,6 +45,7 @@ func selftest(ctx context.Context, line []byte) {
 	var firstWord int
 	proved := false // not provedB == 0: a base sent without params_b is 0 and can still answer
 	tooBig, failures := 0, 0
+	why := "no base could be loaded and asked a message"
 	for i, b := range bases {
 		emit(map[string]any{"t": "progress", "progress": float64(i*100) / float64(len(bases)),
 			"message": "trying " + b.RepoID})
@@ -60,6 +63,9 @@ func selftest(ctx context.Context, line []byte) {
 			failures++
 		}
 		if err != nil {
+			if p != nil || errors.As(err, &p) {
+				why = p.Message
+			}
 			break // a larger base will not do better than this one did
 		}
 	}
@@ -70,7 +76,7 @@ func selftest(ctx context.Context, line []byte) {
 			reason = "low_memory"
 		}
 		emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": reason,
-			"detail": "no base could be loaded and asked a message"})
+			"detail": clip(why, 200)})
 		os.Exit(1)
 	}
 	emit(map[string]any{"t": "result", "proved": []string{"run"}, "train_up_to_b": nil,
@@ -115,7 +121,14 @@ func firstWordMS(ctx context.Context, l *llama, message string) (int, error) {
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return 0, &Problem{Code: "failed", Message: "the test message was refused"}
+		// llama-server's own reason (context size, a template error): it names no prompt text.
+		var e struct {
+			Error struct{ Message string } `json:"error"`
+		}
+		_ = json.NewDecoder(io.LimitReader(res.Body, 4<<10)).Decode(&e)
+		_, why := loadReason(e.Error.Message, nil)
+		return 0, &Problem{Code: "failed", Message: fmt.Sprintf("the test message was refused (%d): %s",
+			res.StatusCode, strings.TrimPrefix(why, "llama-server ended while loading: "))}
 	}
 	sc := bufio.NewScanner(res.Body)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
@@ -143,4 +156,11 @@ func firstWordMS(ctx context.Context, l *llama, message string) (int, error) {
 		}
 	}
 	return 0, &Problem{Code: "failed", Message: "the test message got no answer"}
+}
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
 }
