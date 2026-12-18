@@ -380,6 +380,9 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
         )
         metric = {"loss": _finite(loss), "learning_rate": _finite(lr), "epoch": round(epoch, 4)}
         hooks.emit("metric", step=n, tokens_seen=p.tokens_seen, **{k: v for k, v in metric.items() if v is not None})
+        last = n == total
+        if hooks.stop.is_set() and not last:
+            raise stopped()  # no eval is due on a step that ends the run early (as train-torch)
         if held and n % every == 0:
             ev = _evaluate(model, held, pad, cap, hooks.stop)
             if ev is None:
@@ -393,9 +396,8 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
                     p.bad_evals += 1
                     if p.bad_evals >= (s.early_stopping_patience or 0):
                         break  # no better for `patience` checks in a row: the best one is kept below
-        if hooks.stop.is_set():
-            raise stopped()
 
+    # A stop that came after the last step cut nothing short: the run is done and its adapter is saved.
     hooks.emit("progress", state="saving", progress=95, message="saving the adapter")
     if early and best is not None:
         model.load_weights(list(best.items()), strict=False)
