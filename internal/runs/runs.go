@@ -1,0 +1,518 @@
+// Package runs carries out training orders (M4c). One run at a time: fetch the base, the data and the
+// held-out set and check each by hash; run the trainer pack in its container under the memory guard;
+// turn its events into reports, kept and sent in order when Wedge is away (R1.9); upload the adapter
+// through links Wedge gives at upload time; and delete the run's files once Wedge took its last report
+// (R5.6). A run the program was told to leave (it was restarted, the machine slept) goes on from its last
+// checkpoint when the program starts again (R1.10).
+package runs
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/ligaxai/ligax-node/engine"
+	"github.com/ligaxai/ligax-node/internal/guard"
+	"github.com/ligaxai/ligax-node/protocol"
+)
+
+// Codes a refused train.start is reported with. Wedge then hands the run to another machine.
+const (
+	CodeBusy       = "busy"
+	CodeNoEngine   = "no_engine"
+	CodeNoTraining = "no_training"
+	CodePaused     = "paused"
+)
+
+// Sender is the part of Wedge's client a run uses.
+type Sender interface {
+	Report(ctx context.Context, token string, r protocol.Report) error
+	Uploads(ctx context.Context, token string, r protocol.UploadRequest) (*protocol.UploadAnswer, error)
+}
+
+// Manager holds the machine's one run.
+type Manager struct {
+	Dir      string // the program's state folder; runs live under runs/, bases under bases/
+	Storage  protocol.Storage
+	Packs    map[string]string // engine name -> image by digest
+	Launcher Launcher          // nil where packs cannot run in a container yet: every train.start is refused
+	Wedge    Sender
+	Token    func(ctx context.Context) (string, error)
+	HTTP     *http.Client // downloads and uploads; no overall timeout, a base is many GB
+	Log      *slog.Logger
+	// Memory reads the machine's memory (total, available). Nil or not ok: no cap is worked out here and
+	// the guard does not run; the trainer's own handling of out-of-memory still holds.
+	Memory     func() (total, available uint64, ok bool)
+	Free       func(dir string) *uint64
+	ReservePct int
+	// Limits is the machine's own policy as it is now (nil: no limits).
+	Limits func() *protocol.Limits
+	Paused func() bool
+	Sleep  func(ctx context.Context, d time.Duration) error
+
+	mu     sync.Mutex
+	cur    *active
+	box    *outbox
+	wake   chan struct{}
+	onceOK sync.Once
+}
+
+// active is the run being carried out.
+type active struct {
+	rec     record
+	resumed bool // carried on after a restart: its order was reported when it was first taken
+	stop    context.CancelFunc
+	why     string // why it is being stopped: stopOwner, stopGuard, stopMoved, or "" (the program is stopping)
+	state   string
+	prog    int
+	pack    *engine.Run
+	kill    func() // removes the run's container at once; nil until the container's name is known
+	// stopOrder is the train.stop order this run is stopping for: its last report carries the order's id,
+	// so Wedge hears the stop was carried out only once the run has stopped.
+	stopOrder string
+	ended     bool // its last report is queued
+	mu        sync.Mutex
+	doneCh    chan struct{}
+}
+
+const (
+	stopOwner = "owner"  // a train.stop order
+	stopGuard = "guard"  // the memory guard
+	stopMoved = "moved"  // Wedge says the run is on another machine now
+	stopGone  = "remove" // the machine is leaving LigaX
+)
+
+// record is what is kept on disk about the run, so a restarted program can go on with it.
+type record struct {
+	OrderID    string              `json:"order_id"`
+	Args       protocol.TrainStart `json:"args"`
+	Checkpoint string              `json:"checkpoint,omitempty"`
+	Step       int                 `json:"step,omitempty"`
+	Spent      float64             `json:"gpu_seconds,omitempty"` // seconds the trainer ran, all starts together
+	Tokens     int64               `json:"trained_tokens,omitempty"`
+	Prog       int                 `json:"progress,omitempty"` // what Wedge was last told, so it never goes back
+	// Adapter is the trained adapter, kept once the trainer ended with it: a restart uploads exactly these
+	// files and does not train again.
+	Adapter *savedAdapter `json:"adapter,omitempty"`
+	// StopOrder is a train.stop that came while the run was being carried out (see active.stopOrder).
+	StopOrder string `json:"stop_order,omitempty"`
+	// Ended: its last report is queued. A restart then waits for Wedge to take it, never runs it again.
+	Ended bool `json:"ended,omitempty"`
+}
+
+type savedAdapter struct {
+	Format string                 `json:"format"`
+	Dir    string                 `json:"dir"`
+	Files  []protocol.PlannedFile `json:"files"`
+}
+
+func (m *Manager) init() {
+	m.onceOK.Do(func() {
+		_ = os.MkdirAll(filepath.Join(m.Dir, "runs"), 0o700)
+		_ = os.MkdirAll(filepath.Join(m.Dir, "bases"), 0o700)
+		m.box = openOutbox(filepath.Join(m.Dir, "runs", "outbox.json"))
+		m.wake = make(chan struct{}, 1)
+		if m.Sleep == nil {
+			m.Sleep = sleep
+		}
+		if m.HTTP == nil {
+			m.HTTP = &http.Client{Transport: &http.Transport{
+				Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: time.Minute, IdleConnTimeout: time.Minute,
+				TLSHandshakeTimeout: 30 * time.Second,
+			}}
+		}
+	})
+}
+
+// Start takes a train.start that checked out. It returns a refusal code, or "" when the run was taken:
+// its reports then say how it goes, the first one carrying the order's id.
+func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainStart) string {
+	m.init()
+	if code := m.refusal(a); code != "" {
+		return code
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cur != nil {
+		return CodeBusy
+	}
+	rec := record{OrderID: orderID, Args: a}
+	if err := m.saveRecord(&rec); err != nil {
+		m.Log.Error("run not taken: its record cannot be written", "error", err.Error())
+		return CodeBusy
+	}
+	m.launch(ctx, rec, false)
+	return ""
+}
+
+// Refusal says whether a train.start would be refused, and why, without taking it. The order is checked
+// here before it is written to the order log, so a refusal Wedge did not hear is refused again when the
+// order comes back, never answered "done" from the log.
+func (m *Manager) Refusal(a protocol.TrainStart) string {
+	m.init()
+	if code := m.refusal(a); code != "" {
+		return code
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cur != nil {
+		return CodeBusy
+	}
+	return ""
+}
+
+func (m *Manager) refusal(a protocol.TrainStart) string {
+	switch {
+	case m.Launcher == nil || m.Packs[a.Engine] == "":
+		return CodeNoEngine
+	case m.Paused != nil && m.Paused():
+		return CodePaused
+	}
+	if m.Limits != nil {
+		if l := m.Limits(); l != nil && l.NoTraining {
+			return CodeNoTraining
+		}
+	}
+	return ""
+}
+
+// Resume goes on with a run the program was carrying out when it last stopped, if any.
+func (m *Manager) Resume(ctx context.Context) {
+	m.init()
+	b, err := os.ReadFile(m.recordPath())
+	if err != nil {
+		_ = os.Remove(m.stopPath()) // no run: a stop for one is left from before
+		return
+	}
+	var rec record
+	if json.Unmarshal(b, &rec) != nil || rec.Args.JobID == "" {
+		m.Log.Warn("a run's record is damaged; its files are deleted")
+		m.forgetRun(rec.Args.JobID, rec.Args.Attempt)
+		return
+	}
+	if n, ok := m.readStop(); ok && n.JobID == rec.Args.JobID && n.Attempt == rec.Args.Attempt && rec.StopOrder == "" {
+		rec.StopOrder = n.OrderID
+	}
+	if rec.Ended {
+		if !m.box.holds(rec.Args.JobID, rec.Args.Attempt) {
+			m.forgetRun(rec.Args.JobID, rec.Args.Attempt) // its last report is gone: nothing will delete it later
+		}
+		return // its last report is in the outbox; the files go when Wedge takes it
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cur == nil {
+		m.Log.Info("run goes on", "job_id", rec.Args.JobID, "attempt", rec.Args.Attempt, "step", rec.Step)
+		m.launch(ctx, rec, true)
+	}
+}
+
+// Stop carries out a train.stop. The run's own last report, once it has stopped and its container is
+// gone, carries the order's id. A run this machine does not hold is reported stopped at once, so Wedge
+// can finish a cancel it is waiting on.
+func (m *Manager) Stop(orderID, job string, attempt int) {
+	m.init()
+	m.mu.Lock()
+	cur := m.cur
+	m.mu.Unlock()
+	if cur != nil && cur.rec.Args.JobID == job && cur.rec.Args.Attempt == attempt {
+		cur.mu.Lock()
+		settled := cur.ended || cur.stopOrder != ""
+		if !settled {
+			cur.stopOrder = orderID
+			// Kept on disk at once, apart from the run's record (the run's own goroutine writes that): a
+			// program killed while the trainer saves then ends the run stopped at its next start.
+			m.saveStop(stopNote{JobID: job, Attempt: attempt, OrderID: orderID})
+		}
+		cur.mu.Unlock()
+		if settled {
+			// The run already ended, or is stopping for an earlier stop: this one is done as it stands.
+			m.box.add(protocol.Report{OrderID: orderID, State: protocol.ReportDone})
+			m.poke()
+			return
+		}
+		cur.halt(stopOwner)
+		return
+	}
+	m.box.add(protocol.Report{OrderID: orderID, JobID: job, Attempt: attempt, State: protocol.RunStopped,
+		Message: "This run was not on this machine."})
+	m.poke()
+}
+
+// Running is what the heartbeat says about the run.
+func (m *Manager) Running() []protocol.Running {
+	m.mu.Lock()
+	cur := m.cur
+	m.mu.Unlock()
+	if cur == nil {
+		return []protocol.Running{}
+	}
+	cur.mu.Lock()
+	defer cur.mu.Unlock()
+	return []protocol.Running{{OrderID: cur.rec.OrderID, Attempt: cur.rec.Args.Attempt, State: cur.state,
+		Progress: cur.prog}}
+}
+
+// Send keeps sending waiting reports until ctx ends: at once when a run's state changes, and every few
+// seconds otherwise, so progress reports merge instead of one per step.
+func (m *Manager) Send(ctx context.Context) {
+	m.init()
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		m.flush(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-m.wake:
+		}
+	}
+}
+
+func (m *Manager) flush(ctx context.Context) {
+	if m.box.empty() {
+		return
+	}
+	token, err := m.Token(ctx)
+	if err != nil {
+		return
+	}
+	_ = m.box.flush(ctx, func(ctx context.Context, r protocol.Report) error {
+		return m.Wedge.Report(ctx, token, r)
+	}, m.taken, m.superseded)
+}
+
+// taken runs after Wedge took a report, or refused it for good. The last report of a run ends it here: its
+// files go (R5.6). That report is queued only once the trainer has ended and its container is gone.
+func (m *Manager) taken(r protocol.Report) {
+	if r.JobID != "" && final(r.State) {
+		m.forgetRun(r.JobID, r.Attempt)
+	}
+}
+
+// superseded: the run is on another machine now. Stop it and delete its files; its reports are dropped.
+func (m *Manager) superseded(job string, attempt int) {
+	m.Log.Info("run moved to another machine; stopped and deleted here", "job_id", job, "attempt", attempt)
+	m.mu.Lock()
+	cur := m.cur
+	m.mu.Unlock()
+	if cur != nil && cur.rec.Args.JobID == job && cur.rec.Args.Attempt == attempt {
+		cur.mu.Lock()
+		ended := cur.ended
+		cur.mu.Unlock()
+		if !ended {
+			cur.halt(stopMoved)
+			return // the run's own end deletes its files
+		}
+	}
+	m.forgetRun(job, attempt)
+}
+
+// Forget stops the run and deletes every file LigaX put here: the machine is leaving (remove).
+func (m *Manager) Forget() {
+	m.init()
+	m.mu.Lock()
+	cur := m.cur
+	m.mu.Unlock()
+	if cur != nil {
+		cur.halt(stopGone)
+		<-cur.doneCh
+	}
+	_ = os.RemoveAll(filepath.Join(m.Dir, "runs"))
+	_ = os.RemoveAll(filepath.Join(m.Dir, "bases"))
+}
+
+// Wait returns when the run (if any) has ended, after the program was told to stop.
+func (m *Manager) Wait() {
+	m.mu.Lock()
+	cur := m.cur
+	m.mu.Unlock()
+	if cur != nil {
+		<-cur.doneCh
+	}
+}
+
+func (m *Manager) poke() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+// halt stops the run, whatever it is doing. Ending its context ends a download or an upload, and asks the
+// pack to stop: it saves a checkpoint, then ends stopped. The memory guard does not wait for that: the
+// container goes at once, since the machine's own programs need the memory now (R1.11).
+func (a *active) halt(why string) {
+	a.mu.Lock()
+	if a.why == "" {
+		a.why = why
+	}
+	kill := a.kill
+	a.mu.Unlock()
+	a.stop()
+	if why == stopGuard && kill != nil {
+		go kill()
+	}
+}
+
+func (a *active) reason() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.why
+}
+
+// launch starts the run's goroutine. Called with m.mu held.
+func (m *Manager) launch(parent context.Context, rec record, resumed bool) {
+	ctx, cancel := context.WithCancel(parent)
+	a := &active{rec: rec, resumed: resumed, stop: cancel, state: protocol.RunPreparing, prog: rec.Prog,
+		stopOrder: rec.StopOrder, doneCh: make(chan struct{})}
+	if rec.StopOrder != "" {
+		a.why = stopOwner // told to stop before the program last stopped: it ends stopped, not trained on
+	}
+	m.cur = a
+	go func() {
+		defer close(a.doneCh)
+		defer cancel()
+		m.work(ctx, parent, a)
+		m.mu.Lock()
+		if m.cur == a {
+			m.cur = nil
+		}
+		m.mu.Unlock()
+	}()
+}
+
+// The folders of one run attempt, named by a hash so nothing from an order becomes a path.
+func (m *Manager) runDir(job string, attempt int) string {
+	h := sha256.Sum256([]byte(job + "#" + strconv.Itoa(attempt)))
+	return filepath.Join(m.Dir, "runs", "r-"+hex.EncodeToString(h[:8]))
+}
+
+func (m *Manager) baseDir(repo, rev string) string {
+	h := sha256.Sum256([]byte(repo + "@" + rev))
+	return filepath.Join(m.Dir, "bases", "b-"+hex.EncodeToString(h[:8]))
+}
+
+func (m *Manager) recordPath() string { return filepath.Join(m.Dir, "runs", "current.json") }
+
+func (m *Manager) stopPath() string { return filepath.Join(m.Dir, "runs", "stop.json") }
+
+// stopNote is a train.stop for the run being carried out.
+type stopNote struct {
+	JobID   string `json:"job_id"`
+	Attempt int    `json:"attempt"`
+	OrderID string `json:"order_id"`
+}
+
+func (m *Manager) saveStop(n stopNote) {
+	b, _ := json.Marshal(n)
+	tmp := m.stopPath() + ".tmp"
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, m.stopPath())
+	}
+}
+
+func (m *Manager) readStop() (stopNote, bool) {
+	var n stopNote
+	b, err := os.ReadFile(m.stopPath())
+	return n, err == nil && json.Unmarshal(b, &n) == nil && n.OrderID != ""
+}
+
+func (m *Manager) saveRecord(r *record) error {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	tmp := m.recordPath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.recordPath())
+}
+
+// forgetRun deletes one run attempt's files and, if it is the one on record, the record.
+func (m *Manager) forgetRun(job string, attempt int) {
+	if job != "" {
+		_ = os.RemoveAll(m.runDir(job, attempt))
+	}
+	if n, ok := m.readStop(); !ok || (n.JobID == job && n.Attempt == attempt) {
+		_ = os.Remove(m.stopPath())
+	}
+	b, err := os.ReadFile(m.recordPath())
+	if err != nil {
+		return
+	}
+	var rec record
+	if json.Unmarshal(b, &rec) != nil || (rec.Args.JobID == job && rec.Args.Attempt == attempt) {
+		_ = os.Remove(m.recordPath())
+	}
+}
+
+// guardFor watches memory while the trainer runs (R1.11). Nil where memory cannot be read.
+func (m *Manager) guardFor(a *active) *guard.Guard {
+	if m.Memory == nil {
+		return nil
+	}
+	if _, _, ok := m.Memory(); !ok {
+		return nil
+	}
+	return &guard.Guard{
+		ReservePct: m.ReservePct,
+		Read: func() (uint64, uint64, bool) {
+			total, avail, ok := m.Memory()
+			return avail, total, ok
+		},
+		Stop: func(reason string) {
+			m.Log.Warn("memory guard", "job_id", a.rec.Args.JobID, "reason", reason)
+			a.halt(stopGuard)
+		},
+	}
+}
+
+// memoryCap is what the trainer may use: what is free now less the share kept for everyone else, and no
+// more than the machine's policy allows. 0 when memory cannot be read.
+func (m *Manager) memoryCap() int64 {
+	if m.Memory == nil {
+		return 0
+	}
+	total, avail, ok := m.Memory()
+	if !ok || total == 0 {
+		return 0
+	}
+	pct := m.ReservePct
+	if pct <= 0 || pct >= 100 {
+		pct = guard.DefaultReservePct
+	}
+	// A further 5% stays free above the guard's line, so a trainer at its cap is not stopped by the guard.
+	keep := total / 100 * uint64(min(pct+5, 99))
+	if avail <= keep {
+		return 0
+	}
+	c := int64(avail - keep)
+	if m.Limits != nil {
+		if l := m.Limits(); l != nil && l.MemoryCap > 0 && l.MemoryCap < c {
+			c = l.MemoryCap
+		}
+	}
+	return c
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}

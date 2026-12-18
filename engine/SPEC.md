@@ -23,6 +23,12 @@ A pack comes whole, with its own runtime, so there is no setup step and nothing 
 pack is a container image, pulled by digest from LigaX's public registry, whose path is built into the program;
 it runs as a user that is not root, read-only, with no extra rights, no Docker socket and, for trainers, no
 network (R5.5). Where a container cannot reach the GPU (a Mac), a pack is a native folder with its own Python.
+
+How the program runs a container pack (`internal/runs`): `docker run -i --rm --pull never` by digest, as the
+program's own user, `--read-only`, `--network none`, `--cap-drop ALL`, `--security-opt no-new-privileges`, a
+`noexec` tmpfs at `/tmp` and an `exec` tmpfs only at `/var/cache/triton` (Triton compiles kernels there), the GPUs
+when the machine has NVIDIA ones, and three folders at the same paths inside: the base read-only, the run's data
+read-only, and the run's output folder, the only one it can write. The image is pulled ahead of the run, never by it.
 Either way, the digest or hash a machine may run comes from the **release list signed with the release key**
 (M8), never from anything Wedge's order key signs: a taken-over Wedge can switch a pairing of engine and
 hardware off (R1.4), but cannot choose or downgrade the code that runs.
