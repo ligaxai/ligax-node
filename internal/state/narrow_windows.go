@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -54,18 +56,60 @@ func trusted(sid *windows.SID) bool {
 	return err == nil && sid.Equals(svc)
 }
 
-// narrow gives the folder, and through inheritance every file in it (the machine key included), rights
-// of its own: SYSTEM, Administrators and the service's account, nothing inherited, so the Users read
-// that C:\ProgramData hands down never reaches the key. An administrator also makes Administrators its
-// owner, since an owner can always change the rights back. A folder owned by anyone else that cannot be
-// taken over is refused. The service's account exists only once the service is installed; Install opens
-// the store again to add it.
-func narrow(dir string) error {
+// rights is the folder's ACL: SYSTEM, Administrators and the service's account, nothing inherited, so
+// the Users rights that C:\ProgramData hands down never reach the key. The service's account exists
+// only once the service is installed; Install opens the store again to add it.
+func rights() string {
 	sddl := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 	if sid, _, _, err := windows.LookupSID("", ServiceAccount); err == nil {
 		sddl += "(A;OICI;FA;;;" + sid.String() + ")"
 	}
+	return sddl
+}
+
+// makeDir creates the folder with its owner (Administrators) and rights already set, in one call:
+// created first and secured after, a standard user could put a file in it in between (C:\ProgramData
+// lets Users create files in new folders) and keep that file as its owner.
+func makeDir(dir string) error {
+	if _, err := os.Stat(dir); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	sddl := rights()
+	if windows.GetCurrentProcessToken().IsElevated() {
+		sddl = "O:BA" + sddl
+	}
 	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return err
+	}
+	sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(*sa))
+	if err := windows.CreateDirectory(p, sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		return err
+	}
+	return nil
+}
+
+// narrow keeps the rights in place on every open. A folder that already exists is trusted only if its
+// owner is SYSTEM, Administrators, the service's account or this administrator: anyone else may have
+// left a key in it, and an owner can always change the rights back. It is refused, not taken over.
+func narrow(dir string) error {
+	cur, err := ownerOf(dir)
+	if err != nil {
+		return err
+	}
+	elevated := windows.GetCurrentProcessToken().IsElevated()
+	if !trusted(cur) && !(elevated && cur.Equals(currentUser())) {
+		return fmt.Errorf("%s belongs to another account: delete the folder, then join again as administrator", dir)
+	}
+	sd, err := windows.SecurityDescriptorFromString(rights())
 	if err != nil {
 		return err
 	}
@@ -75,17 +119,13 @@ func narrow(dir string) error {
 	}
 	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
 	var owner *windows.SID
-	if windows.GetCurrentProcessToken().IsElevated() {
+	if elevated {
 		if owner, err = windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid); err != nil {
 			return err
 		}
 		info |= windows.OWNER_SECURITY_INFORMATION
 	}
-	err = windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil)
-	if cur, oerr := ownerOf(dir); oerr != nil || !trusted(cur) {
-		return fmt.Errorf("%s belongs to another account: delete the folder, then join again as administrator", dir)
-	}
-	if err != nil {
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil); err != nil {
 		return fmt.Errorf("securing %s: %w", dir, err)
 	}
 	return nil

@@ -13,8 +13,9 @@ var (
 	noMemory = regexp.MustCompile(`(?i)out of memory|failed to allocate|unable to allocate|ErrorOutOfDeviceMemory`)
 	// llama.cpp's warning level: "failed to allocate ... pinned memory" there is a fallback, not a failure.
 	warnLine = regexp.MustCompile(`^[0-9.]+ [DIW] `)
-	// Any absolute path, Windows or Unix: a backend's DLL or a cache folder is in the user's folders too.
-	absPath = regexp.MustCompile(`(?:[A-Za-z]:\\|\\\\|/)[^\s'"]+`)
+	// An absolute path at the start of a word, Windows or Unix: a backend's DLL or a cache folder sits
+	// in the user's folders too. Folders may hold spaces (C:\Users\Jane Doe\...); the last part may not.
+	absPath = regexp.MustCompile(`(^|[\s'"(=])((?:[A-Za-z]:\\|\\\\)(?:[^\\'"\n]*\\)*[^\\\s'"]*|/(?:[^/'"\n]*/)*[^/\s'"]*)`)
 )
 
 // loadReason turns what llama-server printed before it died into an SPEC error code and one line
@@ -47,8 +48,9 @@ func loadReason(out string, paths []string) (code, message string) {
 			message = strings.ReplaceAll(message, p, filepath.Base(p))
 		}
 	}
-	message = absPath.ReplaceAllStringFunc(message, func(p string) string {
-		return filepath.Base(strings.ReplaceAll(p, `\`, "/"))
+	message = absPath.ReplaceAllStringFunc(message, func(m string) string {
+		sub := absPath.FindStringSubmatch(m)
+		return sub[1] + filepath.Base(strings.ReplaceAll(sub[2], `\`, "/"))
 	})
 	if len(message) > 200 {
 		message = message[:200]

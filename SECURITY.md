@@ -24,5 +24,6 @@ with LigaX's release key, and it answers only on `127.0.0.1` (engine/SPEC.md).
   run at all: a fixed set of actions, orders signed by LigaX and checked here, and only approved models in
   `safetensors` or GGUF form, never a format that runs code when loaded.
 
-On every system the model server behind `serve-llamacpp` answers only callers holding a key made for that
-run, and the pack exposes one route, chat, to the program alone.
+On every system the model server behind `serve-llamacpp` answers chats and its admin routes only to callers
+holding a key made for that run (its health and model list stay open), and the pack exposes one route, chat,
+to the program alone.

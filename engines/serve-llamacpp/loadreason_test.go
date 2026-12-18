@@ -33,6 +33,17 @@ func TestLoadReason(t *testing.T) {
 	if _, msg := loadReason(dll, nil); strings.Contains(msg, "someone") || !strings.Contains(msg, "ggml-cuda.dll") {
 		t.Fatalf("%q", msg)
 	}
+	// Ordinary slashes stay; a folder with a space is still cut.
+	for in, want := range map[string]string{
+		"E x: 42 tokens/s for meta-llama/Llama-3 (1/2)":              "42 tokens/s for meta-llama/Llama-3 (1/2)",
+		`E x: no backend in C:\Users\Jane Doe\AppData\ggml-cuda.dll`: "no backend in ggml-cuda.dll",
+		"E x: see https://github.com/ggml-org/llama.cpp/issues":      "see https://github.com/ggml-org/llama.cpp/issues",
+		"E x: missing /Users/Jane Doe/Library/ligax/lib.dylib":       "missing lib.dylib",
+	} {
+		if _, msg := loadReason(in, nil); !strings.HasSuffix(msg, want) || strings.Contains(msg, "Jane") {
+			t.Fatalf("%q -> %q, want ...%q", in, msg, want)
+		}
+	}
 	if _, msg := loadReason("", nil); !strings.HasSuffix(msg, "no output") {
 		t.Fatalf("%q", msg)
 	}

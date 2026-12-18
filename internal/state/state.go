@@ -88,7 +88,7 @@ func Open(dir string) (*Store, error) {
 	if err := mayOpen(); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := makeDir(dir); err != nil {
 		return nil, err
 	}
 	// A folder made earlier with wider rights is narrowed: the key lives here.

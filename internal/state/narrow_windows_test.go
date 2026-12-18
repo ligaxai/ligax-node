@@ -41,3 +41,44 @@ func TestNarrowedFolderHidesTheKey(t *testing.T) {
 		}
 	}
 }
+
+// A folder someone else owns, perhaps holding a key they planted, is refused rather than taken over.
+func TestForeignFolderIsRefused(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("needs an administrator")
+	}
+	if err := enable("SeRestorePrivilege"); err != nil {
+		t.Skipf("cannot set another owner here: %v", err)
+	}
+	dir := filepath.Join(t.TempDir(), "ligax-node")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	everyone, _ := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION,
+		everyone, nil, nil, nil); err != nil {
+		t.Skipf("cannot set another owner here: %v", err)
+	}
+	if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), "belongs to another account") {
+		t.Fatalf("a foreign folder must be refused, got %v", err)
+	}
+	if o, _ := ownerOf(dir); !o.IsWellKnown(windows.WinWorldSid) {
+		t.Fatal("the folder was taken over")
+	}
+}
+
+func enable(name string) error {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok); err != nil {
+		return err
+	}
+	defer tok.Close()
+	var luid windows.LUID
+	p, _ := windows.UTF16PtrFromString(name)
+	if err := windows.LookupPrivilegeValue(nil, p, &luid); err != nil {
+		return err
+	}
+	tp := windows.Tokenprivileges{PrivilegeCount: 1}
+	tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}
+	return windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil)
+}

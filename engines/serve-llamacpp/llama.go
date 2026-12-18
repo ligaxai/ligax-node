@@ -55,8 +55,9 @@ func serverBinary() (string, error) {
 type llama struct {
 	cmd  *exec.Cmd
 	port int
-	// key is this run's own API key: llama-server answers nothing but /health without it, so no other
-	// process on the machine can skip the proxy (and its one route) by calling llama-server directly.
+	// key is this run's own API key: llama-server answers chats, tokenizing and its admin routes only
+	// with it (its health and model list stay open, and say nothing of a chat), so no other process on
+	// the machine can skip the proxy and its one route by calling llama-server directly.
 	key    string
 	exited chan struct{}
 	err    error

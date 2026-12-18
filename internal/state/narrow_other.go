@@ -17,6 +17,8 @@ func mayOpen() error {
 	return nil
 }
 
+func makeDir(dir string) error { return os.MkdirAll(dir, 0o700) }
+
 // narrow is Windows only: on Unix the 0700 mode is the whole rule.
 func narrow(string) error { return nil }
 
