@@ -18,3 +18,8 @@ func killGroup(cmd *exec.Cmd) {
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	_ = cmd.Process.Kill()
 }
+
+// started and release matter on Windows only (its Job Object); a process group needs neither.
+func started(*exec.Cmd) error { return nil }
+
+func release(*exec.Cmd) {}
