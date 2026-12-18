@@ -26,8 +26,10 @@ Windows (R6a.2): the same versions as a native pack, no WSL2. torch is the CUDA 
 2.16.0 for Windows), so the NVIDIA driver must be R580 or later; the self-test says driver_too_old otherwise.
 Triton has no Windows wheels and is not shipped: models use their PyTorch path. bitsandbytes 0.51.0 has a
 win_amd64 wheel, so qlora is offered. Locked in requirements-win-amd64.lock:
-  uv pip compile requirements.in --generate-hashes --only-binary :all: --python-version 3.12 \
+  uv pip compile requirements-win.in --generate-hashes --only-binary :all: --python-version 3.12 \
     --python-platform x86_64-pc-windows-msvc --torch-backend cu132 -o requirements-win-amd64.lock
+requirements-win.in names torch's Windows CUDA libraries itself (cuda-toolkit 13.2.2's versions): uv 0.13.5
+evaluates platform_machine as "x86_64" for this target, not Windows' "AMD64", so it would drop them all.
 
 # target               python-build-standalone asset (release 20261215)                                 sha256
 windows-amd64-cuda13   cpython-3.12.16+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz     51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da
