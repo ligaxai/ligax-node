@@ -378,12 +378,15 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
             hooks.emit("checkpoint", dir=r.resume_from, step=p.step)
         return PackError("stopped", "stopped")
 
+    final_eval: tuple[int, float] | None = None  # the last eval: (step, loss)
+
     def evaluate(n: int, stop: Stop) -> bool | None:
         """The held-out eval of step n: True when early stopping ends the run, None when a stop cut it short."""
-        nonlocal best
+        nonlocal best, final_eval
         ev = _evaluate(model, held or [], pad, cap, stop)
         if ev is None:
             return None
+        final_eval = (n, ev)
         hooks.emit("metric", step=n, eval_loss=_finite(ev))
         if early:
             if p.best_eval is None or ev < p.best_eval:
@@ -462,7 +465,13 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
     hooks.emit("progress", state="saving", progress=95, message="saving the adapter")
     if early and best is not None:
         model.load_weights(list(best.items()), strict=False)
-    eval_loss = _evaluate(model, held, pad, cap, Stop()) if held else None
+    # The last step's eval is the final one when the weights saved are that step's: not evaluated twice, so a stop
+    # during it still ends well within the 30 s (SPEC rule 4).
+    kept_last = final_eval is not None and final_eval[0] == p.step and (not early or p.best_eval == final_eval[1])
+    if kept_last:
+        eval_loss = final_eval[1]  # type: ignore[index]
+    else:
+        eval_loss = _evaluate(model, held, pad, cap, Stop()) if held else None
     adapter = os.path.join(r.output_dir, "adapter")
     shutil.rmtree(adapter, ignore_errors=True)
     os.makedirs(adapter)
