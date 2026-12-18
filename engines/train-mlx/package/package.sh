@@ -4,7 +4,7 @@
 #
 # The pack folder holds a standalone Python (python-build-standalone, pinned in ../PINNED), every dependency
 # installed from the hash-locked requirements-macos-arm64.lock (binary wheels only), train_mlx in its
-# site-packages, and `train-mlx`, the command the program runs (`train-mlx <verb>`). Nothing is installed on the
+# site-packages, and `train-mlx`, the command the program runs (`train-mlx <verb>`, as pack.json says). Nothing is installed on the
 # customer's Mac. PY_CACHE may name a folder already holding the Python archive; it is checked by sha256 either
 # way. Signing and notarisation happen after this, in the release workflow (D16).
 set -euo pipefail
@@ -50,6 +50,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 exec "$here/python/bin/python3" -I -m train_mlx "$@"
 SH
 chmod 755 "$stage/train-mlx"
+cat > "$stage/pack.json" <<JSON
+{"name": "train-mlx", "version": "$version", "target": "$target", "command": ["train-mlx"]}
+JSON
 cp "$here/PINNED" "$stage/PINNED"
 # The pack must answer describe from its own Python before it is shipped.
 echo '{"v":1}' | "$stage/train-mlx" describe | grep -q '"t": *"describe"' || { echo "the pack does not describe itself" >&2; exit 1; }
