@@ -80,6 +80,7 @@ type Describe struct {
 	Kind           string   `json:"kind"`
 	Version        string   `json:"version"`
 	AdapterFormats []string `json:"adapter_formats"`
+	BaseFormats    []string `json:"base_formats,omitempty"` // "hf" or "gguf"; none means "hf"
 	Methods        []string `json:"methods"`
 	Resumable      bool     `json:"resumable"`
 }
