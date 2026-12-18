@@ -55,7 +55,7 @@ jobs:
           read -r ASSET ASSET_SHA256 < <(awk -v t="$TARGET" '$1 == t { print $2, $3; exit }' engines/serve-llamacpp/PINNED)
           LLAMA_BUILD=$(echo "$ASSET" | sed 's/^llama-\(b[0-9]*\)-.*/\1/')
           check() { # file sha256
-            got=$( (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1)
+            got=$( (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1 | tr -d '\\')
             [ "$got" = "$2" ] || { echo "::error::$1 has sha256 $got, want $2"; exit 1; }
           }
           curl -fsSL --retry 3 -o "$d/$ASSET" "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD/$ASSET"

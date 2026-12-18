@@ -4,6 +4,7 @@ package state
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -81,4 +82,23 @@ func enable(name string) error {
 	tp := windows.Tokenprivileges{PrivilegeCount: 1}
 	tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}
 	return windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil)
+}
+
+// A junction at the folder's path is refused, even to a folder SYSTEM or an administrator owns: the key
+// would be read from, and the rights put on, wherever it points.
+func TestJunctionIsRefused(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("needs an administrator")
+	}
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "machine.key"), make([]byte, 32), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "ligax-node")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Skipf("mklink: %v %s", err, out)
+	}
+	if _, err := Open(link); err == nil || !strings.Contains(err.Error(), "is a link") {
+		t.Fatalf("a junction must be refused, got %v", err)
+	}
 }

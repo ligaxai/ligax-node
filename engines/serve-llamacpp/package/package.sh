@@ -26,7 +26,8 @@ for f in "$out/$name" "$out/$name.zip" "$out/$name.tar.gz"; do
   [ ! -e "$f" ] || { echo "$f exists; package into an empty folder" >&2; exit 1; }
 done
 
-sha() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
+# Git Bash's sha256sum puts a \ before the hash when the path holds one.
+sha() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1 | tr -d '\\'; }
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 cache=${LLAMA_CACHE:-$work/cache}; mkdir -p "$cache" "$out"

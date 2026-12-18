@@ -275,9 +275,7 @@ func run() error {
 	}
 	logFile := &rotating{path: filepath.Join(store.Dir, state.LogFile)}
 	defer logFile.Close()
-	// The file first: MultiWriter stops at the first writer that fails, and a Windows service has no
-	// stderr at all.
-	log := slog.New(slog.NewTextHandler(io.MultiWriter(logFile, os.Stderr), nil))
+	log := slog.New(slog.NewTextHandler(everyWriter{logFile, os.Stderr}, nil))
 	log.Info("started", "version", version, "machine_id", m.MachineID)
 
 	ctx, stop := signal.NotifyContext(runContext(), os.Interrupt, syscall.SIGTERM)
@@ -571,4 +569,15 @@ func parseOrderKey(s string) (ed25519.PublicKey, error) {
 func sameOrderKey(answer string, pinned ed25519.PublicKey) bool {
 	k, err := protocol.ParsePublicKey(answer)
 	return err == nil && k.Equal(pinned)
+}
+
+// everyWriter writes each line to every writer, whatever the others do: io.MultiWriter stops at the
+// first that fails, so a full disk would silence journald, and a Windows service (no stderr) the file.
+type everyWriter []io.Writer
+
+func (ws everyWriter) Write(b []byte) (int, error) {
+	for _, w := range ws {
+		_, _ = w.Write(b)
+	}
+	return len(b), nil
 }

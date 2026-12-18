@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,11 +45,15 @@ func realPack(f realFiles) engine.Pack {
 func TestRealConformance(t *testing.T) {
 	f := realOrSkip(t)
 	r := conformance.Verify(context.Background(), conformance.Options{
-		Pack:       realPack(f),
-		Base:       conformance.Base{RepoID: "ggml-org-dev/stories15M_MOE", Revision: "r", Path: f.base, ParamsB: 0.015},
-		Timeout:    5 * time.Minute,
-		StopWithin: 30 * time.Second,
-		WorkDir:    t.TempDir(),
+		Pack:    realPack(f),
+		Base:    conformance.Base{RepoID: "ggml-org-dev/stories15M_MOE", Revision: "r", Path: f.base, ParamsB: 0.015},
+		Timeout: 5 * time.Minute,
+		// The test base was trained on 256 tokens, and llama.cpp keeps a chat to that; SPEC's 3,000-token
+		// message cannot fit. TestRealSelftest proves a passing self-test on a shorter message, and
+		// TestRealSelftestAgentLength that this failure says so.
+		AllowSelftestFailure: true,
+		StopWithin:           30 * time.Second,
+		WorkDir:              t.TempDir(),
 	})
 	if failed := r.Failed(); len(failed) > 0 {
 		t.Fatalf("failed: %+v", failed)
@@ -167,5 +172,8 @@ func TestRealSelftestAgentLength(t *testing.T) {
 	}
 	for range run.Events() {
 	}
-	t.Logf("3,000-token self-test on the test base: %s", string(run.Final().Raw))
+	fin := run.Final()
+	if fin.Code != "selftest_failed" || !strings.Contains(string(fin.Raw), "exceeds the available context size") {
+		t.Fatalf("a message longer than the base's context must fail and say so: %s", string(fin.Raw))
+	}
 }

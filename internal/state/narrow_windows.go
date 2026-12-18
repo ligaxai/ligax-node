@@ -71,7 +71,8 @@ func rights() string {
 // created first and secured after, a standard user could put a file in it in between (C:\ProgramData
 // lets Users create files in new folders) and keep that file as its owner.
 func makeDir(dir string) error {
-	if _, err := os.Stat(dir); err == nil {
+	// Lstat, not Stat: a junction or link in its place is not followed here, and narrow refuses it.
+	if _, err := os.Lstat(dir); err == nil {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
@@ -97,17 +98,50 @@ func makeDir(dir string) error {
 	return nil
 }
 
-// narrow keeps the rights in place on every open. A folder that already exists is trusted only if its
-// owner is SYSTEM, Administrators, the service's account or this administrator: anyone else may have
-// left a key in it, and an owner can always change the rights back. It is refused, not taken over.
+// narrow keeps the rights in place on every open. The folder is opened once, without following a
+// junction or link, and everything is done through that handle: a standard user could otherwise put a
+// junction at the folder's path pointing at a folder SYSTEM owns, with a key planted in it.
+//
+// A folder that already exists is trusted only if its owner is SYSTEM, Administrators, the service's
+// account or this administrator: anyone else may have left a key in it, and an owner can always change
+// the rights back. It is refused, not taken over.
 func narrow(dir string) error {
-	cur, err := ownerOf(dir)
+	refused := fmt.Errorf("%s belongs to another account, or is a link: delete it, then join again as administrator", dir)
+	elevated := windows.GetCurrentProcessToken().IsElevated()
+	p, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
 		return err
 	}
-	elevated := windows.GetCurrentProcessToken().IsElevated()
+	access := uint32(windows.READ_CONTROL | windows.WRITE_DAC)
+	if elevated {
+		access |= windows.WRITE_OWNER
+	}
+	h, err := windows.CreateFile(p, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return refused
+	}
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return err
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return refused
+	}
+	osd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	cur, _, err := osd.Owner()
+	if err != nil {
+		return err
+	}
 	if !trusted(cur) && !(elevated && cur.Equals(currentUser())) {
-		return fmt.Errorf("%s belongs to another account: delete the folder, then join again as administrator", dir)
+		return refused
 	}
 	sd, err := windows.SecurityDescriptorFromString(rights())
 	if err != nil {
@@ -125,7 +159,7 @@ func narrow(dir string) error {
 		}
 		info |= windows.OWNER_SECURITY_INFORMATION
 	}
-	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil); err != nil {
+	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil); err != nil {
 		return fmt.Errorf("securing %s: %w", dir, err)
 	}
 	return nil
