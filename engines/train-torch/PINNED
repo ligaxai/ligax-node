@@ -1,0 +1,21 @@
+train-torch 0.1.0 — what it is built from, checked 2026-12-19.
+
+Python      3.12 (python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64)
+torch       2.16.0    minimum 2.10.0: CVE-2026-24747 (weights_only unpickler memory corruption)
+transformers 5.27.1   minimum 5.0.0:  CVE-2026-1839 (Trainer _load_rng_state used torch.load without
+                      weights_only; this pack resumes checkpoints, so it matters here). 5.27.1 loads every
+                      checkpoint part with weights_only=True.
+trl         1.20.0    no advisory found
+peft        0.22.0    CVE-2026-71281 (raw torch.load in LoRA-GA and CorDA init) has no confirmed fix; this
+                      pack offers lora and qlora only and never those initialisations.
+accelerate  1.16.0
+safetensors 0.8.0
+datasets    5.2.0
+bitsandbytes 0.51.0   qlora only, NVIDIA only
+
+Every dependency is pinned with hashes in requirements-aarch64.lock and requirements-x86_64.lock, made with:
+  uv pip compile requirements.in --generate-hashes --python-version 3.12 \
+    --python-platform <aarch64|x86_64>-unknown-linux-gnu -o requirements-<arch>.lock
+
+Re-check the advisories above whenever a version moves (R5.4). Bases load with local_files_only,
+trust_remote_code=False and use_safetensors=True: no network, no code from a model folder, no pickles.

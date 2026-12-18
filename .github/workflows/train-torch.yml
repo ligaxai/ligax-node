@@ -1,0 +1,61 @@
+name: train-torch
+
+# The trainer pack: its own tests and the SPEC conformance suite, on CPU with a tiny base made on the spot (no
+# download of any model). The GPU pass runs on a LigaX box; see engines/train-torch/README.md.
+on:
+  pull_request:
+    paths: ["engines/train-torch/**", "engine/**", ".github/workflows/train-torch.yml"]
+  push:
+    branches: [main]
+    paths: ["engines/train-torch/**", "engine/**", ".github/workflows/train-torch.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: train-torch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Python 3.12 with the pinned versions (CPU build of the same torch)
+        working-directory: engines/train-torch
+        run: |
+          python3.12 -m venv /tmp/tt
+          /tmp/tt/bin/pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.16.0
+          grep -vE '^(torch|bitsandbytes)==|^#' requirements.in | xargs /tmp/tt/bin/pip install --quiet pytest==9.2.0
+      - name: Pack tests
+        working-directory: engines/train-torch
+        run: PYTHONPATH=. /tmp/tt/bin/python -m pytest -q tests
+      - name: Conformance (engine/SPEC.md)
+        run: |
+          base=$(mktemp -d)
+          (cd engines/train-torch && PYTHONPATH=. /tmp/tt/bin/python -c "from pathlib import Path; from tests.conftest import make_base; make_base(Path('$base'))")
+          LIGAX_PACK='["/tmp/tt/bin/python","-m","train_torch"]' \
+          LIGAX_PACK_BASE="{\"repo_id\":\"t/tiny\",\"revision\":\"0000000000000000000000000000000000000000\",\"path\":\"$base\",\"params_b\":0.001}" \
+          LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":4}' \
+          LIGAX_PACK_ENV="[\"PYTHONPATH=$PWD/engines/train-torch\"]" \
+          LIGAX_PACK_ALLOW_SELFTEST_FAILURE=1 \
+          go test ./engine/conformance -run TestPack -v -count=1 -timeout 20m
+
+  image:
+    # Builds the image for both architectures from the hash-pinned locks; publishing comes with the registry
+    # (M4-D1) and the signed release list (M8).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build linux/amd64 (the lock and Dockerfile resolve)
+        working-directory: engines/train-torch
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          docker build --platform linux/amd64 -f package/Dockerfile -t train-torch:ci .
+          docker run -i --rm --read-only --tmpfs /tmp --network none --cap-drop ALL --security-opt no-new-privileges \
+            train-torch:ci describe <<< '{"v":1}'

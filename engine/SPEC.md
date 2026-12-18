@@ -59,10 +59,12 @@ Request `{}`. One event, then exit 0:
 
 ```json
 {"v":1,"t":"describe","name":"train-torch","kind":"train","version":"0.1.0",
- "adapter_formats":["peft-safetensors"],"methods":["lora","qlora"],"resumable":true}
+ "adapter_formats":["peft-safetensors"],"base_formats":["hf"],"methods":["lora","qlora"],"resumable":true}
 ```
 
-`kind` is `train` or `serve`. `methods` is for trainers only.
+`kind` is `train` or `serve`. `methods` is for trainers only. `base_formats` says what a base must be for this
+pack: `hf` (a Hugging Face folder of safetensors) or `gguf` (one GGUF file, which the program passes as
+`base.path`). The program prepares a base in a format the pack names; a pack that omits it means `hf`.
 
 ### `selftest`
 

@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from tests.conftest import chats, pack
+
+SECRET = "LIGAX-CANARY-7f3a91"
+
+
+def req(base_dir: Path, tmp: Path, **over: object) -> dict:
+    r = {
+        "v": 1,
+        "job_id": "j-1",
+        "attempt": 1,
+        "base": {"repo_id": "t/tiny", "revision": "0" * 40, "path": str(base_dir)},
+        "method": "lora",
+        "settings": {"epochs": 1, "max_seq_length": 128, "lora_rank": 4},
+        "dataset_path": str(chats(tmp / "train.jsonl", secret=SECRET)),
+        "held_out_path": None,
+        "output_dir": str(tmp / "out"),
+        "resume_from": None,
+        "memory_cap_bytes": 1 << 30,
+        "from_the_future": 1,
+    }
+    r.update(over)
+    return r
+
+
+def final(events: list[dict]) -> dict:
+    finals = [e for e in events if e["t"] in ("result", "error")]
+    assert len(finals) == 1 and events[-1] is finals[0], events
+    return finals[0]
+
+
+def test_describe_names_what_it_trains() -> None:
+    events, code, _ = pack("describe", {"v": 1, "unknown": True})
+    assert code == 0 and len(events) == 1
+    d = events[0]
+    assert d["t"] == "describe" and d["kind"] == "train" and d["resumable"] is True
+    assert d["adapter_formats"] == ["peft-safetensors"] and d["methods"] == ["lora", "qlora"]
+
+
+def test_train_writes_exactly_the_adapter_files_and_never_echoes_the_data(base: Path, tmp_path: Path) -> None:
+    events, code, log = pack("train", req(base, tmp_path))
+    end = final(events)
+    assert code == 0 and end["t"] == "result", (end, log[-2000:])
+    a = end["adapter"]
+    assert a["format"] == "peft-safetensors" and sorted(os.listdir(a["dir"])) == sorted(a["files"])
+    assert end["tokens_seen"] and end["tokens_seen"] > 0
+    progress = [e["progress"] for e in events if "progress" in e]
+    assert progress == sorted(progress) and progress[-1] == 100
+    assert SECRET not in log and all(SECRET not in json.dumps(e) for e in events)
+
+
+def test_the_loss_falls_only_on_the_answers(base: Path, tmp_path: Path) -> None:
+    from transformers import AutoTokenizer
+
+    from train_torch.data import read_chats, tokenize
+
+    tok = AutoTokenizer.from_pretrained(base)
+    rows = tokenize(tok, read_chats(str(chats(tmp_path / "c.jsonl", 2)), "dataset"), 128, True)
+    for row in rows:
+        marked = tok.decode([t for t, m in zip(row["input_ids"], row["assistant_masks"]) if m])
+        assert "Answer" in marked and "Question" not in marked and "user" not in marked
+
+
+@pytest.mark.parametrize(
+    ("over", "code"),
+    [
+        ({"settings": {"epochs": 1, "a_setting_nobody_knows": 1}}, "bad_request"),
+        ({"settings": {"epochs": True}}, "bad_request"),
+        ({"settings": {"learning_rate": 5.0}}, "bad_request"),
+        ({"method": "full"}, "unsupported_method"),
+        ({"method": "lora_ga"}, "unsupported_method"),
+        ({"base": {"path": "/nowhere/at/all"}}, "base_missing"),
+        ({"resume_from": "/tmp"}, "bad_request"),
+    ],
+)
+def test_bad_requests_end_with_one_named_error(base: Path, tmp_path: Path, over: dict, code: str) -> None:
+    events, rc, _ = pack("train", req(base, tmp_path, **over))
+    end = final(events)
+    assert rc != 0 and end["t"] == "error" and end["code"] == code, end
+
+
+def test_a_qlora_run_without_a_gpu_is_refused_by_name(base: Path, tmp_path: Path) -> None:
+    import torch
+
+    if torch.cuda.is_available():
+        pytest.skip("a GPU is here")
+    events, _, _ = pack("train", req(base, tmp_path, method="qlora"))
+    assert final(events)["code"] == "unsupported_method"
+
+
+def test_a_stop_saves_a_checkpoint_and_the_run_resumes_past_it(base: Path, tmp_path: Path) -> None:
+    r = req(base, tmp_path, settings={"epochs": 1, "max_steps": 4, "max_seq_length": 128, "lora_rank": 4})
+    events, rc, log = pack("train", r, stop_on_training=True)
+    end = final(events)
+    assert rc != 0 and end["code"] == "stopped", (end, log[-2000:])
+    ck = [e for e in events if e["t"] == "checkpoint"]
+    assert len(ck) == 1 and ck[0]["step"] >= 1
+    events, rc, log = pack("train", {**r, "resume_from": ck[0]["dir"]})
+    assert final(events)["t"] == "result", log[-2000:]
+    steps = [e["step"] for e in events if e["t"] == "progress" and e.get("state") == "training" and "step" in e]
+    assert steps and steps[0] > ck[0]["step"]
+
+
+def test_a_held_out_set_gives_an_eval_loss(base: Path, tmp_path: Path) -> None:
+    held = chats(tmp_path / "held.jsonl", 4)
+    events, _, log = pack("train", req(base, tmp_path, held_out_path=str(held)))
+    end = final(events)
+    assert end["t"] == "result" and isinstance(end["eval_loss"], float), log[-2000:]
+
+
+def test_a_selftest_without_a_gpu_fails_honestly(base: Path) -> None:
+    import torch
+
+    if torch.cuda.is_available():
+        pytest.skip("a GPU is here")
+    events, rc, _ = pack(
+        "selftest",
+        {
+            "v": 1,
+            "bases": [{"path": str(base), "params_b": 0.001}],
+            "agent_message_tokens": 3000,
+            "memory_cap_bytes": 1 << 30,
+        },
+    )
+    end = final(events)
+    assert rc != 0 and end["code"] == "selftest_failed" and end["reason"] == "no_gpu"

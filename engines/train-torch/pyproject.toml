@@ -1,0 +1,10 @@
+[project]
+name = "ligax-train-torch"
+version = "0.1.0"
+description = "LigaX's LoRA and QLoRA trainer pack for ligax-node (engine/SPEC.md)"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"

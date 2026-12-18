@@ -105,6 +105,8 @@ func TestPack(t *testing.T) {
 	if err := json.Unmarshal([]byte(baseJSON), &o.Base); err != nil {
 		t.Fatalf("LIGAX_PACK_BASE: %v", err)
 	}
+	// On a runner with no GPU a trainer's self-test fails honestly (no_gpu); say so, never by default.
+	o.AllowSelftestFailure = os.Getenv("LIGAX_PACK_ALLOW_SELFTEST_FAILURE") == "1"
 	if s := os.Getenv("LIGAX_PACK_SETTINGS"); s != "" {
 		_ = json.Unmarshal([]byte(s), &o.Settings)
 	}
