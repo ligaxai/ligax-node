@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from train_torch.protocol import PackError
 
 METHODS = ("lora", "qlora")
+_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 # Not offered: LoRA-GA and CorDA initialisation load files with a raw torch.load in PEFT (CVE-2026-71281), and
 # full fine-tuning is not something a customer machine does.
 REFUSED_METHODS = ("full",)
@@ -85,6 +87,8 @@ def _dir(raw: Any, name: str) -> str:
 @dataclass(frozen=True)
 class TrainRequest:
     job_id: str
+    repo_id: str
+    revision: str
     attempt: int
     base_path: str
     params_b: float | None
@@ -101,6 +105,13 @@ def train_request(req: dict[str, Any]) -> TrainRequest:
     base = req.get("base")
     if not isinstance(base, dict):
         raise PackError("bad_request", "base is missing")
+    repo_id, revision = base.get("repo_id"), base.get("revision")
+    # The adapter names its base by these (Wedge checks adapter_config.json against repo_id), never by the local
+    # folder it was loaded from.
+    if not isinstance(repo_id, str) or not _REPO.match(repo_id) or ".." in repo_id:
+        raise PackError("bad_request", "base.repo_id is not owner/name")
+    if not isinstance(revision, str) or not revision or len(revision) > 64:
+        raise PackError("bad_request", "base.revision is missing")
     base_path = _dir(base.get("path"), "base.path")
     if not os.path.isdir(base_path) or not os.path.isfile(os.path.join(base_path, "config.json")):
         raise PackError("base_missing", "the base model folder is missing or has no config.json")
@@ -135,6 +146,8 @@ def train_request(req: dict[str, Any]) -> TrainRequest:
     params = base.get("params_b")
     return TrainRequest(
         job_id=str(req.get("job_id", ""))[:80],
+        repo_id=repo_id,
+        revision=revision,
         attempt=attempt if isinstance(attempt, int) and not isinstance(attempt, bool) else 1,
         base_path=base_path,
         params_b=float(params) if isinstance(params, int | float) and not isinstance(params, bool) else None,

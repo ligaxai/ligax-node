@@ -78,6 +78,8 @@ def run(req: dict[str, Any], wire: Wire, stop: Stop) -> dict[str, Any]:
             os.makedirs(out)
             r = TrainRequest(
                 job_id="selftest",
+                repo_id="selftest/base",
+                revision="selftest",
                 attempt=1,
                 base_path=os.path.realpath(b["path"]),
                 params_b=float(b["params_b"]),

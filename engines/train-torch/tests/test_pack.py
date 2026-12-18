@@ -51,6 +51,10 @@ def test_train_writes_exactly_the_adapter_files_and_never_echoes_the_data(base: 
     a = end["adapter"]
     assert a["format"] == "peft-safetensors" and sorted(os.listdir(a["dir"])) == sorted(a["files"])
     assert end["tokens_seen"] and end["tokens_seen"] > 0
+    # Wedge refuses an adapter whose config names another base than the run's repo (R5.5a).
+    config = json.loads((Path(a["dir"]) / "adapter_config.json").read_text())
+    assert config["base_model_name_or_path"] == "t/tiny" and config["revision"] == "0" * 40
+    assert config["peft_type"] == "LORA"
     progress = [e["progress"] for e in events if "progress" in e]
     assert progress == sorted(progress) and progress[-1] == 100
     assert SECRET not in log and all(SECRET not in json.dumps(e) for e in events)
@@ -76,8 +80,9 @@ def test_the_loss_falls_only_on_the_answers(base: Path, tmp_path: Path) -> None:
         ({"settings": {"learning_rate": 5.0}}, "bad_request"),
         ({"method": "full"}, "unsupported_method"),
         ({"method": "lora_ga"}, "unsupported_method"),
-        ({"base": {"path": "/nowhere/at/all"}}, "base_missing"),
+        ({"base": {"repo_id": "t/tiny", "revision": "r", "path": "/nowhere/at/all"}}, "base_missing"),
         ({"resume_from": "/tmp"}, "bad_request"),
+        ({"base": {"repo_id": "../x", "revision": "r", "path": "/tmp"}}, "bad_request"),
     ],
 )
 def test_bad_requests_end_with_one_named_error(base: Path, tmp_path: Path, over: dict, code: str) -> None:

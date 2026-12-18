@@ -8,6 +8,7 @@ R1.10). The checkpoint lives in this run's output folder and is only ever resume
 from __future__ import annotations
 
 import glob
+import json
 import math
 import os
 import re
@@ -77,6 +78,17 @@ def _latest_checkpoint(folder: str) -> tuple[str, int] | None:
         return None
     step, d = max(found)
     return d, step
+
+
+def _name_base(path: str, r: TrainRequest) -> None:
+    """PEFT records the folder the base was loaded from; the adapter names the base by its repo and pinned
+    revision instead, as Wedge checks it (`adapter_config.json names another base` otherwise)."""
+    with open(path, encoding="utf-8") as f:
+        config = json.load(f)
+    config["base_model_name_or_path"] = r.repo_id
+    config["revision"] = r.revision
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2, sort_keys=True)
 
 
 def train(r: TrainRequest, hooks: Hooks) -> Trained:
@@ -209,6 +221,7 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
     for name in ADAPTER_FILES:
         if not os.path.isfile(os.path.join(adapter, name)):
             raise PackError("failed", f"the adapter has no {name}")
+    _name_base(os.path.join(adapter, "adapter_config.json"), r)
     seen = getattr(trainer.state, "num_input_tokens_seen", None)
     hooks.emit("progress", state="saving", progress=100, message="saved")
     return Trained(
