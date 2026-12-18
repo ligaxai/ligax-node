@@ -183,8 +183,9 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
         first = 0  # the step this run began at: past 0 when it resumed
         owed_at: int | None = None  # a step whose held-out pass the stop skipped
         trainer: Any = None
-        # Early stopping ended the run on the owed pass: this start trained nothing. The trainer still runs one
-        # micro-batch before it looks (no optimizer step), so its loss and token count are not this run's.
+        # Early stopping ended the run on the owed pass. The trainer still runs one micro-batch before it looks: with
+        # no optimizer step (the usual case) this start trained nothing, and its loss and token count are not this
+        # run's. If that micro-batch closes a window, the step is real and reported as one (global_step moved).
         ended_on_owed = False
         owed_tokens: Any = None
 
