@@ -85,7 +85,7 @@ def chats(path: Path, n: int = 16, secret: str = "") -> Path:
 def pack(verb: str, req: dict, stop_on_training: bool = False, timeout: int = 300) -> tuple[list[dict], int, str]:
     """Runs the pack as the program does: verb as the last argument, the request as stdin's first line, and stdin
     kept open (its end means stop). With stop_on_training, sends the stop line once the first training step has finished."""
-    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR", "LANG")}
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR", "LANG", "SYSTEMROOT", "TEMP", "TMP")}
     env["PYTHONPATH"] = str(PACK)
     env["PYTHONUNBUFFERED"] = "1"
     errlog = tempfile.TemporaryFile(mode="w+")  # noqa: SIM115 - read after the pack ends
