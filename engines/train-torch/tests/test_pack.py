@@ -169,6 +169,51 @@ def test_a_stop_saves_a_checkpoint_and_the_run_resumes_past_it(base: Path, tmp_p
     assert steps and steps[0] > ck[0]["step"]
 
 
+def test_a_stop_that_skips_a_held_out_pass_leaves_it_owed_to_the_resumed_run(base: Path, tmp_path: Path) -> None:
+    # In process, so the stop lands exactly on step 3's end, where its held-out pass is due (one every step here: a
+    # tenth of ten). The pass is skipped to save in time and owed; the resumed run does it before step 4, so the two
+    # runs together give every step's held-out loss once, as a run never stopped would, and early stopping counts it.
+    from train_torch import train
+    from train_torch.protocol import PackError, Stop
+    from train_torch.request import train_request
+
+    held = chats(tmp_path / "held.jsonl", 4)
+    settings = {"epochs": 1, "max_steps": 10, "max_seq_length": 128, "lora_rank": 4, "early_stopping_patience": 20}
+    r = req(base, tmp_path, held_out_path=str(held), settings=settings)
+    r.pop("from_the_future")
+    first: list[dict] = []
+    stop = Stop()
+
+    def emit(t: str, **f: object) -> None:
+        first.append({"t": t, **f})
+        if t == "progress" and f.get("step") == 3:
+            stop.set()
+
+    with pytest.raises(PackError) as e:
+        train.run(train_request(r), train.Hooks(emit=emit, stop=stop))
+    assert e.value.code == "stopped"
+    ck = [x for x in first if x["t"] == "checkpoint"]
+    assert len(ck) == 1 and ck[0]["step"] == 3, first
+    assert json.loads(Path(ck[0]["dir"], "ligax-eval-owed.json").read_text()) == {"step": 3}
+
+    second: list[dict] = []
+    train.run(
+        train_request({**r, "resume_from": ck[0]["dir"]}), train.Hooks(emit=lambda t, **f: second.append({"t": t, **f}))
+    )
+
+    def evals(evs: list[dict]) -> list[int]:
+        return [x["step"] for x in evs if x["t"] == "metric" and "eval_loss" in x]
+
+    got = evals(first) + evals(second)
+    # The final pass after training (on the best weights) is logged at the last step again.
+    assert got == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10], got
+    owed = next(i for i, x in enumerate(second) if x["t"] == "metric" and "eval_loss" in x)
+    step4 = next(i for i, x in enumerate(second) if x["t"] == "progress" and "step" in x)
+    assert owed < step4
+    state = json.loads(Path(tmp_path, "out", "checkpoints", "checkpoint-10", "trainer_state.json").read_text())
+    assert state["best_global_step"] in range(1, 11)
+
+
 def test_a_held_out_set_gives_an_eval_loss(base: Path, tmp_path: Path) -> None:
     held = chats(tmp_path / "held.jsonl", 4)
     events, _, log = pack("train", req(base, tmp_path, held_out_path=str(held)))
