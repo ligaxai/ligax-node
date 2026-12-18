@@ -24,24 +24,52 @@ from ligax_adapters.errors import ConvertError
 MLX_FILES = ("adapters.safetensors", "adapter_config.json")
 PEFT_FILES = ("adapter_model.safetensors", "adapter_config.json")
 MAX_CONFIG_BYTES = 64 << 10
-# The portable-adapter rules (INDEX, notes F §4.2): an adapter that crosses engines has rank 64 or less. Wedge caps
-# runs placed on the pool at 64; a converted file must always be portable, so a larger one is refused here.
+# The portable-adapter rules (INDEX, notes F §4.2): an adapter that crosses engines has rank 64 or less. A converted
+# file must always be portable, so a larger one is refused here. train-mlx refuses such a run before it starts;
+# Wedge is to cap runs placed on the pool (lane 1).
 MAX_PORTABLE_RANK = 64
 _PEFT_PREFIX = "base_model.model."
 _BLOCK = re.compile(r"^(?P<stem>.+\.layers)\.(?P<n>\d+)\.(?P<leaf>.+)$")
-# PEFT options with no counterpart in mlx-lm's LoRA layer or in llama.cpp: carrying the weights over while
-# dropping one of these would change the strength or the shape of the update without a word.
-_REFUSED_PEFT = {
-    "use_rslora": (False, None),
-    "use_dora": (False, None),
-    "modules_to_save": (None, []),
-    "bias": ("none",),
-    "fan_in_fan_out": (False, None),
-    "rank_pattern": ({}, None),
-    "alpha_pattern": ({}, None),
-    "layers_to_transform": (None,),
-    "trainable_token_indices": (None,),
-}
+# What a PEFT config may say beyond its defaults: the plain LoRA every form holds. Every other key must be one of
+# PEFT's own LoraConfig fields at its default value (PEFT writes them all), else the config is refused: an option
+# carried over unchecked (aLoRA invocation tokens reach llama.cpp's GGUF) or one that rewrites the base while it
+# loads (PiSSA, OLoRA) would change what the adapter does without the check seeing it.
+_PEFT_MEANINGFUL = {
+    "peft_type", "task_type", "r", "lora_alpha", "lora_dropout", "target_modules", "base_model_name_or_path",
+    "revision", "inference_mode", "init_lora_weights", "bias", "peft_version", "auto_mapping", "ligax",
+}  # fmt: skip
+
+
+def _peft_defaults() -> dict[str, Any]:
+    import dataclasses
+
+    from peft import LoraConfig
+
+    out = {}
+    for f in dataclasses.fields(LoraConfig):
+        if f.default is not dataclasses.MISSING:
+            out[f.name] = f.default
+        elif f.default_factory is not dataclasses.MISSING:  # type: ignore[misc]
+            out[f.name] = f.default_factory()  # type: ignore[misc]
+    return out
+
+
+def _peft_options(config: dict[str, Any]) -> None:
+    defaults = _peft_defaults()
+    for k, v in config.items():
+        if k in _PEFT_MEANINGFUL:
+            continue
+        if k not in defaults:
+            raise ConvertError("unsupported", f"PEFT option {k[:40]} is not one this converter knows")
+        d = defaults[k]
+        same = v == d or (not v and not d) or (isinstance(d, set | tuple) and isinstance(v, list) and set(v) == set(d))
+        if not same:
+            raise ConvertError("unsupported", f"PEFT option {k} has no counterpart in the other forms")
+    if config.get("bias", "none") != "none":
+        raise ConvertError("unsupported", "PEFT option bias has no counterpart in the other forms")
+    init = config.get("init_lora_weights", True)
+    if not (init is True or init is False or init == "gaussian"):
+        raise ConvertError("unsupported", "PEFT option init_lora_weights changes the base as it loads")
 
 
 @dataclass
@@ -104,8 +132,8 @@ def _repo(config: dict[str, Any]) -> tuple[str, str | None]:
 
 def base_hashes(base: str) -> dict[str, str | None]:
     """What an adapter records of the base it was trained on, besides repo and revision (INDEX: "every file carries
-    its base revision, tokenizer and chat-template hash"). The same function, byte for byte, as train-torch's and
-    train-mlx's, so the three agree:
+    its base revision, tokenizer and chat-template hash"). The definition the trainers copy byte for byte once
+    lane 1 has confirmed vLLM accepts the key, so the three agree:
 
     - tokenizer_sha256: sha256 of the base folder's tokenizer.json bytes; None when there is none.
     - chat_template_sha256: sha256 of the UTF-8 bytes of the template the tokenizer uses: chat_template.jinja when
@@ -195,9 +223,7 @@ def read_peft(folder: str) -> Lora:
     config = _config(folder)
     if config.get("peft_type") != "LORA":
         raise ConvertError("unsupported", "only PEFT LoRA adapters convert")
-    for k, allowed in _REFUSED_PEFT.items():
-        if config.get(k) not in allowed:
-            raise ConvertError("unsupported", f"PEFT option {k} has no counterpart in the other forms")
+    _peft_options(config)
     rank = int(_number(config.get("r"), "r", 1, 1024))
     if rank > MAX_PORTABLE_RANK:
         raise ConvertError(

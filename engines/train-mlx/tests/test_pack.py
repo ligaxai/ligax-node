@@ -218,3 +218,68 @@ def test_the_selftest_proves_training_and_names_the_largest_base(base: Path) -> 
 def test_a_cap_smaller_than_the_base_ends_with_out_of_memory(base: Path, tmp_path: Path) -> None:
     events, rc, _ = pack("train", req(base, tmp_path, memory_cap_bytes=1 << 10))
     assert rc != 0 and final(events)["code"] == "out_of_memory"
+
+
+def test_a_rank_the_converter_cannot_carry_is_refused_before_training(base: Path, tmp_path: Path) -> None:
+    events, rc, _ = pack("train", req(base, tmp_path, settings={"lora_rank": 128}))
+    end = final(events)
+    assert rc != 0 and end["code"] == "bad_request"
+    assert not any(e.get("state") == "training" for e in events)
+
+
+def test_a_stop_during_the_last_step_still_finishes_with_its_eval(base: Path, tmp_path: Path) -> None:
+    """The last step is also an eval step here (total 4, every 1): a stop then cuts nothing short."""
+    from train_mlx.protocol import Stop
+    from train_mlx.request import train_request
+    from train_mlx.train import Hooks, run
+
+    stop = Stop()
+    seen: list[dict] = []
+
+    def emit(t: str, **f: object) -> None:
+        seen.append({"t": t, **f})
+        if t == "progress" and "step" in f and f["step"] == f["total_steps"]:
+            stop.set()
+
+    held = chats(tmp_path / "held.jsonl", 4)
+    r = train_request(
+        req(base, tmp_path, held_out_path=str(held), settings={"max_steps": 4, "max_seq_length": 128, "lora_rank": 4})
+    )
+    out = run(r, Hooks(emit=emit, stop=stop))
+    assert stop.is_set() and isinstance(out["eval_loss"], float)
+    assert any(e["t"] == "metric" and e.get("step") == 4 and "eval_loss" in e for e in seen)
+    assert not any(e["t"] == "checkpoint" for e in seen)
+
+
+def test_the_learning_rate_reported_is_the_one_each_step_used(base: Path, tmp_path: Path) -> None:
+    r = req(base, tmp_path, settings={"max_steps": 4, "max_seq_length": 128, "lora_rank": 4, "learning_rate": 0.01})
+    events, _, _ = pack("train", r)
+    rates = [e["learning_rate"] for e in events if e["t"] == "metric" and "learning_rate" in e]
+    assert rates == pytest.approx([0.01, 0.0075, 0.005, 0.0025])
+
+
+def test_an_eval_a_stop_cut_short_runs_first_on_resume(base: Path, tmp_path: Path) -> None:
+    from train_mlx.protocol import PackError, Stop
+    from train_mlx.request import train_request
+    from train_mlx.train import Hooks, run
+
+    held = chats(tmp_path / "held.jsonl", 4)
+    settings = {"max_steps": 4, "max_seq_length": 128, "lora_rank": 4, "early_stopping_patience": 3}
+    r = train_request(req(base, tmp_path, held_out_path=str(held), settings=settings))
+    stop, seen = Stop(), []
+
+    def emit(t: str, **f: object) -> None:
+        seen.append({"t": t, **f})
+        if t == "metric" and f.get("step") == 2 and "loss" in f:
+            stop.set()  # after step 2 trained, before its eval
+
+    with pytest.raises(PackError) as e:
+        run(r, Hooks(emit=emit, stop=stop))
+    assert e.value.code == "stopped"
+    ck = [x for x in seen if x["t"] == "checkpoint"][0]
+    assert ck["step"] == 2 and not any(x.get("step") == 2 and "eval_loss" in x for x in seen)
+    again: list[dict] = []
+    r2 = train_request(req(base, tmp_path, held_out_path=str(held), settings=settings, resume_from=ck["dir"]))
+    run(r2, Hooks(emit=lambda t, **f: again.append({"t": t, **f})))
+    evals = [x["step"] for x in again if x["t"] == "metric" and "eval_loss" in x]
+    assert evals[:3] == [2, 3, 4]
