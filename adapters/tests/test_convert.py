@@ -48,7 +48,9 @@ def base(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return make_base(tmp_path_factory.mktemp("base"))
 
 
-def mlx_adapter(folder: Path, base: Path, rank: int = 4, scale: float = 2.0, zero: bool = False) -> Path:
+def mlx_adapter(
+    folder: Path, base: Path, rank: int = 4, scale: float = 2.0, zero: bool = False, ligax: dict | None = None
+) -> Path:
     """An adapter in train-mlx's form, with a b that is not zero so it changes the answers."""
     import torch
     from safetensors import safe_open
@@ -74,6 +76,7 @@ def mlx_adapter(folder: Path, base: Path, rank: int = 4, scale: float = 2.0, zer
                 "lora_parameters": {"rank": rank, "scale": scale, "dropout": 0.05, "keys": LEAVES},
                 "base_model_name_or_path": "t/tiny",
                 "revision": "0" * 40,
+                **({"ligax": ligax} if ligax is not None else {}),
             }
         )
     )
@@ -263,9 +266,13 @@ def test_a_train_mlx_adapter_answers_the_same_in_mlx_and_in_peft(base: Path, tmp
     data.write_text("".join(json.dumps({"messages": [{"role": "user", "content": f"Ship {i} crates?"},
                     {"role": "assistant", "content": f"Yes, {i} crates on Tuesday."}]}) + "\n" for i in range(16)))  # fmt: skip
     (base / "tokenizer_config.json").write_text(
-        json.dumps({**json.loads((base / "tokenizer_config.json").read_text()),
-                    "chat_template": "{% for m in messages %}<s>{{ m['role'] }}: {{ m['content'] }}</s>{% endfor %}"
-                                     "{% if add_generation_prompt %}<s>assistant: {% endif %}"})  # fmt: skip
+        json.dumps(
+            {
+                **json.loads((base / "tokenizer_config.json").read_text()),
+                "chat_template": "{% for m in messages %}<s>{{ m['role'] }}: {{ m['content'] }}</s>{% endfor %}"
+                "{% if add_generation_prompt %}<s>assistant: {% endif %}",
+            }
+        )  # fmt: skip
     )
     req = {
         "v": 1, "job_id": "j", "attempt": 1, "method": "lora",
@@ -307,3 +314,42 @@ def test_a_train_mlx_adapter_answers_the_same_in_mlx_and_in_peft(base: Path, tmp
     effect = np.abs(via_mlx - plain).max()
     assert effect > 1e-3
     assert np.abs(via_mlx - via_peft).max() / effect < 0.05
+
+
+def test_a_rank_above_64_does_not_cross_engines(base: Path, tmp_path: Path) -> None:
+    from ligax_adapters.errors import ConvertError
+
+    with pytest.raises(ConvertError) as e:
+        convert(tmp_path, base, mlx_adapter(tmp_path / "a", base, rank=128))
+    assert e.value.code == "unsupported"
+
+
+def test_the_base_hashes_are_checked_and_carried_across(base: Path, tmp_path: Path) -> None:
+    from ligax_adapters.errors import ConvertError
+    from ligax_adapters.forms import base_hashes
+
+    h = base_hashes(str(base))
+    assert h["tokenizer_sha256"] and h["chat_template_sha256"] is None  # the tiny base has no template
+    rec = convert(tmp_path, base, mlx_adapter(tmp_path / "a", base, ligax=h))
+    assert json.loads((tmp_path / "out" / "adapter_config.json").read_text())["ligax"] == h
+    assert rec["base_hashes"] == h
+    wrong = {**h, "tokenizer_sha256": "0" * 64}
+    with pytest.raises(ConvertError) as e:
+        from ligax_adapters.__main__ import convert as c
+
+        c("mlx-lora", "peft-safetensors", str(mlx_adapter(tmp_path / "b", base, ligax=wrong)), str(tmp_path / "o2"),
+          str(base), "cpu", "float32")  # fmt: skip
+    assert e.value.code == "base_mismatch"
+
+
+def test_the_template_hash_follows_the_agreed_order(tmp_path: Path) -> None:
+    import hashlib
+
+    from ligax_adapters.forms import base_hashes
+
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"chat_template": [
+        {"name": "tool_use", "template": "T"}, {"name": "default", "template": "D"}]}))  # fmt: skip
+    assert base_hashes(str(tmp_path))["chat_template_sha256"] == hashlib.sha256(b"D").hexdigest()
+    (tmp_path / "chat_template.jinja").write_text("J", encoding="utf-8")
+    assert base_hashes(str(tmp_path))["chat_template_sha256"] == hashlib.sha256(b"J").hexdigest()
+    assert base_hashes(str(tmp_path))["tokenizer_sha256"] is None

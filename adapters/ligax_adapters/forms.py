@@ -24,6 +24,9 @@ from ligax_adapters.errors import ConvertError
 MLX_FILES = ("adapters.safetensors", "adapter_config.json")
 PEFT_FILES = ("adapter_model.safetensors", "adapter_config.json")
 MAX_CONFIG_BYTES = 64 << 10
+# The portable-adapter rules (INDEX, notes F §4.2): an adapter that crosses engines has rank 64 or less. Wedge caps
+# runs placed on the pool at 64; a converted file must always be portable, so a larger one is refused here.
+MAX_PORTABLE_RANK = 64
 _PEFT_PREFIX = "base_model.model."
 _BLOCK = re.compile(r"^(?P<stem>.+\.layers)\.(?P<n>\d+)\.(?P<leaf>.+)$")
 # PEFT options with no counterpart in mlx-lm's LoRA layer or in llama.cpp: carrying the weights over while
@@ -53,6 +56,7 @@ class Lora:
     repo_id: str
     revision: str | None
     quantized_base: dict[str, Any] | None = None
+    ligax: dict[str, Any] | None = None
 
     @property
     def alpha(self) -> float:
@@ -98,6 +102,53 @@ def _repo(config: dict[str, Any]) -> tuple[str, str | None]:
     return repo, rev if isinstance(rev, str) else None
 
 
+def base_hashes(base: str) -> dict[str, str | None]:
+    """What an adapter records of the base it was trained on, besides repo and revision (INDEX: "every file carries
+    its base revision, tokenizer and chat-template hash"). The same function, byte for byte, as train-torch's and
+    train-mlx's, so the three agree:
+
+    - tokenizer_sha256: sha256 of the base folder's tokenizer.json bytes; None when there is none.
+    - chat_template_sha256: sha256 of the UTF-8 bytes of the template the tokenizer uses: chat_template.jinja when
+      present, else tokenizer_config.json's "chat_template" (for a list of named templates, the one named
+      "default"); None when there is none, never the hash of "".
+    """
+    import hashlib
+
+    def sha(b: bytes) -> str:
+        return hashlib.sha256(b).hexdigest()
+
+    tok = os.path.join(base, "tokenizer.json")
+    tokenizer = sha(open(tok, "rb").read()) if os.path.isfile(tok) else None  # noqa: SIM115
+    template: str | None = None
+    jinja = os.path.join(base, "chat_template.jinja")
+    if os.path.isfile(jinja):
+        with open(jinja, encoding="utf-8") as f:
+            template = f.read()
+    else:
+        cfg = os.path.join(base, "tokenizer_config.json")
+        if os.path.isfile(cfg):
+            with open(cfg, encoding="utf-8") as f:
+                raw = json.load(f).get("chat_template")
+            if isinstance(raw, list):
+                raw = next((t.get("template") for t in raw if isinstance(t, dict) and t.get("name") == "default"), None)
+            template = raw if isinstance(raw, str) and raw else None
+    return {
+        "tokenizer_sha256": tokenizer,
+        "chat_template_sha256": sha(template.encode("utf-8")) if template is not None else None,
+    }
+
+
+def _ligax(config: dict[str, Any]) -> dict[str, Any] | None:
+    v = config.get("ligax")
+    if v is None:
+        return None
+    if not isinstance(v, dict) or set(v) != {"tokenizer_sha256", "chat_template_sha256"}:
+        raise ConvertError(
+            "bad_input", "adapter_config.json's ligax record is not tokenizer_sha256 and chat_template_sha256"
+        )
+    return v
+
+
 def _number(v: Any, name: str, lo: float, hi: float) -> float:
     if isinstance(v, bool) or not isinstance(v, int | float) or not lo <= v <= hi:
         raise ConvertError("bad_input", f"adapter_config.json has no usable {name}")
@@ -113,6 +164,10 @@ def read_mlx(folder: str) -> Lora:
     if not isinstance(lp, dict):
         raise ConvertError("bad_input", "adapter_config.json has no lora_parameters")
     rank = int(_number(lp.get("rank"), "rank", 1, 1024))
+    if rank > MAX_PORTABLE_RANK:
+        raise ConvertError(
+            "unsupported", f"rank {rank} is above {MAX_PORTABLE_RANK}: such an adapter does not cross engines"
+        )
     scale = _number(lp.get("scale"), "scale", 1e-6, 1e6)
     dropout = _number(lp.get("dropout", 0.0), "dropout", 0.0, 1.0)
     repo, rev = _repo(config)
@@ -131,7 +186,7 @@ def read_mlx(folder: str) -> Lora:
         if a[p].ndim != 2 or b[p].ndim != 2 or a[p].shape[1] != rank or b[p].shape[0] != rank:
             raise ConvertError("bad_input", "a layer's weights do not have the adapter's rank")
     q = config.get("quantized_base")
-    return Lora(a, b, rank, scale, dropout, repo, rev, q if isinstance(q, dict) else None)
+    return Lora(a, b, rank, scale, dropout, repo, rev, q if isinstance(q, dict) else None, _ligax(config))
 
 
 def read_peft(folder: str) -> Lora:
@@ -143,6 +198,10 @@ def read_peft(folder: str) -> Lora:
         if config.get(k) not in allowed:
             raise ConvertError("unsupported", f"PEFT option {k} has no counterpart in the other forms")
     rank = int(_number(config.get("r"), "r", 1, 1024))
+    if rank > MAX_PORTABLE_RANK:
+        raise ConvertError(
+            "unsupported", f"rank {rank} is above {MAX_PORTABLE_RANK}: such an adapter does not cross engines"
+        )
     alpha = _number(config.get("lora_alpha"), "lora_alpha", 1e-6, 1e6)
     dropout = _number(config.get("lora_dropout", 0.0), "lora_dropout", 0.0, 1.0)
     repo, rev = _repo(config)
@@ -157,7 +216,7 @@ def read_peft(folder: str) -> Lora:
     for p in a:
         if a[p].ndim != 2 or b[p].ndim != 2 or a[p].shape[1] != rank or b[p].shape[0] != rank:
             raise ConvertError("bad_input", "a layer's weights do not have the adapter's rank")
-    return Lora(a, b, rank, alpha / rank, dropout, repo, rev)
+    return Lora(a, b, rank, alpha / rank, dropout, repo, rev, ligax=_ligax(config))
 
 
 def base_shapes(base: str) -> dict[str, tuple[int, ...]]:
@@ -178,6 +237,10 @@ def base_shapes(base: str) -> dict[str, tuple[int, ...]]:
 def fit(lora: Lora, base: str) -> list[str]:
     """Proves the adapter fits the base, and returns the last parts of its layer paths (PEFT's target_modules)."""
     shapes = base_shapes(base)
+    if lora.ligax is not None and lora.ligax != base_hashes(base):
+        raise ConvertError(
+            "base_mismatch", "the base's tokenizer or chat template is not the one the adapter was trained with"
+        )
     blocks: dict[str, set[str]] = {}
     stems: set[str] = set()
     for p in lora.a:
@@ -221,6 +284,8 @@ def write_mlx(lora: Lora, folder: str, base: str) -> list[str]:
         "base_model_name_or_path": lora.repo_id,
         "revision": lora.revision,
     }
+    if lora.ligax is not None:
+        config["ligax"] = lora.ligax
     _dump(config, os.path.join(folder, "adapter_config.json"))
     return list(MLX_FILES)
 
@@ -251,6 +316,8 @@ def write_peft(lora: Lora, folder: str, base: str) -> list[str]:
         "base_model_name_or_path": lora.repo_id,
         "revision": lora.revision,
     }
+    if lora.ligax is not None:
+        config["ligax"] = lora.ligax
     _dump(config, os.path.join(folder, "adapter_config.json"))
     return list(PEFT_FILES)
 

@@ -98,6 +98,7 @@ def convert(src: str, dst: str, inp: str, out: str, base: str, device: str, dtyp
             "llama_cpp_build": gguf.LLAMA_CPP_BUILD if dst == "gguf-lora" else None,
             "base_model_name_or_path": lora.repo_id,
             "revision": lora.revision,
+            "base_hashes": forms.base_hashes(base),
             "check": report,
         }
         with open(os.path.join(result, "convert.json"), "w", encoding="utf-8") as f:
