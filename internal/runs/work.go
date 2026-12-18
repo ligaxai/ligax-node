@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ligaxai/ligax-node/engine"
@@ -118,6 +119,9 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		}
 	}
 	name := "ligax-run-" + filepath.Base(dir)[2:]
+	// A container of this name left by a program that was killed would make the new one fail to start,
+	// and could still be writing to the run's folders: it goes before anything here touches them.
+	m.Launcher.Remove(name)
 	mounts := []Mount{{Path: bdir}, {Path: data}, {Path: out, Write: true}}
 	cmd, err := m.Launcher.Command(image, name, mounts)
 	if err == nil {
@@ -130,8 +134,6 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		m.fail(a, codeTrainingFailed, "This machine could not start the trainer.")
 		return
 	}
-	// A container of this name left by a program that was killed would make the new one fail to start.
-	m.Launcher.Remove(name)
 	var resume any
 	if a.rec.Checkpoint != "" {
 		resume = a.rec.Checkpoint
@@ -167,11 +169,16 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 
 	started := time.Now()
 	spent := func() float64 { return a.rec.Spent + time.Since(started).Seconds() }
+	// The guard watches the trainer only: once its events end, hashing and storing the adapter use
+	// little memory, and a guard trip then would throw away a finished training as "runaway".
+	unguard := func() {}
 	if g := m.guardFor(a); g != nil {
 		gctx, gstop := context.WithCancel(ctx)
 		g.Guard()
 		go g.Run(gctx)
-		defer func() { g.Release(); gstop() }()
+		var once sync.Once
+		unguard = func() { once.Do(func() { g.Release(); gstop() }) }
+		defer unguard()
 	}
 	// A metric point is held until the next one, so a held-out loss the trainer logs on its own line for
 	// the same step joins that step's point: Wedge keeps one point per step.
@@ -238,6 +245,7 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 			}
 		}
 	}
+	unguard()
 	sendPoint()
 	a.rec.Spent = spent()
 	end := run.Final()

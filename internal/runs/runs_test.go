@@ -649,6 +649,47 @@ func TestTheGuardKillsTheTrainerAtOnceAndTheRunFailsAsRunaway(t *testing.T) {
 	until(t, r.m, "files deleted", func() bool { return gone(r.m.runDir("j-1", 1)) })
 }
 
+func TestTheGuardDoesNotThrowAwayAFinishedTrainingWhileItIsStored(t *testing.T) {
+	r := newRig(t, "ok")
+	r.w.uploadDown = 8
+	r.m.Sleep = func(ctx context.Context, _ time.Duration) error { return sleep(ctx, 150*time.Millisecond) }
+	var low atomic.Bool
+	r.m.Memory = func() (uint64, uint64, bool) {
+		if low.Load() {
+			return 100 << 30, 2 << 30, true
+		}
+		return 100 << 30, 80 << 30, true
+	}
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "uploading", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunUploading })
+	low.Store(true) // the machine's owner opens programs while the adapter waits to be stored
+	until(t, r.m, "ended", func() bool { l, ok := r.w.last("j-1"); return ok && final(l.State) })
+	if l, _ := r.w.last("j-1"); l.State != protocol.RunDone {
+		t.Fatalf("a finished training was thrown away: %+v", l)
+	}
+	r.m.Wait()
+}
+
+func TestAStopThatCameBeforeTheProgramWasKilledEndsTheRunStopped(t *testing.T) {
+	r := newRig(t, "wait")
+	r.m.init()
+	rec := record{OrderID: "o-1", Args: r.order}
+	if err := r.m.saveRecord(&rec); err != nil {
+		t.Fatal(err)
+	}
+	r.m.saveStop(stopNote{JobID: "j-1", Attempt: 1, OrderID: "o-2"}) // written when the stop came; then killed
+	r.m.Resume(context.Background())
+	until(t, r.m, "stopped", func() bool { l, ok := r.w.last("j-1"); return ok && final(l.State) })
+	r.m.Wait()
+	if l, _ := r.w.last("j-1"); l.State != protocol.RunStopped || l.OrderID != "o-2" {
+		t.Fatalf("%+v", l)
+	}
+	if started, _ := r.l.counts(); started != 0 {
+		t.Fatal("a stopped run was trained again")
+	}
+	until(t, r.m, "files deleted", func() bool { return gone(r.m.recordPath()) && gone(r.m.stopPath()) })
+}
+
 func TestAStoppedRunWedgeHasAlreadyCancelledIsStillDeleted(t *testing.T) {
 	r := newRig(t, "wait")
 	r.w.supersedeState = protocol.RunStopped // Wedge cancelled on the stop order: the run report then gets 409

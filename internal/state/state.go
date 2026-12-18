@@ -74,6 +74,15 @@ type Machine struct {
 type OrderLog struct {
 	LastSeq int64                `json:"last_seq"`
 	Seen    map[string]time.Time `json:"seen"`
+	// Refused are orders answered with a refusal, kept like Seen: one sent again (its refusal was not
+	// heard) is refused again with the same code, never answered "done" and never dropped as old.
+	Refused map[string]Refusal `json:"refused,omitempty"`
+}
+
+// Refusal is one refused order: its code, and when the order expires.
+type Refusal struct {
+	Code  string    `json:"code"`
+	Until time.Time `json:"until"`
 }
 
 // Status is the run loop's last word, for `ligax-node status`.
@@ -201,6 +210,9 @@ func (s *Store) Orders() (OrderLog, error) {
 	}
 	if l.Seen == nil {
 		l.Seen = map[string]time.Time{}
+	}
+	if l.Refused == nil {
+		l.Refused = map[string]Refusal{}
 	}
 	return l, nil
 }

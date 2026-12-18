@@ -189,6 +189,7 @@ func (m *Manager) Resume(ctx context.Context) {
 	m.init()
 	b, err := os.ReadFile(m.recordPath())
 	if err != nil {
+		_ = os.Remove(m.stopPath()) // no run: a stop for one is left from before
 		return
 	}
 	var rec record
@@ -196,6 +197,9 @@ func (m *Manager) Resume(ctx context.Context) {
 		m.Log.Warn("a run's record is damaged; its files are deleted")
 		m.forgetRun(rec.Args.JobID, rec.Args.Attempt)
 		return
+	}
+	if n, ok := m.readStop(); ok && n.JobID == rec.Args.JobID && n.Attempt == rec.Args.Attempt && rec.StopOrder == "" {
+		rec.StopOrder = n.OrderID
 	}
 	if rec.Ended {
 		if !m.box.holds(rec.Args.JobID, rec.Args.Attempt) {
@@ -224,6 +228,9 @@ func (m *Manager) Stop(orderID, job string, attempt int) {
 		settled := cur.ended || cur.stopOrder != ""
 		if !settled {
 			cur.stopOrder = orderID
+			// Kept on disk at once, apart from the run's record (the run's own goroutine writes that): a
+			// program killed while the trainer saves then ends the run stopped at its next start.
+			m.saveStop(stopNote{JobID: job, Attempt: attempt, OrderID: orderID})
 		}
 		cur.mu.Unlock()
 		if settled {
@@ -397,6 +404,29 @@ func (m *Manager) baseDir(repo, rev string) string {
 
 func (m *Manager) recordPath() string { return filepath.Join(m.Dir, "runs", "current.json") }
 
+func (m *Manager) stopPath() string { return filepath.Join(m.Dir, "runs", "stop.json") }
+
+// stopNote is a train.stop for the run being carried out.
+type stopNote struct {
+	JobID   string `json:"job_id"`
+	Attempt int    `json:"attempt"`
+	OrderID string `json:"order_id"`
+}
+
+func (m *Manager) saveStop(n stopNote) {
+	b, _ := json.Marshal(n)
+	tmp := m.stopPath() + ".tmp"
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, m.stopPath())
+	}
+}
+
+func (m *Manager) readStop() (stopNote, bool) {
+	var n stopNote
+	b, err := os.ReadFile(m.stopPath())
+	return n, err == nil && json.Unmarshal(b, &n) == nil && n.OrderID != ""
+}
+
 func (m *Manager) saveRecord(r *record) error {
 	b, err := json.Marshal(r)
 	if err != nil {
@@ -413,6 +443,9 @@ func (m *Manager) saveRecord(r *record) error {
 func (m *Manager) forgetRun(job string, attempt int) {
 	if job != "" {
 		_ = os.RemoveAll(m.runDir(job, attempt))
+	}
+	if n, ok := m.readStop(); !ok || (n.JobID == job && n.Attempt == attempt) {
+		_ = os.Remove(m.stopPath())
 	}
 	b, err := os.ReadFile(m.recordPath())
 	if err != nil {

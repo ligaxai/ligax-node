@@ -242,6 +242,11 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			delete(log.Seen, id)
 		}
 	}
+	for id, r := range log.Refused {
+		if now.After(r.Until) {
+			delete(log.Refused, id)
+		}
+	}
 	for _, s := range signed {
 		// Checked in full first; `seq` against the log after, so an order carried out whose report
 		// was lost is reported done again instead of refused as old.
@@ -255,6 +260,10 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		}
 		if _, done := log.Seen[o.ID]; done {
 			a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportDone})
+			continue
+		}
+		if r, refused := log.Refused[o.ID]; refused {
+			a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportRefused, Code: r.Code})
 			continue
 		}
 		if o.Seq <= log.LastSeq {
@@ -276,11 +285,10 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			continue
 		}
 		if o.Action == "train.start" {
-			// Checked before the order is logged: a refusal Wedge did not hear is refused again when the
-			// order comes back, never answered "done" from the log as if the run were taken.
+			// Checked before the order is logged as carried out: a refusal is logged as one, so an order
+			// sent again (its refusal was not heard) is refused again, never answered "done".
 			if code := a.Runs.Refusal(*o.Args.(*protocol.TrainStart)); code != "" {
-				a.Log.Info("run refused", "order_id", o.ID, "code", code)
-				a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportRefused, Code: code})
+				a.refuse(ctx, token, &log, o, code)
 				continue
 			}
 		}
@@ -294,8 +302,8 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		case "train.start":
 			// Taken: the run's first report carries the order's id. Refused: Wedge places it elsewhere.
 			if code := a.Runs.Start(ctx, o.ID, *o.Args.(*protocol.TrainStart)); code != "" {
-				a.Log.Info("run refused", "order_id", o.ID, "code", code)
-				a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportRefused, Code: code})
+				delete(log.Seen, o.ID)
+				a.refuse(ctx, token, &log, o, code)
 			}
 			continue
 		case "train.stop":
@@ -310,6 +318,17 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		// recheck: the next heartbeat carries fresh readings; the self-test comes with M4d.
 	}
 	return nil
+}
+
+// refuse logs a train.start as refused with its code, then reports it so.
+func (a *Agent) refuse(ctx context.Context, token string, log *state.OrderLog, o *protocol.Order, code string) {
+	log.LastSeq = max(log.LastSeq, o.Seq)
+	log.Refused[o.ID] = state.Refusal{Code: code, Until: o.ExpiresAt}
+	if err := a.Store.SaveOrders(*log); err != nil {
+		a.Log.Error("refusal not logged", "order_id", o.ID, "error", err.Error())
+	}
+	a.Log.Info("run refused", "order_id", o.ID, "code", code)
+	a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportRefused, Code: code})
 }
 
 // report sends one report; one that fails is logged, and Wedge sends the order again until it
