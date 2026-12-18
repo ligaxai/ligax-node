@@ -6,10 +6,10 @@ name: train-mlx
 # must fail honestly. The GPU pass runs on a real Mac (M10).
 on:
   pull_request:
-    paths: ["engines/train-mlx/**", "engine/**", ".github/workflows/train-mlx.yml"]
+    paths: ["engines/train-mlx/**", "adapters/**", "engine/**", ".github/workflows/train-mlx.yml"]
   push:
     branches: [main]
-    paths: ["engines/train-mlx/**", "engine/**", ".github/workflows/train-mlx.yml"]
+    paths: ["engines/train-mlx/**", "adapters/**", "engine/**", ".github/workflows/train-mlx.yml"]
 
 permissions:
   contents: read
@@ -69,3 +69,29 @@ jobs:
           LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":6}' \
           LIGAX_PACK_ENV="[\"TRAIN_MLX_ALLOW_CPU=${TRAIN_MLX_ALLOW_CPU:-0}\"]" \
           go test ./engine/conformance -run TestPack -v -count=1 -timeout 20m
+
+  mlx-vs-peft:
+    # R6a.4 at its root: train-mlx trains, the converter writes PEFT, and mlx-lm running the original adapter must
+    # give PyTorch-PEFT's logits. The converter's own check compares PEFT with a re-implementation of mlx-lm's
+    # formula; this compares it with mlx-lm itself, so an mlx-lm change in strength or layout fails here.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: MLX, PyTorch and PEFT at the pinned versions, every package hash-checked
+        working-directory: adapters
+        run: |
+          python3.12 -m venv /tmp/mp
+          /tmp/mp/bin/pip install --quiet --no-deps --require-hashes --only-binary=:all: -r requirements-mac-ci.lock
+      - name: MLX's answers equal PEFT's
+        working-directory: adapters
+        run: |
+          if ! /tmp/mp/bin/python -c 'import mlx.core as mx, sys; sys.exit(0 if mx.metal.is_available() else 1)'; then
+            export TRAIN_MLX_ALLOW_CPU=1
+          fi
+          LIGAX_REQUIRE_MLX=1 PYTHONPATH=. /tmp/mp/bin/python -m pytest -q tests -k answers_the_same_in_mlx_and_in_peft

@@ -44,6 +44,11 @@ MAX_GRAD_NORM = 1.0
 QLORA_BITS = 4
 QLORA_GROUP = 64
 STATE = "trainer_state.json"
+# A Mac adapter is only ever served after conversion (Wedge takes PEFT, serve-llamacpp GGUF), and the converter
+# writes portable adapters only: rank 64 at most (INDEX, notes F §4.2). A larger rank would train for hours and
+# give an adapter nothing can run, so it is refused before anything loads. train-torch keeps Wedge's 256: vLLM
+# serves any rank. Kept here, not in request.py, which is train-torch's word for word.
+MAX_RANK = 64
 
 
 @dataclass
@@ -72,6 +77,9 @@ class Progress:
     loss_steps: int = 0
     best_eval: float | None = None
     bad_evals: int = 0
+    # A step whose eval a stop cut short: it runs first on resume, so a stopped and resumed run keeps the same best
+    # weights and stops early at the same step as one never stopped.
+    eval_due: int | None = None
     # What the run was started with: a checkpoint from other settings or another base would load and train the
     # wrong thing without a word, so it is refused.
     fingerprint: dict[str, Any] = field(default_factory=dict)
@@ -106,8 +114,28 @@ class _Cap:
             raise PackError("out_of_memory", "the run needs more memory than this machine gave it")
 
 
+def _sha256(path: str | None) -> str | None:
+    if path is None:
+        return None
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _fingerprint(r: TrainRequest, rows: int) -> dict[str, Any]:
-    return {"repo_id": r.repo_id, "revision": r.revision, "method": r.method, "rows": rows, **asdict(r.settings)}
+    return {
+        "repo_id": r.repo_id,
+        "revision": r.revision,
+        "method": r.method,
+        "rows": rows,
+        "dataset_sha256": _sha256(r.dataset_path),
+        "held_out_sha256": _sha256(r.held_out_path),
+        **asdict(r.settings),
+    }
 
 
 def _latest_checkpoint(folder: str) -> tuple[str, int] | None:
@@ -293,6 +321,8 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
     import mlx.optimizers as optim
     from mlx_lm.tuner.utils import linear_to_lora_layers
 
+    if r.settings.lora_rank > MAX_RANK:
+        raise PackError("bad_request", f"lora_rank above {MAX_RANK} cannot be converted for serving from a Mac")
     if not mx.metal.is_available():
         # Tests only: a CI Mac in a VM may have no usable GPU. The program never sets this (SafeEnv), and the
         # self-test stays strict, so a customer's Mac without Metal is never offered training.
@@ -348,11 +378,34 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
             hooks.emit("checkpoint", dir=r.resume_from, step=p.step)
         return PackError("stopped", "stopped")
 
+    def evaluate(n: int, stop: Stop) -> bool | None:
+        """The held-out eval of step n: True when early stopping ends the run, None when a stop cut it short."""
+        nonlocal best
+        ev = _evaluate(model, held or [], pad, cap, stop)
+        if ev is None:
+            return None
+        hooks.emit("metric", step=n, eval_loss=_finite(ev))
+        if early:
+            if p.best_eval is None or ev < p.best_eval:
+                p.best_eval, p.bad_evals = ev, 0
+                best = {k: mx.array(v) for k, v in _adapter_weights(model).items()}
+            else:
+                p.bad_evals += 1
+                if p.bad_evals >= (s.early_stopping_patience or 0):
+                    return True  # no better for `patience` checks in a row: the best one is kept below
+        return False
+
     # No `step` here: a resumed run's first step event must be past its checkpoint.
     hooks.emit("progress", state="training", progress=5, message="training")
     model.train()
+    done = False
+    if p.eval_due is not None:
+        owed = evaluate(p.eval_due, hooks.stop)
+        if owed is None:
+            raise stopped()
+        p.eval_due, done = None, owed
     for n, (epoch, micro) in enumerate(_plan(len(rows), s.epochs, s.max_steps), start=1):
-        if n > total:
+        if done or n > total:
             break
         if n <= p.step:
             continue  # done before the checkpoint this run resumed from
@@ -369,12 +422,12 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
         if tokens > 0:
             grads = _scale(grads, 1.0 / tokens)
             grads, _ = optim.clip_grad_norm(grads, MAX_GRAD_NORM)
-            lr = opt.learning_rate.item()
+            lr = schedule(opt.step).item()  # the rate this update uses (opt.learning_rate is the last one's)
             opt.update(model, grads)
             mx.eval(model.trainable_parameters(), opt.state)
             cap.check()
         else:
-            lr = opt.learning_rate.item()  # every answer in this step was cut off by max_seq_length
+            lr = schedule(opt.step).item()  # every answer in this step was cut off by max_seq_length
         p.step, p.tokens_seen = n, p.tokens_seen + seen
         loss = loss_sum / tokens if tokens else None
         if loss is not None:
@@ -391,20 +444,19 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
         hooks.emit("metric", step=n, tokens_seen=p.tokens_seen, **{k: v for k, v in metric.items() if v is not None})
         last = n == total
         if hooks.stop.is_set() and not last:
-            raise stopped()  # no eval is due on a step that ends the run early (as train-torch)
+            # The step's eval, if one is due, is owed to the resumed run rather than skipped, so a stopped and resumed
+            # run keeps the same best weights as one never stopped.
+            if held and n % every == 0:
+                p.eval_due = n
+            raise stopped()
         if held and n % every == 0:
-            ev = _evaluate(model, held, pad, cap, hooks.stop)
-            if ev is None:
+            # On the last step a stop cuts nothing short: the eval runs whole, and the run finishes.
+            ended = evaluate(n, Stop() if last else hooks.stop)
+            if ended is None:
+                p.eval_due = n  # owed: the resumed run evaluates step n before step n + 1
                 raise stopped()
-            hooks.emit("metric", step=n, eval_loss=_finite(ev))
-            if early:
-                if p.best_eval is None or ev < p.best_eval:
-                    p.best_eval, p.bad_evals = ev, 0
-                    best = {k: mx.array(v) for k, v in _adapter_weights(model).items()}
-                else:
-                    p.bad_evals += 1
-                    if p.bad_evals >= (s.early_stopping_patience or 0):
-                        break  # no better for `patience` checks in a row: the best one is kept below
+            if ended:
+                break
 
     # A stop that came after the last step cut nothing short: the run is done and its adapter is saved.
     hooks.emit("progress", state="saving", progress=95, message="saving the adapter")

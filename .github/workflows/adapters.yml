@@ -35,7 +35,7 @@ jobs:
         working-directory: adapters
         run: |
           python3.12 -m venv /tmp/ad
-          /tmp/ad/bin/pip install --quiet --no-deps --require-hashes \
+          /tmp/ad/bin/pip install --quiet --no-deps --require-hashes --only-binary=:all: \
             --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-ci.lock
       - name: llama.cpp's converter, checked by commit
         run: |

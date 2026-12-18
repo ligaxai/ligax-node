@@ -2,7 +2,8 @@
 
 Forms: mlx-lora, peft-safetensors, gguf-lora (to only). Every conversion goes through PEFT and is proved there
 (check.py); gguf-lora is then made from the proved PEFT form. The out folder is new and ends up holding exactly the
-form's files and `convert.json`: {from, to, files: [{name, sha256}], llama_cpp_build, check}.
+form's files and `convert.json`: {tool, version, from, to, files: [{name, sha256}], llama_cpp_build,
+base_model_name_or_path, revision, base_hashes, check}.
 
 Exit 0 on success. Otherwise exit 1 with one JSON line on standard error, {"code", "message"}, and nothing written
 to the out folder: no adapter or data content is ever in it.
@@ -67,12 +68,9 @@ def convert(src: str, dst: str, inp: str, out: str, base: str, device: str, dtyp
     try:
         peft_dir = os.path.join(work, "peft")
         os.makedirs(peft_dir)
-        if src == "peft-safetensors":
-            for name in forms.PEFT_FILES:
-                shutil.copyfile(os.path.join(inp, name), os.path.join(peft_dir, name))
-            forms.fit(lora, base)
-        else:
-            forms.write_peft(lora, peft_dir, base)
+        # Written by us from what was read, whatever the source: PEFT and llama.cpp only ever see a config this
+        # code wrote, never the uploaded one.
+        forms.write_peft(lora, peft_dir, base)
         report = check.prove(lora, peft_dir, base, device=device, dtype=dtype)
 
         result = os.path.join(work, "out")
@@ -144,7 +142,7 @@ def main(argv: list[str]) -> int:
         fail = {"code": e.code, "message": e.message}
     except MemoryError:
         fail = {"code": "failed", "message": "the conversion ran out of memory"}
-    except Exception as e:  # noqa: BLE001 - the class name only: a library's message can quote what it read
+    except BaseException as e:  # noqa: BLE001 - the class name only: a library's message can quote what it read
         fail = {"code": "failed", "message": f"the conversion failed ({type(e).__name__})"}
     finally:
         out.flush()

@@ -29,7 +29,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Every package and every dependency is pinned by hash; nothing else can be installed (--require-hashes). The CPU
 # build of PyTorch (torch==…+cpu) is only on PyTorch's own index; its hash is in the lock like every other.
 COPY requirements-x86_64.lock /tmp/requirements.lock
-RUN pip install --no-deps --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu \
+RUN pip install --no-deps --require-hashes --only-binary=:all: --extra-index-url https://download.pytorch.org/whl/cpu \
       -r /tmp/requirements.lock \
  && rm /tmp/requirements.lock \
  && useradd --uid 10001 --user-group --no-create-home --home-dir /tmp --shell /usr/sbin/nologin convert
@@ -48,4 +48,5 @@ ENV PYTHONPATH=/opt/ligax-adapters \
     TRANSFORMERS_OFFLINE=1 \
     USE_HUB_KERNELS=NO \
     LIGAX_LLAMA_CPP_DIR=/opt/llama.cpp
-ENTRYPOINT ["python", "-m", "ligax_adapters"]
+# -P: the working folder is not on the import path; -s: no user site.
+ENTRYPOINT ["python", "-P", "-s", "-m", "ligax_adapters"]
