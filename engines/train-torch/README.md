@@ -7,7 +7,8 @@ LigaX's LoRA and QLoRA trainer for `ligax-node`: TRL + PEFT on PyTorch (D15), sp
 - **Settings:** exactly Wedge's `TrainingSettings`: `epochs`, `learning_rate`, `max_seq_length`, `lora_rank`,
   `max_steps`, `train_on_responses_only`, `early_stopping_patience`. Anything else is `bad_request`.
 - **Loss on answers only:** the mask is built from the base's own chat template, turn by turn.
-- **Stop and resume (R1.10):** a stop saves a checkpoint after the running step and reports it. `resume_from` must
+- **Stop and resume (R1.10):** a stop saves and reports a checkpoint of the last finished step, without waiting for the
+  running one (nothing before the run's first new step). `resume_from` must
   be a checkpoint inside the run's own output folder: a checkpoint holds pickled optimizer state, so nothing else is
   ever loaded.
 - **Privacy:** standard output carries events only; no request text reaches standard error or an error message.

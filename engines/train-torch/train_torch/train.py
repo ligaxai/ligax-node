@@ -162,8 +162,10 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
 
     class Events(TrainerCallback):
         stopped = False  # set only when this callback cut the run short, not when a stop came after it finished
+        first = 0  # the step this run began at: past 0 when it resumed
 
         def on_train_begin(self, a: Any, state: Any, control: Any, **_: Any) -> None:
+            self.first = state.global_step
             # No `step` here: a resumed run's first step event must be past its checkpoint.
             hooks.emit("progress", state="training", progress=5, message="training")
 
@@ -177,22 +179,25 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
                 total_steps=state.max_steps or total,
                 message="training",
             )
-            if hooks.stop.is_set():
+            # A stop seen only after the last step has nothing left to cut: the run finishes and keeps its adapter.
+            if hooks.stop.is_set() and state.global_step < (state.max_steps or total):
                 self._stop(state, control)
                 control.should_evaluate = False  # a held-out pass here could take the 30 s the save needs
 
         def on_substep_end(self, a: Any, state: Any, control: Any, **_: Any) -> None:
             # One optimizer step is BATCH x ACCUMULATE sequences, which on a large base with long sequences runs past
             # SPEC's 30 s. Stopping between micro-batches drops the half-summed gradients and saves the state at the
-            # last whole step (the trainer's end-of-epoch save honours should_save), so a resume is still exact.
+            # last whole step (the trainer's end-of-epoch save honours should_save). A resume keeps the weights, optimizer
+            # and place in the data; the dropout draws differ, and tokens_seen counts the dropped micro-batches twice.
             if hooks.stop.is_set():
                 self._stop(state, control)
 
         def _stop(self, state: Any, control: Any) -> None:
             self.stopped = True
             control.should_training_stop = True
-            # Before the first whole step there is nothing to keep: no checkpoint, and a new run starts over.
-            control.should_save = state.global_step > 0
+            # Before this run's first new step there is nothing new to keep. Saving then would rewrite the checkpoint it
+            # resumed from in place, and a save cut off by the 30 s kill would leave that one damaged.
+            control.should_save = state.global_step > self.first
 
         def on_log(self, a: Any, state: Any, control: Any, logs: dict[str, Any] | None = None, **_: Any) -> None:
             fields = {k: _finite((logs or {}).get(k)) for k in ("loss", "eval_loss", "learning_rate", "epoch")}
