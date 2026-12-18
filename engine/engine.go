@@ -212,17 +212,25 @@ func (p Pack) Start(ctx context.Context, verb string, req any) (*Run, error) {
 	}
 	outW.Close() // only the pack holds the write ends now
 	errW.Close()
+	if err := started(cmd); err != nil {
+		_ = cmd.Wait()
+		release(cmd)
+		outR.Close()
+		errR.Close()
+		return nil, err
+	}
 	r.logged = make(chan struct{})
 	go func() { _, _ = io.Copy(r.log, errR); close(r.logged) }()
 	if _, err := stdin.Write(append(line, '\n')); err != nil {
 		killGroup(cmd)
 		_ = cmd.Wait()
+		release(cmd)
 		outR.Close()
 		errR.Close()
 		return nil, fmt.Errorf("pack did not take its request: %w", err)
 	}
 	var waitErr error
-	go func() { waitErr = cmd.Wait(); close(r.exited) }()
+	go func() { waitErr = cmd.Wait(); release(cmd); close(r.exited) }()
 	go r.forward()
 	go r.read(outR, &waitErr)
 	go func() {
