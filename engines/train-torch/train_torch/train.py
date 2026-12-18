@@ -183,6 +183,10 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
         first = 0  # the step this run began at: past 0 when it resumed
         owed_at: int | None = None  # a step whose held-out pass the stop skipped
         trainer: Any = None
+        # Early stopping ended the run on the owed pass: this start trained nothing. The trainer still runs one
+        # micro-batch before it looks (no optimizer step), so its loss and token count are not this run's.
+        ended_on_owed = False
+        owed_tokens: Any = None
 
         def on_train_begin(self, a: Any, state: Any, control: Any, **_: Any) -> None:
             self.first = state.global_step
@@ -198,6 +202,9 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
                     best = os.path.join(checkpoints, f"checkpoint-{state.global_step}")
                     if os.path.isdir(best):
                         t.state.best_model_checkpoint = best
+                if control.should_training_stop:
+                    self.ended_on_owed = True
+                    self.owed_tokens = getattr(state, "num_input_tokens_seen", None)
 
         def on_step_end(self, a: Any, state: Any, control: Any, **_: Any) -> None:
             done = min(1.0, state.global_step / max(1, state.max_steps or total))
@@ -286,10 +293,13 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
             raise PackError("failed", f"the adapter has no {name}")
     _name_base(os.path.join(adapter, "adapter_config.json"), r)
     seen = getattr(trainer.state, "num_input_tokens_seen", None)
+    train_loss = _finite(out.training_loss)
+    if events.ended_on_owed and trainer.state.global_step == events.first:
+        train_loss, seen = None, events.owed_tokens
     hooks.emit("progress", state="saving", progress=100, message="saved")
     return Trained(
         adapter_dir=adapter,
-        train_loss=_finite(out.training_loss),
+        train_loss=train_loss,
         eval_loss=eval_loss,
         tokens_seen=int(seen) if isinstance(seen, int | float) and seen > 0 else None,
     )
