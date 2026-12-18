@@ -63,7 +63,9 @@ def test_train_writes_exactly_the_adapter_files_and_never_echoes_the_data(
     assert config["num_layers"] == 2
     lp = config["lora_parameters"]
     assert lp["rank"] == 4 and lp["scale"] == 2.0 and lp["dropout"] == 0.05
-    assert set(lp["keys"]) == {f"self_attn.{p}_proj" for p in "qkvo"} | {f"mlp.{p}_proj" for p in ("gate", "up", "down")}
+    assert set(lp["keys"]) == {f"self_attn.{p}_proj" for p in "qkvo"} | {
+        f"mlp.{p}_proj" for p in ("gate", "up", "down")
+    }
     assert ("quantized_base" in config) == (method == "qlora")
     progress = [e["progress"] for e in events if "progress" in e]
     assert progress == sorted(progress) and progress[-1] == 100
