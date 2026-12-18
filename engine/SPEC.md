@@ -37,7 +37,8 @@ Rules:
 4. **Stop** is the line `{"v":1,"t":"stop"}` on standard input, the same on every system. Standard input
    reaching its end (the program went away) also means stop, so a pack never outlives the program. `SIGTERM` means
    the same where it exists. The pack stops within **30 s**: a resumable trainer first saves and reports a
-   `checkpoint`; then it ends with `error` `stopped`. After 30 s the program kills it.
+   `checkpoint` of its last finished step, without waiting for the step in progress (before its first step it has
+   nothing to save and reports none); then it ends with `error` `stopped`. After 30 s the program kills it.
 5. Write every line at once and in UTF-8: a Python pack runs unbuffered (`PYTHONUNBUFFERED=1`) with
    `PYTHONIOENCODING=utf-8`, which the program sets. A pack gets only a short list of environment variables
    (`PATH`, `HOME`, `USER`, locale, temp folders, `CUDA_VISIBLE_DEVICES`, `LD_LIBRARY_PATH`, and on Windows

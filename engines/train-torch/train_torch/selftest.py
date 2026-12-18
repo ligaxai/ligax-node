@@ -26,7 +26,8 @@ def _gpu() -> None:
     try:
         torch.cuda.init()
     except Exception as e:  # noqa: BLE001 - the reason is all that is kept
-        if "driver" in str(e).lower():
+        # "Found no NVIDIA driver" also names the driver: only a driver that is there but too old is driver_too_old.
+        if "too old" in str(e).lower():
             raise _fail("driver_too_old", "the NVIDIA driver is older than this PyTorch needs") from None
         raise _fail("no_gpu", "no NVIDIA GPU is visible") from None
     if not torch.cuda.is_available():

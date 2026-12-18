@@ -44,7 +44,7 @@ _KNOWN: dict[str, tuple[type, ...]] = {
 }
 _RANGES: dict[str, tuple[float, float]] = {
     "epochs": (1, 20),
-    "learning_rate": (1e-8, 0.01),
+    "learning_rate": (0, 0.01),
     "max_seq_length": (16, 32768),
     "lora_rank": (1, 256),
     "max_steps": (1, 100_000),
@@ -72,7 +72,8 @@ def settings(raw: Any) -> Settings:
             raise PackError("bad_request", f"setting {k} has the wrong type")
         if k in _RANGES:
             lo, hi = _RANGES[k]
-            if isinstance(v, float) and not math.isfinite(v) or not lo <= v <= hi:
+            # Wedge's learning_rate is (0, 0.01]: zero itself is out.
+            if isinstance(v, float) and not math.isfinite(v) or not lo <= v <= hi or (k == "learning_rate" and v <= 0):
                 raise PackError("bad_request", f"setting {k} is out of range")
         out[k] = float(v) if k == "learning_rate" else v
     return Settings(**out)

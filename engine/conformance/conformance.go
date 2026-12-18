@@ -406,7 +406,8 @@ func (c *checker) stopAndResume(ctx context.Context, d engine.Describe, dataset 
 	var stoppedAt time.Time
 	f, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-stop"), nil, nil),
 		func(r *engine.Run, e engine.Event) {
-			if stoppedAt.IsZero() && e.T == engine.EvProgress && e.State == "training" {
+			// After a finished step: before the first one a trainer has nothing to checkpoint (SPEC rule 4).
+			if stoppedAt.IsZero() && e.T == engine.EvProgress && e.State == "training" && e.Step != nil {
 				stoppedAt = time.Now()
 				r.Stop()
 			}
@@ -417,7 +418,7 @@ func (c *checker) stopAndResume(ctx context.Context, d engine.Describe, dataset 
 		return
 	}
 	if stoppedAt.IsZero() {
-		c.fail("stop", "no training progress to stop on")
+		c.fail("stop", "no training step to stop after")
 		return
 	}
 	if !c.rules("stop", f) {

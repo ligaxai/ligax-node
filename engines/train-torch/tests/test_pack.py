@@ -72,12 +72,68 @@ def test_the_loss_falls_only_on_the_answers(base: Path, tmp_path: Path) -> None:
         assert "Answer" in marked and "Question" not in marked and "user" not in marked
 
 
+# Like Qwen3's: the last assistant turn carries an empty reasoning block that earlier turns lose once a later one
+# exists, so the whole chat cannot be cut at each answer.
+REWRITES_HISTORY = (
+    "{% for m in messages %}{% if m.role == 'assistant' %}<|assistant|> "
+    "{% if loop.last %}<think></think> {% endif %}{{ m.content }}<|end|>"
+    "{% else %}<|{{ m.role }}|> {{ m.content }}<|end|>{% endif %}{% endfor %}"
+    "{% if add_generation_prompt %}<|assistant|> {% endif %}"
+)
+
+
+def test_a_template_that_rewrites_earlier_turns_trains_one_example_per_answer(base: Path) -> None:
+    from transformers import AutoTokenizer
+
+    from train_torch.data import tokenize
+
+    tok = AutoTokenizer.from_pretrained(base)
+    tok.chat_template = REWRITES_HISTORY
+    chat = [
+        {"role": "user", "content": "Question 1"},
+        {"role": "assistant", "content": "Answer 2"},
+        {"role": "user", "content": "Question 3"},
+        {"role": "assistant", "content": "Answer 4"},
+    ]
+    rows = tokenize(tok, [chat], 128, True)
+    marked = [tok.decode([t for t, m in zip(r["input_ids"], r["assistant_masks"]) if m]) for r in rows]
+    assert len(rows) == 2
+    assert "Answer 2" in marked[0] and "Question" not in marked[0]
+    assert "Answer 4" in marked[1] and "Answer 2" not in marked[1] and "Question" not in marked[1]
+
+
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("Found no NVIDIA driver on your system.", "no_gpu"),
+        ("Torch not compiled with CUDA enabled", "no_gpu"),
+        ("The NVIDIA driver on your system is too old (found version 12000).", "driver_too_old"),
+    ],
+)
+def test_the_selftest_names_a_missing_gpu_and_an_old_driver_apart(
+    monkeypatch: pytest.MonkeyPatch, message: str, reason: str
+) -> None:
+    import torch
+
+    from train_torch.protocol import PackError
+    from train_torch.selftest import _gpu
+
+    def init() -> None:
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(torch.cuda, "init", init)
+    with pytest.raises(PackError) as e:
+        _gpu()
+    assert e.value.extra["reason"] == reason
+
+
 @pytest.mark.parametrize(
     ("over", "code"),
     [
         ({"settings": {"epochs": 1, "a_setting_nobody_knows": 1}}, "bad_request"),
         ({"settings": {"epochs": True}}, "bad_request"),
         ({"settings": {"learning_rate": 5.0}}, "bad_request"),
+        ({"settings": {"learning_rate": 0}}, "bad_request"),
         ({"method": "full"}, "unsupported_method"),
         ({"method": "lora_ga"}, "unsupported_method"),
         ({"base": {"repo_id": "t/tiny", "revision": "r", "path": "/nowhere/at/all"}}, "base_missing"),

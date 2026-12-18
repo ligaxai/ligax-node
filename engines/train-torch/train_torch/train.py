@@ -72,7 +72,7 @@ def _latest_checkpoint(folder: str) -> tuple[str, int] | None:
     found = []
     for d in glob.glob(os.path.join(folder, "checkpoint-*")):
         m = re.fullmatch(r"checkpoint-(\d+)", os.path.basename(d))
-        if m and os.path.isfile(os.path.join(d, "trainer_state.json")):
+        if m and int(m.group(1)) > 0 and os.path.isfile(os.path.join(d, "trainer_state.json")):
             found.append((int(m.group(1)), d))
     if not found:
         return None
@@ -161,6 +161,8 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
     )
 
     class Events(TrainerCallback):
+        stopped = False  # set only when this callback cut the run short, not when a stop came after it finished
+
         def on_train_begin(self, a: Any, state: Any, control: Any, **_: Any) -> None:
             # No `step` here: a resumed run's first step event must be past its checkpoint.
             hooks.emit("progress", state="training", progress=5, message="training")
@@ -176,8 +178,21 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
                 message="training",
             )
             if hooks.stop.is_set():
-                control.should_save = True
-                control.should_training_stop = True
+                self._stop(state, control)
+                control.should_evaluate = False  # a held-out pass here could take the 30 s the save needs
+
+        def on_substep_end(self, a: Any, state: Any, control: Any, **_: Any) -> None:
+            # One optimizer step is BATCH x ACCUMULATE sequences, which on a large base with long sequences runs past
+            # SPEC's 30 s. Stopping between micro-batches drops the half-summed gradients and saves the state at the
+            # last whole step (the trainer's end-of-epoch save honours should_save), so a resume is still exact.
+            if hooks.stop.is_set():
+                self._stop(state, control)
+
+        def _stop(self, state: Any, control: Any) -> None:
+            self.stopped = True
+            control.should_training_stop = True
+            # Before the first whole step there is nothing to keep: no checkpoint, and a new run starts over.
+            control.should_save = state.global_step > 0
 
         def on_log(self, a: Any, state: Any, control: Any, logs: dict[str, Any] | None = None, **_: Any) -> None:
             fields = {k: _finite((logs or {}).get(k)) for k in ("loss", "eval_loss", "learning_rate", "epoch")}
@@ -188,7 +203,8 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
                     fields["tokens_seen"] = seen
                 hooks.emit("metric", step=state.global_step, **fields)
 
-    callbacks: list[Any] = [Events()]
+    events = Events()
+    callbacks: list[Any] = [events]
     if early:
         callbacks.append(EarlyStoppingCallback(early_stopping_patience=s.early_stopping_patience))
     trainer = SFTTrainer(
@@ -202,7 +218,7 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
     )
     out = trainer.train(resume_from_checkpoint=r.resume_from)
 
-    if hooks.stop.is_set():
+    if events.stopped:
         ck = _latest_checkpoint(checkpoints)
         if ck is not None:
             hooks.emit("checkpoint", dir=ck[0], step=ck[1])

@@ -84,7 +84,7 @@ def chats(path: Path, n: int = 16, secret: str = "") -> Path:
 
 def pack(verb: str, req: dict, stop_on_training: bool = False, timeout: int = 300) -> tuple[list[dict], int, str]:
     """Runs the pack as the program does: verb as the last argument, the request as stdin's first line, and stdin
-    kept open (its end means stop). With stop_on_training, sends the stop line at the first training progress."""
+    kept open (its end means stop). With stop_on_training, sends the stop line once the first training step has finished."""
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR", "LANG")}
     env["PYTHONPATH"] = str(PACK)
     env["PYTHONUNBUFFERED"] = "1"
@@ -109,7 +109,7 @@ def pack(verb: str, req: dict, stop_on_training: bool = False, timeout: int = 30
                 continue
             e = json.loads(line)
             events.append(e)
-            if stop_on_training and e.get("t") == "progress" and e.get("state") == "training":
+            if stop_on_training and e.get("t") == "progress" and e.get("state") == "training" and "step" in e:
                 stop_on_training = False
                 p.stdin.write('{"v":1,"t":"stop"}\n')
                 p.stdin.flush()

@@ -16,6 +16,8 @@ bitsandbytes 0.51.0   qlora only, NVIDIA only
 Every dependency is pinned with hashes in requirements-aarch64.lock and requirements-x86_64.lock, made with:
   uv pip compile requirements.in --generate-hashes --python-version 3.12 \
     --python-platform <aarch64|x86_64>-unknown-linux-gnu -o requirements-<arch>.lock
+CI tests with requirements-ci.lock: the same pins on the CPU build of torch, plus pytest (its header has the
+command). Move a version in requirements.in and requirements-ci.in together, and re-make all three locks.
 
 Re-check the advisories above whenever a version moves (R5.4). Bases load with local_files_only,
 trust_remote_code=False and use_safetensors=True: no network, no code from a model folder, no pickles.
