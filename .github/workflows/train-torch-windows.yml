@@ -84,6 +84,8 @@ jobs:
           (cd engines/train-torch && PYTHONPATH=. "$RUNNER_TEMP/mk/Scripts/python.exe" -c "from pathlib import Path; from tests.conftest import make_base; make_base(Path(r'$(cygpath -w "$base")'))")
           py=$(cygpath -w "$run/train-torch/python/python.exe")
           mk="$RUNNER_TEMP/mk/Scripts/python.exe"
+          # The pack reports only an exception's name; import its libraries here so a broken wheel shows its traceback.
+          "$py" -I -c "import torch, datasets, peft, transformers, trl, bitsandbytes; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
           export LIGAX_PACK=$("$mk" -c "import json,sys; print(json.dumps([sys.argv[1], '-I', '-m', 'train_torch']))" "$py")
           export LIGAX_PACK_BASE=$("$mk" -c "import json,sys; print(json.dumps({'repo_id':'t/tiny','revision':'0'*40,'path':sys.argv[1],'params_b':0.001}))" "$(cygpath -w "$base")")
           LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":4}' \
