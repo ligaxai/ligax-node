@@ -13,17 +13,19 @@ import (
 // standard input, which only this program holds: it ends when released, and by itself when this program dies (the
 // pipe closes), so a hold is never left behind. Pdeathsig is only a second guard.
 //
-// What is blocked depends on the machine. A machine with no battery (a desktop, a LigaX box) blocks sleep as well as
-// idle: GNOME's idle suspend goes through logind's sleep, not its idle. A person's suspend from the desktop still
-// works there; `systemctl suspend` then needs -i. A laptop blocks only idle, so every sleep a person chooses works
-// (R3.4a), and closing the lid always sleeps (logind's LidSwitchIgnoreInhibited=yes).
+// GNOME's and KDE's idle suspend goes through logind's sleep, not its idle, so sleep is what keeps a machine awake. It
+// is blocked on a machine on mains: a desktop, a LigaX box, a laptop plugged in (where training runs, R3.4a). A person's
+// suspend from the desktop still works there; `systemctl suspend` then needs -i. A laptop on battery (or that cannot
+// tell) blocks idle only, which a desktop's idle suspend does not honour: it sleeps, and the run goes on when it wakes
+// (R3.4a, R1.10). Closing the lid always sleeps (logind's LidSwitchIgnoreInhibited=yes). Mains is read when the hold is
+// taken; a laptop unplugged later keeps it until the run ends or the mains-only rule stops it.
 func hold(why string) (func(), error) {
 	inhibit, err := exec.LookPath("systemd-inhibit")
 	if err != nil {
 		return nil, err
 	}
 	what := "idle:sleep"
-	if hasBattery() {
+	if m := OnMains(); m == nil || !*m {
 		what = "idle"
 	}
 	cmd := exec.Command(inhibit, "--what="+what, "--mode=block", "--who=LigaX", "--why="+why, "cat")

@@ -3,9 +3,9 @@ package host
 import "sync"
 
 // KeepAwake stops the machine from sleeping on its own, for lack of anyone at it, while LigaX work runs on it, and
-// release ends that. A lid closed always sleeps the machine, and on a laptop so does any sleep a person chooses (R3.4a);
-// a run then goes on from its checkpoint when it wakes (R1.10). On Linux a machine with no battery also refuses
-// `systemctl suspend` without -i while held (see hold in awake_linux.go). Without it a desktop set to sleep
+// release ends that. A lid closed always sleeps the machine (R3.4a); a run then goes on from its checkpoint when it
+// wakes (R1.10). On Linux a machine on mains also refuses `systemctl suspend` without -i while held, and a laptop on
+// battery is not kept awake (see hold in awake_linux.go). Without it a desktop set to sleep
 // after twenty quiet minutes (Ubuntu's default, and Windows') sleeps in the middle of a run: a training run counts
 // as no one at the machine.
 //

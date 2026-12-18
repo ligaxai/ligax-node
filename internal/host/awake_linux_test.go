@@ -11,7 +11,9 @@ import (
 func TestARefusedInhibitorIsReportedNotTaken(t *testing.T) {
 	dir := t.TempDir()
 	fake := filepath.Join(dir, "systemd-inhibit")
-	os.WriteFile(fake, []byte("#!/bin/sh\necho 'Failed to inhibit: Access denied' >&2\nexit 1\n"), 0o700)
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho 'Failed to inhibit: Access denied' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", dir)
 	if _, err := hold("test"); err == nil || !strings.Contains(err.Error(), "Access denied") {
 		t.Fatalf("err = %v", err)
