@@ -169,6 +169,115 @@ def test_a_stop_saves_a_checkpoint_and_the_run_resumes_past_it(base: Path, tmp_p
     assert steps and steps[0] > ck[0]["step"]
 
 
+def _stop_on_an_eval_step(base: Path, tmp_path: Path) -> tuple[dict, list[dict], dict]:
+    """Runs in process to a stop that lands exactly on step 3's end, where a held-out pass is due (one every step here:
+    a tenth of ten). Returns the request, the stopped run's events and its checkpoint event."""
+    from train_torch import train
+    from train_torch.protocol import PackError, Stop
+    from train_torch.request import train_request
+
+    held = chats(tmp_path / "held.jsonl", 4)
+    settings = {
+        "epochs": 1,
+        "max_steps": 10,
+        "max_seq_length": 128,
+        "lora_rank": 4,
+        "early_stopping_patience": 20,
+    }
+    r = req(base, tmp_path, held_out_path=str(held), settings=settings)
+    r.pop("from_the_future")
+    events: list[dict] = []
+    stop = Stop()
+
+    def emit(t: str, **f: object) -> None:
+        events.append({"t": t, **f})
+        if t == "progress" and f.get("step") == 3:
+            stop.set()
+
+    with pytest.raises(PackError) as e:
+        train.run(train_request(r), train.Hooks(emit=emit, stop=stop))
+    assert e.value.code == "stopped"
+    ck = [x for x in events if x["t"] == "checkpoint"]
+    assert len(ck) == 1 and ck[0]["step"] == 3, events
+    assert json.loads(Path(ck[0]["dir"], "ligax-eval-owed.json").read_text()) == {"step": 3}
+    return r, events, ck[0]
+
+
+def _evals(evs: list[dict]) -> list[tuple[int, float]]:
+    return [(x["step"], x["eval_loss"]) for x in evs if x["t"] == "metric" and "eval_loss" in x]
+
+
+def _patience(checkpoint: Path) -> int:
+    state = json.loads(Path(checkpoint, "trainer_state.json").read_text())
+    return state["stateful_callbacks"]["EarlyStoppingCallback"]["attributes"]["early_stopping_patience_counter"]
+
+
+def test_a_stop_that_skips_a_held_out_pass_leaves_it_owed_to_the_resumed_run(
+    base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The skipped pass is owed; the resumed run does it before step 4. Together the runs give every step's held-out loss
+    # once, early stopping counts each one with its count carried across the stop, and the best step is the best one,
+    # as in a run never stopped.
+    from transformers import EarlyStoppingCallback
+
+    from train_torch import train
+    from train_torch.request import train_request
+
+    # The tiny base's held-out loss falls every step, so the count would stay 0 and a count lost at the resume would
+    # not show. Here every pass counts as no better (patience 20 is never reached in 10 steps).
+    def no_better(
+        self: EarlyStoppingCallback, args: object, state: object, control: object, metric_value: float
+    ) -> None:
+        self.early_stopping_patience_counter += 1
+
+    monkeypatch.setattr(EarlyStoppingCallback, "check_metric_value", no_better)
+    r, first, ck = _stop_on_an_eval_step(base, tmp_path)
+    at_stop = _patience(Path(ck["dir"]))  # read now: the checkpoint is rotated away later
+    second: list[dict] = []
+    train.run(
+        train_request({**r, "resume_from": ck["dir"]}), train.Hooks(emit=lambda t, **f: second.append({"t": t, **f}))
+    )
+
+    got = _evals(first) + _evals(second)
+    # The final pass after training (on the best weights) is logged at the last step again.
+    assert [s for s, _ in got] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10], got
+    owed = next(i for i, x in enumerate(second) if x["t"] == "metric" and "eval_loss" in x)
+    step4 = next(i for i, x in enumerate(second) if x["t"] == "progress" and "step" in x)
+    assert owed < step4
+
+    # Passes 1 and 2 before the stop; the owed 3 and 4 to 10 after it: 10, as a run never stopped (8 if lost).
+    out = Path(tmp_path, "out", "checkpoints")
+    assert at_stop == 2 and _patience(out / "checkpoint-10") == 10, (at_stop, _patience(out / "checkpoint-10"))
+    best_step = min(got[:10], key=lambda x: x[1])[0]
+    state = json.loads((out / "checkpoint-10" / "trainer_state.json").read_text())
+    assert state["best_global_step"] == best_step and state["best_model_checkpoint"].endswith(f"checkpoint-{best_step}")
+
+
+def test_early_stopping_on_the_owed_pass_ends_the_run_with_no_new_training(
+    base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Patience runs out on the owed pass: the run ends there, as one never stopped would at step 3. The one micro-batch
+    # the trainer runs before it looks is not reported as training (no loss of thousands, no extra tokens).
+    from transformers import EarlyStoppingCallback
+
+    from train_torch import train
+    from train_torch.request import train_request
+
+    r, first, ck = _stop_on_an_eval_step(base, tmp_path)
+
+    def out_of_patience(self: object, args: object, state: object, control: object, **_: object) -> None:
+        control.should_training_stop = True  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(EarlyStoppingCallback, "on_evaluate", out_of_patience)
+    second: list[dict] = []
+    res = train.run(
+        train_request({**r, "resume_from": ck["dir"]}), train.Hooks(emit=lambda t, **f: second.append({"t": t, **f}))
+    )
+    assert not [x for x in second if x["t"] == "progress" and "step" in x], "a step was trained after early stopping"
+    seen = max(x["tokens_seen"] for x in first if x["t"] == "metric" and "tokens_seen" in x)
+    assert res["train_loss"] is None and res["tokens_seen"] == seen, res
+
+
 def test_a_held_out_set_gives_an_eval_loss(base: Path, tmp_path: Path) -> None:
     held = chats(tmp_path / "held.jsonl", 4)
     events, _, log = pack("train", req(base, tmp_path, held_out_path=str(held)))

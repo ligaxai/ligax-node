@@ -22,6 +22,9 @@ from train_torch.protocol import PackError, Stop
 from train_torch.request import TrainRequest
 
 ADAPTER_FILES = ("adapter_model.safetensors", "adapter_config.json")
+# Beside a checkpoint saved by a stop on a step whose held-out pass was due (and skipped, to save in time): the
+# resumed run owes that pass before its next step, so early stopping sees what a run never stopped would have seen.
+EVAL_OWED = "ligax-eval-owed.json"
 BATCH = 2
 ACCUMULATE = 4
 SEED = 3407
@@ -66,6 +69,18 @@ def _device(r: TrainRequest) -> tuple[bool, Any]:
         torch.cuda.set_per_process_memory_fraction(min(1.0, r.memory_cap_bytes / total), 0)
     dtype = torch.bfloat16 if cuda and torch.cuda.is_bf16_supported() else torch.float32
     return cuda, dtype
+
+
+def _eval_owed(checkpoint: str | None) -> int | None:
+    """The step whose held-out pass the stop that saved checkpoint skipped, if any."""
+    if not checkpoint:
+        return None
+    try:
+        with open(os.path.join(checkpoint, EVAL_OWED), encoding="utf-8") as f:
+            step = json.load(f).get("step")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return step if isinstance(step, int) and not isinstance(step, bool) and step > 0 else None
 
 
 def _latest_checkpoint(folder: str) -> tuple[str, int] | None:
@@ -144,6 +159,9 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
         save_steps=every,
         save_total_limit=2,
         load_best_model_at_end=early,
+        # The patience counter lives in the early-stopping callback; without this a resumed run starts it at 0 and
+        # trains on past where a run never stopped would have stopped.
+        restore_callback_states_from_checkpoint=early,
         metric_for_best_model="eval_loss" if early else None,
         greater_is_better=False if early else None,
         include_num_input_tokens_seen=True,
@@ -163,11 +181,31 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
     class Events(TrainerCallback):
         stopped = False  # set only when this callback cut the run short, not when a stop came after it finished
         first = 0  # the step this run began at: past 0 when it resumed
+        owed_at: int | None = None  # a step whose held-out pass the stop skipped
+        trainer: Any = None
+        # Early stopping ended the run on the owed pass. The trainer still runs one micro-batch before it looks: with
+        # no optimizer step (the usual case) this start trained nothing, and its loss and token count are not this
+        # run's. If that micro-batch closes a window, the step is real and reported as one (global_step moved).
+        ended_on_owed = False
+        owed_tokens: Any = None
 
         def on_train_begin(self, a: Any, state: Any, control: Any, **_: Any) -> None:
             self.first = state.global_step
             # No `step` here: a resumed run's first step event must be past its checkpoint.
             hooks.emit("progress", state="training", progress=5, message="training")
+            if owed == state.global_step and self.trainer is not None:
+                # The pass the stop skipped, on the weights it was due on (just loaded from the checkpoint), done the
+                # way the trainer does it after a step: its loss is logged, early stopping counts it, and the
+                # checkpoint becomes the best one if it is. Trainer internals, so pinned with transformers.
+                t = self.trainer
+                metrics = t._evaluate(None, None, skip_scheduler=True)
+                if t._determine_best_metric(metrics=metrics, trial=None):
+                    best = os.path.join(checkpoints, f"checkpoint-{state.global_step}")
+                    if os.path.isdir(best):
+                        t.state.best_model_checkpoint = best
+                if control.should_training_stop:
+                    self.ended_on_owed = True
+                    self.owed_tokens = getattr(state, "num_input_tokens_seen", None)
 
         def on_step_end(self, a: Any, state: Any, control: Any, **_: Any) -> None:
             done = min(1.0, state.global_step / max(1, state.max_steps or total))
@@ -182,7 +220,10 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
             # A stop seen only after the last step has nothing left to cut: the run finishes and keeps its adapter.
             if hooks.stop.is_set() and state.global_step < (state.max_steps or total):
                 self._stop(state, control)
-                control.should_evaluate = False  # a held-out pass here could take the 30 s the save needs
+                if control.should_evaluate:
+                    # A held-out pass here could take the 30 s the save needs: owed to the resumed run instead.
+                    control.should_evaluate = False
+                    self.owed_at = state.global_step
 
         def on_substep_end(self, a: Any, state: Any, control: Any, **_: Any) -> None:
             # One optimizer step is BATCH x ACCUMULATE sequences, which on a large base with long sequences runs past
@@ -199,6 +240,13 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
             # resumed from in place, and a save cut off by the 30 s kill would leave that one damaged.
             control.should_save = state.global_step > self.first
 
+        def on_save(self, a: Any, state: Any, control: Any, **_: Any) -> None:
+            if self.owed_at is not None and self.owed_at == state.global_step:
+                ck = os.path.join(checkpoints, f"checkpoint-{state.global_step}")
+                if os.path.isdir(ck):
+                    with open(os.path.join(ck, EVAL_OWED), "w", encoding="utf-8") as f:
+                        json.dump({"step": state.global_step}, f)
+
         def on_log(self, a: Any, state: Any, control: Any, logs: dict[str, Any] | None = None, **_: Any) -> None:
             fields = {k: _finite((logs or {}).get(k)) for k in ("loss", "eval_loss", "learning_rate", "epoch")}
             fields = {k: v for k, v in fields.items() if v is not None}
@@ -208,6 +256,7 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
                     fields["tokens_seen"] = seen
                 hooks.emit("metric", step=state.global_step, **fields)
 
+    owed = _eval_owed(r.resume_from) if held else None
     events = Events()
     callbacks: list[Any] = [events]
     if early:
@@ -221,6 +270,7 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
         peft_config=lora,
         callbacks=callbacks,
     )
+    events.trainer = trainer
     out = trainer.train(resume_from_checkpoint=r.resume_from)
 
     if events.stopped:
@@ -244,10 +294,13 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
             raise PackError("failed", f"the adapter has no {name}")
     _name_base(os.path.join(adapter, "adapter_config.json"), r)
     seen = getattr(trainer.state, "num_input_tokens_seen", None)
+    train_loss = _finite(out.training_loss)
+    if events.ended_on_owed and trainer.state.global_step == events.first:
+        train_loss, seen = None, events.owed_tokens
     hooks.emit("progress", state="saving", progress=100, message="saved")
     return Trained(
         adapter_dir=adapter,
-        train_loss=_finite(out.training_loss),
+        train_loss=train_loss,
         eval_loss=eval_loss,
         tokens_seen=int(seen) if isinstance(seen, int | float) and seen > 0 else None,
     )
