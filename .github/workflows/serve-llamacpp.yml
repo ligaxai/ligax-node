@@ -61,7 +61,8 @@ jobs:
           curl -fsSL --retry 3 -o "$d/$ASSET" "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD/$ASSET"
           check "$d/$ASSET" "$ASSET_SHA256"
           case "$ASSET" in
-            *.zip) unzip -q "$d/$ASSET" -d "$d/llama" ;;
+            # Windows runners' Git Bash has no unzip; they have 7-Zip.
+            *.zip) if command -v unzip >/dev/null; then unzip -q "$d/$ASSET" -d "$d/llama"; else 7z x -y -o"$d/llama" "$d/$ASSET" >/dev/null; fi ;;
             *) tar -xzf "$d/$ASSET" -C "$d/llama" ;;
           esac
           server=$(find "$d/llama" -type f \( -name llama-server -o -name llama-server.exe \) | head -1)
