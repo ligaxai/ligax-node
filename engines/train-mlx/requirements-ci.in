@@ -1,0 +1,5 @@
+# The pack's own lock plus the test runner, for CI only:
+#   MACOSX_DEPLOYMENT_TARGET=15.0 uv pip compile requirements-ci.in --generate-hashes --python-version 3.12 \
+#     --python-platform aarch64-apple-darwin -o requirements-ci.lock
+-r requirements.in
+pytest==9.0.2

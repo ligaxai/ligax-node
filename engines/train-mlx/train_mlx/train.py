@@ -294,7 +294,11 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
     from mlx_lm.tuner.utils import linear_to_lora_layers
 
     if not mx.metal.is_available():
-        raise PackError("unsupported_method", "this trainer needs a Mac with Apple silicon")
+        # Tests only: a CI Mac in a VM may have no usable GPU. The program never sets this (SafeEnv), and the
+        # self-test stays strict, so a customer's Mac without Metal is never offered training.
+        if os.environ.get("TRAIN_MLX_ALLOW_CPU") != "1":
+            raise PackError("unsupported_method", "this trainer needs a Mac with Apple silicon")
+        mx.set_default_device(mx.cpu)
     cap = _Cap(r.memory_cap_bytes)
     s = r.settings
     model, tok = _load(r)
@@ -332,11 +336,16 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
         mx.random.seed(SEED + p.step)
     grad_fn = nn.value_and_grad(model, _loss)
 
+    first = p.step
+
     def stopped() -> PackError:
-        # Before its first step a run has nothing to save and reports no checkpoint (SPEC rule 4).
-        if p.step > 0:
+        # Before its first step a run has nothing to save and reports no checkpoint (SPEC rule 4). A resumed run
+        # stopped before its first new step leaves the checkpoint it came from as it was, and names it again.
+        if p.step > first:
             d = _save_checkpoint(checkpoints, model, opt, best, p)
             hooks.emit("checkpoint", dir=d, step=p.step)
+        elif r.resume_from:
+            hooks.emit("checkpoint", dir=r.resume_from, step=p.step)
         return PackError("stopped", "stopped")
 
     # No `step` here: a resumed run's first step event must be past its checkpoint.

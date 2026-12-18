@@ -21,7 +21,10 @@ TEMPLATE = (
 
 def make_base(folder: Path) -> Path:
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
-    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
+    import mlx.core as mx
+    from mlx.utils import tree_flatten
+    from mlx_lm.models import llama
+    from transformers import LlamaConfig, PreTrainedTokenizerFast
 
     folder.mkdir(parents=True, exist_ok=True)
     tok = Tokenizer(models.BPE(unk_token="<unk>"))
@@ -56,7 +59,11 @@ def make_base(folder: Path) -> Path:
         eos_token_id=fast.eos_token_id,
         pad_token_id=fast.pad_token_id,
     )
-    LlamaForCausalLM(cfg).save_pretrained(folder, safe_serialization=True)
+    # Made with MLX, not PyTorch (the Mac CI has none): mlx-lm's Llama names its weights as Transformers does.
+    cfg.save_pretrained(folder)
+    mx.random.seed(0)
+    model = llama.Model(llama.ModelArgs.from_dict({**cfg.to_dict(), "model_type": "llama"}))
+    mx.save_safetensors(str(folder / "model.safetensors"), dict(tree_flatten(model.parameters())), {"format": "pt"})
     return folder
 
 
@@ -85,7 +92,7 @@ def chats(path: Path, n: int = 16, secret: str = "") -> Path:
 def pack(verb: str, req: dict, stop_on_training: bool = False, timeout: int = 300) -> tuple[list[dict], int, str]:
     """Runs the pack as the program does: verb as the last argument, the request as stdin's first line, and stdin
     kept open (its end means stop). With stop_on_training, sends the stop line once the first training step has finished."""
-    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR", "LANG")}
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TMPDIR", "LANG", "TRAIN_MLX_ALLOW_CPU")}
     env["PYTHONPATH"] = str(PACK)
     env["PYTHONUNBUFFERED"] = "1"
     errlog = tempfile.TemporaryFile(mode="w+")  # noqa: SIM115 - read after the pack ends

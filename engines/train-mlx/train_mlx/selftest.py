@@ -28,7 +28,7 @@ def _gpu() -> None:
     except Exception:  # noqa: BLE001 - MLX's Metal library will not load on an Intel Mac or an old macOS
         ok = False
     if not ok:
-        raise _fail("no_gpu", "no Apple silicon GPU is usable (MLX needs Apple silicon and macOS 14 or later)")
+        raise _fail("no_gpu", "no Apple silicon GPU is usable (MLX needs Apple silicon and macOS 15 or later)")
 
 
 def _bases(req: dict[str, Any]) -> list[dict[str, Any]]:
