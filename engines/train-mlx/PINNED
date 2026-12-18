@@ -1,0 +1,14 @@
+train-mlx 0.1.0 — what it is built from, checked 2026-12-19.
+
+# target            python-build-standalone asset (release 20261215)                                sha256
+darwin-arm64-metal  cpython-3.12.16+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz    608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255
+
+mlx          0.33.0    wheels for macOS 15 and later only: train-mlx needs macOS 15 on Apple silicon
+mlx-lm       0.32.2    MIT; LoRA layers and model code only (its train() and loaders' Hub path are not used)
+transformers 5.27.1    train-torch's version: the tokenizer and chat template are read the same way.
+                       Loaded with local_files_only and trust_remote_code=False; USE_HUB_KERNELS=NO.
+safetensors  0.8.0
+
+Every dependency is pinned with hashes in requirements-macos-arm64.lock (see requirements.in for the command) and
+installed when the pack is built, never on a customer's Mac. Bases load from model*.safetensors only: mlx-lm reads
+no other weight file, and a config naming custom model code is refused. Re-check advisories when a version moves.
