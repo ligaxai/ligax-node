@@ -27,10 +27,15 @@ Every connection is opened **by the machine**. A machine never listens on a publ
 - **Match code.** People compare a short code on the screen with the one the machine prints, before they approve
   it. It is made from the public key, so a different machine cannot show the same code:
 
-  `match_code = first 8 characters of base32(SHA-256("ligax-node match v1\n" ‖ salt ‖ public key))`, upper
-  case, RFC 4648 alphabet, shown as `ABCD-EFGH`. The 32 raw key bytes are hashed, not their base64 text. `salt` is
-  at least 16 random bytes Wedge makes **after** it has stored the key from the join request, so nobody can search
-  in advance for a key that shows a chosen code.
+  `match_code = first 16 characters of base32(SHA-256("ligax-node match v2\n" ‖ salt ‖ public key))`, upper
+  case, RFC 4648 alphabet, shown as `ABCD-EFGH-JKLM-NPQR`. The 32 raw key bytes are hashed, not their base64 text.
+  `salt` is at least 16 random bytes Wedge makes **after** it has stored the key from the join request, so nobody
+  can search in advance for a key that shows a chosen code. Sixteen characters (80 bits): no key can be found for a
+  code fixed in advance. **Known limit:** a taken-over Wedge chooses the salt for the real machine and for a key of
+  its own, so it needs only a collision, about 2^40 SHA-256, and must find it inside the join answer's 30 seconds.
+  A commit step closes this (the machine sends `SHA-256(nonce)` in the join request and reveals `nonce` only after
+  the salt arrived; the code covers both). It lands before any customer machine joins with the signer on. Format 1
+  (`match v1`, eight characters) is gone with order format 1.
 
 - **Join code.** Made by Wedge from at least 128 random bits, shown once, works once, lasts an hour, stored only
   as a hash. To the machine it is an opaque string of at most 128 characters. Wedge limits how often join and
@@ -47,13 +52,17 @@ Every connection is opened **by the machine**. A machine never listens on a publ
  "shared_memory": true, "is_laptop": false}}
 ```
 
-`201` → `{"protocol": 1, "machine_id": "…", "match_salt": "<base64url>", "match_code": "ABCD-EFGH",
+`201` → `{"protocol": 1, "machine_id": "…", "match_salt": "<base64url>", "match_code": "ABCD-EFGH-JKLM-NPQR",
 "state": "waiting_approval", "order_key": "<base64url>", "poll_seconds": 10}`
 
 The machine works the match code out itself from `match_salt` and prints its own, never the one in the answer:
 a code copied from the answer would prove nothing.
 
-`order_key` is Wedge's public key for signed orders. The machine pins it at join and uses no other.
+`order_key` is the public half of the key only LigaX's signer holds. The program **comes with** this key (set in
+the build; the signed release list from M8) and checks that the answer names the same key. An answer with another
+key ends the join and nothing is saved: the order key is never taken from Wedge, or a taken-over Wedge could hand a
+joining machine its own key and sign orders without the signer. The match code covers the machine's key only, so
+it would not show such a swap. The machine uses no other key.
 
 Refusals: `join_code_invalid` (`403`; wrong, used or expired: one code, so a guesser learns nothing),
 `version_too_old` (`400`), `already_joined` (`409`: Wedge already holds this public key, from an earlier try whose
@@ -135,8 +144,9 @@ The order itself, every field required, no others allowed:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `v` | int | `1` |
+| `v` | int | `2`, the order format (M4). Read before anything else: another number is refused as `bad_version` |
 | `id` | string | unique; the machine refuses an id it has already carried out, and remembers ids, across restarts, until their `expires_at` |
+| `seq` | int | 1 or more, rising for each order made for this machine. The machine keeps the highest `seq` it carried out, across restarts, and refuses one that is not higher (`old_seq`); Wedge hands orders out in `seq` order and makes a refused one again with a new number |
 | `machine_id` | string | must be this machine |
 | `action` | string | one of the actions below |
 | `issued_at`, `expires_at` | time | refused after `expires_at`; if `expires_at` is more than 10 minutes after `issued_at`; or if `issued_at` is more than 60 s ahead of Wedge's time (`not_yet`) |
@@ -144,32 +154,87 @@ The order itself, every field required, no others allowed:
 
 | `action` | `args` |
 |---|---|
-| `train.start` | `{"job_id", "attempt", "engine", "base": {"repo_id", "revision"}, "method", "settings": {…}, "links": {"dataset", "held_out", "events", "uploads"}}` |
+| `train.start` | `{"job_id", "attempt", "engine", "base": Base, "method", "settings": {…}, "links": {"dataset": FileLink, "held_out": FileLink \| null}}` |
 | `train.stop` | `{"job_id", "attempt"}` |
+| `prepare` | `{"base": Base}`: fetch and check a base ahead of a run, a self-test or a model |
 | `model.start`, `model.stop`, `model.restart` | `{"name"}` |
 | `adapter.load` | `{"name", "base": {"repo_id", "revision"}, "format", "link", "sha256"}` |
 | `adapter.unload` | `{"name"}` |
+| `adapter.delete` | `{"name"}`: unload it if loaded, delete its files, and report `deleted` |
 | `recheck` | `{}` |
 | `update` | `{"version", "link", "sha256"}`. The download is also checked against the release signature (M8) |
 | `remove` | `{}`. The machine stops everything, deletes its key and LigaX's files, and stops asking |
 
+`Base` is `{"repo_id", "revision", "files": [{"name", "link", "sha256"}]}`: 1 to 64 files, each name a plain
+file name (letters, digits, `.`, `_`, `-`; no path) ending in `.safetensors`, `.json`, `.txt`, `.model` or
+`.jinja`, no name twice, and at least one `.safetensors` file. No pickled weights (R5.4). `FileLink` is
+`{"link", "sha256"}`. A run's events and uploads go to Wedge, not to storage (Reports, Uploads below).
+
 `attempt` rises every time Wedge hands a run to another machine. Reports and uploads carry it, so a machine that
 lost a run cannot overwrite newer work.
 
-**Values are checked too:** names and ids are not empty, `attempt` is 1 or more, `sha256` is 64 lowercase hex,
-and every link is `https` to a host on the list built into the program (`bad_link` otherwise): the program
-fetches and sends files only from and to LigaX's own storage. A downloaded file whose hash differs is deleted.
+**Values are checked too:** names and ids are not empty, `attempt` is 1 or more, every `sha256` is 64
+lowercase hex, and every link points into a bucket on the list built into the program (`bad_link`
+otherwise): the program fetches and sends files only from and to LigaX's own storage. A downloaded file whose
+hash differs is deleted.
 
-Refusal codes: `bad_encoding`, `bad_signature`, `bad_order`, `bad_version`, `wrong_machine`, `not_yet`,
-`expired`, `unknown_action`, `bad_link`.
+**A link names a bucket, not only a host.** A storage host serves every bucket in the world, so the list is
+(host, bucket) pairs, and a link is taken only in path form, `https://<host>/<bucket>/<object>`:
+
+- `https`, no user, no port, no fragment, and the host and the bucket exactly as listed (case counts);
+- the path is clean: no `..`, `.` or empty segment, no escaped `/` or `\`, so the bucket read here is the
+  bucket the storage service reads;
+- a bucket name alone, with no object, is refused;
+- the bucket's own host form (`<bucket>.<host>`) is refused.
+
+`testdata/vectors/links.json` holds cases for both sides. The list is never taken from Wedge: release builds carry
+it (M8), and until then `join --storage host/bucket,…` writes it, for test machines only. A machine with an empty list
+refuses every order with a link.
+
+Refusal codes: `bad_encoding`, `bad_signature`, `bad_order`, `bad_version`, `wrong_machine`, `old_seq`,
+`not_yet`, `expired`, `unknown_action`, `bad_link`. An M3 program (format 1) refuses every format 2 order as
+`bad_order`: it meets `seq` before it reads `v`. Such a machine must be installed again.
 
 `settings` inside `train.start` is the one place that is not checked field by field: its keys are the trainer's
 (`epochs`, `learning_rate`, …) and the engine refuses what it does not know.
 
 ## Reports
 
-`POST {wedge}/machines/agent/v1/report` `{"protocol": 1, "order_id", "attempt", "state", "progress", "message",
-"metrics": […], "usage": {…}}`. `409 attempt_superseded` means the run moved: stop it and delete its files.
+`POST {wedge}/machines/agent/v1/report`, with the access token:
+
+```json
+{"protocol": 1, "order_id": "…", "job_id": "j-1", "attempt": 2, "state": "training", "progress": 42,
+ "message": "…", "metrics": [{"step": 10, "loss": 1.9}], "usage": {"gpu_seconds": 512},
+ "adapter": {"format": "peft-safetensors", "files": [{"name", "size", "sha256"}]} | null}
+```
+
+`state` is one of `preparing`, `training`, `saving`, `uploading`, `done`, `failed`, `stopped`, and for
+`adapter.delete` `deleted`. An order that is not a run's is reported as `{"protocol": 1, "order_id", "state": "done"}`,
+or `"state": "refused"` with a `code` when it checked out but is not carried out (`not_in_this_version` for an action
+this version does not do yet). An order that fails its checks is not reported: it may not be Wedge's. Wedge hands out
+an order until it is reported or expires; one carried out whose report was lost is reported `done` again, from the
+machine's log, never carried out twice. `adapter` is set only with `done`, after the upload: Wedge then checks the stored
+files against it (R5.5a) before it accepts the run. `409 attempt_superseded` means the run moved: stop it and
+delete its files. Reports that could not be sent are kept and sent in order when Wedge is back (R1.9).
+
+## Uploads
+
+Upload links are asked for when a run uploads, never carried in its order: a link made when a run is handed
+out would expire before a real run ends.
+
+`POST {wedge}/machines/agent/v1/uploads`, with the access token:
+`{"protocol": 1, "job_id", "attempt", "files": [{"name", "size", "sha256"}]}` →
+`200 {"protocol": 1, "links": [{"name", "link", "headers"}], "expires_at"}`, one link per file, for a `PUT` of
+exactly that file with `Content-Type: application/octet-stream` and every header in `headers`, sent exactly as
+given: the link is signed for them, and storage refuses an upload without them. They make each file writable
+once (`x-goog-if-generation-match: 0`), so nothing stored can be replaced before or after Wedge checks it, and cap
+its length (`x-goog-content-length-range`). Each attempt uploads into its own folder, so a machine whose attempt
+was replaced cannot touch the next one's files. A file stored once cannot be sent again: a failed check fails the
+run. `409 attempt_superseded` as for reports; `422 invalid` for a file the format does not have or one over
+its size limit.
+
+The program checks every link in the answer against the same bucket list as order links (`bad_link`): the answer
+is not a signed order, so this is what keeps a run's files from being sent anywhere else.
 
 ## Chat relays
 
@@ -211,3 +276,6 @@ The machine keeps a WebSocket to **each** relay in `relays`, at `GET {relay}/v1/
 A change that an older peer could misread is a new version (`/v2/…`, `"protocol": 2`, `"v": 2`); both versions are
 served until no machine on the old one is left. Adding an optional field is not a new version, except inside a
 signed order, where it is.
+
+Order format 2 replaced format 1 without serving both: no Wedge sent an order in format 1 and only test
+machines ran it, so they are installed again.

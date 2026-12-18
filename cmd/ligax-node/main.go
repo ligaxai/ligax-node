@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -32,10 +33,18 @@ import (
 	"github.com/ligaxai/ligax-node/protocol"
 )
 
-// Set by release builds: -ldflags "-X main.version=… -X main.defaultWedge=https://…".
+// Set by release builds: -ldflags "-X main.version=… -X main.defaultWedge=https://…
+// -X main.defaultStorage=host/bucket,… -X main.defaultOrderKey=<base64url>" (the storage list and the order
+// key move into the signed release list in M8).
+//
+// The order key is the public half of the key only LigaX's signer holds. It comes with the program, never
+// from Wedge's join answer: a taken-over Wedge could otherwise hand a joining machine its own key and sign
+// orders itself, and the match code, which covers the machine's key only, would not show it.
 var (
-	version      = "dev"
-	defaultWedge = ""
+	version         = "dev"
+	defaultWedge    = ""
+	defaultStorage  = ""
+	defaultOrderKey = ""
 )
 
 const usage = `ligax-node lets this machine train and serve models for LigaX.
@@ -116,6 +125,8 @@ func join(args []string) error {
 	base := fs.String("wedge", defaultWedge, "LigaX's address (for testing)")
 	name := fs.String("name", "", "the name LigaX shows (default: the host name)")
 	noService := fs.Bool("no-service", false, "do not install a service; start `ligax-node run` yourself")
+	storage := fs.String("storage", defaultStorage, "buckets order links may point into, host/bucket,… (for testing)")
+	orderKey := fs.String("order-key", defaultOrderKey, "LigaX's order key, base64url (for testing)")
 	code, rest := "", args
 	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		code, rest = rest[0], rest[1:]
@@ -134,6 +145,14 @@ func join(args []string) error {
 	}
 	if code == "" || *base == "" {
 		return errors.New("usage: ligax-node join <code> (and --wedge <address> on a build without one)")
+	}
+	buckets, err := parseStorage(*storage)
+	if err != nil {
+		return err
+	}
+	pinned, err := parseOrderKey(*orderKey)
+	if err != nil {
+		return err
 	}
 	store, err := open("join")
 	if err != nil {
@@ -196,12 +215,13 @@ func join(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := protocol.ParsePublicKey(answer.OrderKey); err != nil {
-		return errors.New("LigaX's answer held a damaged order key")
+	if !sameOrderKey(answer.OrderKey, pinned) {
+		return errors.New("LigaX answered with an order key this program does not know; nothing was saved. " +
+			"Install ligax-node from LigaX's screen and join again")
 	}
 	if err := store.SaveMachine(state.Machine{Wedge: client.Base, MachineID: answer.MachineID,
-		MatchSalt: answer.MatchSalt, OrderKey: answer.OrderKey, JoinedAt: time.Now().UTC(),
-		PollSeconds: answer.PollSeconds}); err != nil {
+		MatchSalt: answer.MatchSalt, OrderKey: protocol.B64.EncodeToString(pinned), JoinedAt: time.Now().UTC(),
+		PollSeconds: answer.PollSeconds, Storage: buckets}); err != nil {
 		return err
 	}
 	joined = true
@@ -511,4 +531,46 @@ func leave(uninstall bool) error {
 	exe, _ := os.Executable()
 	fmt.Println("Uninstalled. Delete the program itself:", exe)
 	return nil
+}
+
+// parseStorage reads `host/bucket,host/bucket`. An empty list is allowed: every order with a link is
+// then refused, which is right for a machine that only serves what is already on it.
+func parseStorage(text string) (protocol.Storage, error) {
+	var out protocol.Storage
+	for _, item := range strings.Split(text, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		host, bucket, ok := strings.Cut(item, "/")
+		if !ok || !storageHost.MatchString(host) || !bucketName.MatchString(bucket) {
+			return nil, fmt.Errorf("--storage: %q is not host/bucket", item)
+		}
+		out = append(out, protocol.Bucket{Host: host, Name: bucket})
+	}
+	return out, nil
+}
+
+var (
+	storageHost = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
+	bucketName  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$`)
+)
+
+// parseOrderKey reads the order key this program trusts. A program without one does not join: it would
+// have to take Wedge's word for it.
+func parseOrderKey(s string) (ed25519.PublicKey, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, errors.New("this build has no LigaX order key; install ligax-node from LigaX's screen (or pass --order-key for testing)")
+	}
+	k, err := protocol.ParsePublicKey(strings.TrimSpace(s))
+	if err != nil {
+		return nil, fmt.Errorf("--order-key: %w", err)
+	}
+	return k, nil
+}
+
+// sameOrderKey says whether Wedge's answer names the key this program already trusts.
+func sameOrderKey(answer string, pinned ed25519.PublicKey) bool {
+	k, err := protocol.ParsePublicKey(answer)
+	return err == nil && k.Equal(pinned)
 }

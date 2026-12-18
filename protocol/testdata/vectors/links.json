@@ -1,0 +1,82 @@
+{
+  "storage": [
+    {
+      "host": "storage.example.invalid",
+      "name": "ligax-runs"
+    }
+  ],
+  "cases": [
+    {
+      "link": "https://storage.example.invalid/ligax-runs/runs/j-1/adapter_model.safetensors?X-Goog-Signature=ab",
+      "expect": "ok"
+    },
+    {
+      "link": "https://storage.example.invalid/ligax-runs/runs/j-1/file%20name.json",
+      "expect": "ok"
+    },
+    {
+      "link": "http://storage.example.invalid/ligax-runs/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid/attacker/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid/ligax-runs",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid/ligax-runs/",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid//ligax-runs/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid/ligax-runs/../attacker/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid/ligax-runs/x/../../attacker/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid/ligax-runs%2Fa",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid/attacker%2F..%2Fligax-runs/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://ligax-runs.storage.example.invalid/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid:8443/ligax-runs/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://user@storage.example.invalid/ligax-runs/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid/ligax-runs/a#frag",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://STORAGE.example.invalid/ligax-runs/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid/LIGAX-RUNS/a",
+      "expect": "bad_link"
+    },
+    {
+      "link": "https://storage.example.invalid/ligax-runs/a/./b",
+      "expect": "bad_link"
+    }
+  ]
+}

@@ -9,6 +9,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -43,6 +44,8 @@ type orderCase struct {
 	Signed    Signed `json:"signed"`
 	MachineID string `json:"machine_id"`
 	Now       string `json:"now"`
+	// LastSeq is the highest seq the machine carried out before this order.
+	LastSeq int64 `json:"last_seq"`
 	// Expect is "ok" or the refusal code.
 	Expect string `json:"expect"`
 	Action string `json:"action,omitempty"`
@@ -50,9 +53,19 @@ type orderCase struct {
 
 type orderVectors struct {
 	OrderKey string `json:"order_key"`
-	// LinkHost is the only host links may point at in these cases.
-	LinkHost string      `json:"link_host"`
-	Cases    []orderCase `json:"cases"`
+	// Storage is the only place links may point at in these cases.
+	Storage Storage     `json:"storage"`
+	Cases   []orderCase `json:"cases"`
+}
+
+type linkCase struct {
+	Link   string `json:"link"`
+	Expect string `json:"expect"` // "ok" or "bad_link"
+}
+
+type linkVectors struct {
+	Storage Storage    `json:"storage"`
+	Cases   []linkCase `json:"cases"`
 }
 
 const (
@@ -61,16 +74,36 @@ const (
 	issued  = `"issued_at":"2026-12-17T10:00:00Z","expires_at":"2026-12-17T10:05:00Z"`
 )
 
-func order(action, args string) string {
-	return `{"v":1,"id":"o-1","machine_id":"` + machine + `","action":"` + action + `",` + issued + `,"args":` + args + `}`
+func orderSeq(seq int, action, args string) string {
+	return `{"v":2,"id":"o-1","seq":` + itoa(seq) + `,"machine_id":"` + machine + `","action":"` + action + `",` + issued + `,"args":` + args + `}`
 }
+
+func order(action, args string) string { return orderSeq(7, action, args) }
+
+func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
 
 const sha = "0000000000000000000000000000000000000000000000000000000000000000"
 
-// LinkHost in the vectors: links may point only at example.invalid.
-const LinkHost = "example.invalid"
+// The vectors' storage: one bucket on one host.
+var vectorStorage = Storage{{Host: "storage.example.invalid", Name: "ligax-runs"}}
 
-const trainArgs = `{"job_id":"j-1","attempt":2,"engine":"train-torch","base":{"repo_id":"Qwen/Qwen3-4B","revision":"1cfa9a7208912126459214e8b04321603b3df60c"},"method":"lora","settings":{"epochs":2,"learning_rate":0.0002},"links":{"dataset":"https://example.invalid/d","held_out":"https://example.invalid/h","events":"https://example.invalid/e","uploads":"https://example.invalid/u"}}`
+const st = "https://storage.example.invalid/ligax-runs/"
+
+func file(name string) string {
+	return `{"name":"` + name + `","link":"` + st + `bases/q/` + name + `","sha256":"` + sha + `"}`
+}
+
+func base(files ...string) string {
+	return `{"repo_id":"Qwen/Qwen3-4B","revision":"1cfa9a7208912126459214e8b04321603b3df60c","files":[` + strings.Join(files, ",") + `]}`
+}
+
+var goodBase = base(file("model.safetensors"), file("config.json"), file("tokenizer.json"))
+
+func train(b, links string) string {
+	return `{"job_id":"j-1","attempt":2,"engine":"train-torch","base":` + b + `,"method":"lora","settings":{"epochs":2,"learning_rate":0.0002},"links":` + links + `}`
+}
+
+var goodLinks = `{"dataset":{"link":"` + st + `runs/j-1/train.jsonl","sha256":"` + sha + `"},"held_out":{"link":"` + st + `runs/j-1/held.jsonl","sha256":"` + sha + `"}}`
 
 func buildOrders() orderVectors {
 	wedge, other := key("wedge order key"), key("someone else")
@@ -78,51 +111,100 @@ func buildOrders() orderVectors {
 	tampered := sign(order("recheck", `{}`))
 	tampered.Order = B64.EncodeToString([]byte(order("remove", `{}`)))
 	c := func(name string, s Signed, expect, action string) orderCase {
-		return orderCase{Name: name, Signed: s, MachineID: machine, Now: now, Expect: expect, Action: action}
+		return orderCase{Name: name, Signed: s, MachineID: machine, Now: now, LastSeq: 6, Expect: expect, Action: action}
 	}
 	wrongMachine := c("for another machine", sign(order("recheck", `{}`)), "wrong_machine", "")
 	wrongMachine.MachineID = "m-other"
 	expired := c("expired", sign(order("recheck", `{}`)), "expired", "")
 	expired.Now = "2026-12-17T10:05:00Z"
+	sameSeq := c("seq already carried out", sign(order("recheck", `{}`)), "old_seq", "")
+	sameSeq.LastSeq = 7
+	adapter := func(link, hash string) string {
+		return `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r"},"format":"peft-safetensors","link":"` + link + `","sha256":"` + hash + `"}`
+	}
 	return orderVectors{
 		OrderKey: B64.EncodeToString(wedge.Public().(ed25519.PublicKey)),
-		LinkHost: LinkHost,
+		Storage:  vectorStorage,
 		Cases: []orderCase{
-			c("train.start", sign(order("train.start", trainArgs)), "ok", "train.start"),
-			c("held_out may be null", sign(order("train.start", `{"job_id":"j-1","attempt":1,"engine":"train-torch","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r"},"method":"lora","settings":{"any_trainer_key":true},"links":{"dataset":"https://example.invalid/d","held_out":null,"events":"https://example.invalid/e","uploads":"https://example.invalid/u"}}`)), "ok", "train.start"),
+			c("train.start", sign(order("train.start", train(goodBase, goodLinks))), "ok", "train.start"),
+			c("held_out may be null", sign(order("train.start", `{"job_id":"j-1","attempt":1,"engine":"train-torch","base":`+goodBase+`,"method":"lora","settings":{"any_trainer_key":true},"links":{"dataset":{"link":"`+st+`runs/j-1/train.jsonl","sha256":"`+sha+`"},"held_out":null}}`)), "ok", "train.start"),
+			c("prepare", sign(order("prepare", `{"base":`+goodBase+`}`)), "ok", "prepare"),
+			c("adapter.delete", sign(order("adapter.delete", `{"name":"qwen3-4b-lora"}`)), "ok", "adapter.delete"),
 			c("recheck", sign(order("recheck", `{}`)), "ok", "recheck"),
 			c("model.stop", sign(order("model.stop", `{"name":"qwen3-4b-lora"}`)), "ok", "model.stop"),
-			c("update", sign(order("update", `{"version":"0.2.0","link":"https://example.invalid/u","sha256":"`+hex.EncodeToString(make([]byte, 32))+`"}`)), "ok", "update"),
+			c("update", sign(order("update", `{"version":"0.2.0","link":"`+st+`releases/0.2.0","sha256":"`+hex.EncodeToString(make([]byte, 32))+`"}`)), "ok", "update"),
+			c("adapter.load", sign(order("adapter.load", adapter(st+"adapters/a", sha))), "ok", "adapter.load"),
 			c("bytes changed after signing", tampered, "bad_signature", ""),
 			c("signed by another key", SignOrder(other, []byte(order("recheck", `{}`))), "bad_signature", ""),
-			c("unknown field in the order", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{},"run_as":"root"}`), "bad_order", ""),
+			c("version 1 (an M3 order)", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{}}`), "bad_version", ""),
+			c("version 3", sign(`{"v":3,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{},"later":1}`), "bad_version", ""),
+			c("no version", sign(`{"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{}}`), "bad_version", ""),
+			c("seq missing", sign(`{"v":2,"id":"o-1","machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{}}`), "bad_order", ""),
+			c("seq 0", sign(orderSeq(0, "recheck", `{}`)), "bad_order", ""),
+			sameSeq,
+			c("seq lower than carried out", sign(orderSeq(3, "recheck", `{}`)), "old_seq", ""),
+			c("unknown field in the order", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{},"run_as":"root"}`), "bad_order", ""),
 			c("unknown field inside args", sign(order("model.stop", `{"name":"x","shell":"rm"}`)), "bad_order", ""),
-			c("unknown field nested in args", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r","x":1},"format":"peft-safetensors","link":"https://example.invalid/a","sha256":"`+sha+`"}`)), "bad_order", ""),
-			c("nested field missing", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B"},"format":"peft-safetensors","link":"https://example.invalid/a","sha256":"`+sha+`"}`)), "bad_order", ""),
-			c("adapter.load", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r"},"format":"peft-safetensors","link":"https://example.invalid/a","sha256":"`+sha+`"}`)), "ok", "adapter.load"),
-			c("adapter.load without a hash", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r"},"format":"peft-safetensors","link":"https://example.invalid/a","sha256":""}`)), "bad_order", ""),
-			c("a key in other letters (top)", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck","Action":"remove",`+issued+`,"args":{}}`), "bad_order", ""),
-			c("a key in other letters (machine)", sign(`{"v":1,"id":"o-1","machine_id":"m-other","MACHINE_ID":"`+machine+`","action":"recheck",`+issued+`,"args":{}}`), "bad_order", ""),
+			c("unknown field nested in args", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r","x":1},"format":"peft-safetensors","link":"`+st+`adapters/a","sha256":"`+sha+`"}`)), "bad_order", ""),
+			c("unknown field in a base file", sign(order("prepare", `{"base":`+base(`{"name":"model.safetensors","link":"`+st+`b/m","sha256":"`+sha+`","run":"x"}`)+`}`)), "bad_order", ""),
+			c("base file field missing", sign(order("prepare", `{"base":`+base(`{"name":"model.safetensors","link":"`+st+`b/m"}`)+`}`)), "bad_order", ""),
+			c("a key in other letters (base file)", sign(order("prepare", `{"base":`+base(`{"name":"model.safetensors","Name":"x.bin","link":"`+st+`b/m","sha256":"`+sha+`"}`)+`}`)), "bad_order", ""),
+			c("nested field missing", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B"},"format":"peft-safetensors","link":"`+st+`adapters/a","sha256":"`+sha+`"}`)), "bad_order", ""),
+			c("adapter.load without a hash", sign(order("adapter.load", adapter(st+"adapters/a", ""))), "bad_order", ""),
+			c("dataset without a hash", sign(order("train.start", train(goodBase, `{"dataset":{"link":"`+st+`runs/j-1/train.jsonl","sha256":""},"held_out":null}`))), "bad_order", ""),
+			c("pickled weights in a base", sign(order("prepare", `{"base":`+base(file("pytorch_model.bin"), file("config.json"))+`}`)), "bad_order", ""),
+			c("a base with no safetensors", sign(order("prepare", `{"base":`+base(file("config.json"))+`}`)), "bad_order", ""),
+			c("a base with no files", sign(order("prepare", `{"base":`+base()+`}`)), "bad_order", ""),
+			c("a base file name with a path", sign(order("prepare", `{"base":`+base(file("model.safetensors"), `{"name":"../x.json","link":"`+st+`b/x","sha256":"`+sha+`"}`)+`}`)), "bad_order", ""),
+			c("a base file twice", sign(order("prepare", `{"base":`+base(file("model.safetensors"), file("model.safetensors"))+`}`)), "bad_order", ""),
+			c("a key in other letters (top)", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck","Action":"remove",`+issued+`,"args":{}}`), "bad_order", ""),
+			c("a key in other letters (machine)", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"m-other","MACHINE_ID":"`+machine+`","action":"recheck",`+issued+`,"args":{}}`), "bad_order", ""),
 			c("a key in other letters (args)", sign(order("train.stop", `{"job_id":"j-1","attempt":2,"Attempt":3}`)), "bad_order", ""),
-			c("a key in other letters (nested)", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r","Revision":"x"},"format":"peft-safetensors","link":"https://example.invalid/a","sha256":"`+sha+`"}`)), "bad_order", ""),
-			c("time not in UTC", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T19:00:00+09:00","expires_at":"2026-12-17T19:05:00+09:00","args":{}}`), "bad_order", ""),
-			c("offset written +00:00, not Z", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T10:00:00+00:00","expires_at":"2026-12-17T10:05:00Z","args":{}}`), "bad_order", ""),
-			c("issued in the future", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck","issued_at":"2030-01-01T00:00:00Z","expires_at":"2030-01-01T00:05:00Z","args":{}}`), "not_yet", ""),
-			c("http link", sign(order("update", `{"version":"0.2.0","link":"http://example.invalid/u","sha256":"`+sha+`"}`)), "bad_link", ""),
-			c("link to another host", sign(order("update", `{"version":"0.2.0","link":"https://attacker.invalid/u","sha256":"`+sha+`"}`)), "bad_link", ""),
+			c("a key in other letters (nested)", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r","Revision":"x"},"format":"peft-safetensors","link":"`+st+`adapters/a","sha256":"`+sha+`"}`)), "bad_order", ""),
+			c("time not in UTC", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T19:00:00+09:00","expires_at":"2026-12-17T19:05:00+09:00","args":{}}`), "bad_order", ""),
+			c("offset written +00:00, not Z", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T10:00:00+00:00","expires_at":"2026-12-17T10:05:00Z","args":{}}`), "bad_order", ""),
+			c("issued in the future", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck","issued_at":"2030-01-01T00:00:00Z","expires_at":"2030-01-01T00:05:00Z","args":{}}`), "not_yet", ""),
+			c("http link", sign(order("update", `{"version":"0.2.0","link":"http://storage.example.invalid/ligax-runs/u","sha256":"`+sha+`"}`)), "bad_link", ""),
+			c("link to another bucket on the same host", sign(order("adapter.load", adapter("https://storage.example.invalid/attacker/a", sha))), "bad_link", ""),
+			c("dataset in another bucket", sign(order("train.start", train(goodBase, `{"dataset":{"link":"https://storage.example.invalid/attacker/d","sha256":"`+sha+`"},"held_out":null}`))), "bad_link", ""),
+			c("base file in another bucket", sign(order("prepare", `{"base":`+base(`{"name":"model.safetensors","link":"https://storage.example.invalid/attacker/m","sha256":"`+sha+`"}`)+`}`)), "bad_link", ""),
 			c("attempt 0", sign(order("train.stop", `{"job_id":"j-1","attempt":0}`)), "bad_order", ""),
 			c("empty job id", sign(order("train.stop", `{"job_id":"","attempt":1}`)), "bad_order", ""),
-			c("args missing", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck",`+issued+`}`), "bad_order", ""),
+			c("args missing", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck",`+issued+`}`), "bad_order", ""),
 			c("args null", sign(order("recheck", `null`)), "bad_order", ""),
-			c("same key twice", sign(`{"v":1,"id":"o-1","machine_id":"m-other","machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{}}`), "bad_order", ""),
+			c("same key twice", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"m-other","machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{}}`), "bad_order", ""),
 			c("wrong type", sign(order("train.stop", `{"job_id":"j-1","attempt":"2"}`)), "bad_order", ""),
 			wrongMachine,
 			expired,
-			c("valid for too long", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T10:00:00Z","expires_at":"2026-12-17T10:10:01Z","args":{}}`), "bad_order", ""),
+			c("valid for too long", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T10:00:00Z","expires_at":"2026-12-17T10:10:01Z","args":{}}`), "bad_order", ""),
 			c("unknown action", sign(order("shell.run", `{}`)), "unknown_action", ""),
-			c("version 2", sign(`{"v":2,"id":"o-1","machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{}}`), "bad_version", ""),
 		},
 	}
+}
+
+func buildLinks() linkVectors {
+	ok := func(u string) linkCase { return linkCase{Link: u, Expect: "ok"} }
+	bad := func(u string) linkCase { return linkCase{Link: u, Expect: "bad_link"} }
+	return linkVectors{Storage: vectorStorage, Cases: []linkCase{
+		ok(st + "runs/j-1/adapter_model.safetensors?X-Goog-Signature=ab"),
+		ok(st + "runs/j-1/file%20name.json"),
+		bad("http://storage.example.invalid/ligax-runs/a"),
+		bad("https://storage.example.invalid/attacker/a"),
+		bad("https://storage.example.invalid/ligax-runs"),
+		bad("https://storage.example.invalid/ligax-runs/"),
+		bad("https://storage.example.invalid//ligax-runs/a"),
+		bad("https://storage.example.invalid/ligax-runs/../attacker/a"),
+		bad("https://storage.example.invalid/ligax-runs/x/../../attacker/a"),
+		bad("https://storage.example.invalid/ligax-runs%2Fa"),
+		bad("https://storage.example.invalid/attacker%2F..%2Fligax-runs/a"),
+		bad("https://ligax-runs.storage.example.invalid/a"),
+		bad("https://storage.example.invalid:8443/ligax-runs/a"),
+		bad("https://user@storage.example.invalid/ligax-runs/a"),
+		bad("https://storage.example.invalid/ligax-runs/a#frag"),
+		bad("https://STORAGE.example.invalid/ligax-runs/a"),
+		bad("https://storage.example.invalid/LIGAX-RUNS/a"),
+		bad("https://storage.example.invalid/ligax-runs/a/./b"),
+	}}
 }
 
 func buildIdentity() []identityVector {
@@ -206,8 +288,8 @@ func TestTokenVector(t *testing.T) {
 	}
 }
 
-func expect(m string, at time.Time) Expect {
-	return Expect{MachineID: m, Now: at, LinkHost: func(h string) bool { return h == LinkHost }}
+func expect(m string, at time.Time, last int64, storage Storage) Expect {
+	return Expect{MachineID: m, Now: at, LastSeq: last, Storage: storage}
 }
 
 func TestOrderVectors(t *testing.T) {
@@ -220,7 +302,7 @@ func TestOrderVectors(t *testing.T) {
 	for _, c := range vs.Cases {
 		t.Run(c.Name, func(t *testing.T) {
 			at, _ := time.Parse(time.RFC3339, c.Now)
-			o, err := VerifyOrder(pub, c.Signed, expect(c.MachineID, at))
+			o, err := VerifyOrder(pub, c.Signed, expect(c.MachineID, at, c.LastSeq, vs.Storage))
 			if c.Expect == "ok" {
 				if err != nil {
 					t.Fatalf("refused: %v", err)
@@ -255,12 +337,31 @@ func TestTrainStartArgsAreReadable(t *testing.T) {
 	golden(t, "orders.json", buildOrders(), &vs)
 	pub, _ := ParsePublicKey(vs.OrderKey)
 	at, _ := time.Parse(time.RFC3339, now)
-	o, err := VerifyOrder(pub, vs.Cases[0].Signed, expect(machine, at))
+	o, err := VerifyOrder(pub, vs.Cases[0].Signed, expect(machine, at, 6, vs.Storage))
 	if err != nil {
 		t.Fatal(err)
 	}
 	a := o.Args.(*TrainStart)
-	if a.Attempt != 2 || a.Base.RepoID != "Qwen/Qwen3-4B" || a.Links.HeldOut == nil || a.Settings["epochs"] != float64(2) {
-		t.Fatalf("args = %+v", a)
+	if a.Attempt != 2 || a.Base.RepoID != "Qwen/Qwen3-4B" || len(a.Base.Files) != 3 || a.Links.HeldOut == nil ||
+		a.Links.Dataset.SHA256 != sha || a.Settings["epochs"] != float64(2) || o.Seq != 7 {
+		t.Fatalf("order = %+v, args = %+v", o, a)
+	}
+}
+
+func TestLinkVectors(t *testing.T) {
+	var vs linkVectors
+	golden(t, "links.json", buildLinks(), &vs)
+	for _, c := range vs.Cases {
+		err := CheckLink("link", c.Link, vs.Storage)
+		var r *Refusal
+		switch {
+		case c.Expect == "ok" && err != nil:
+			t.Errorf("%s refused: %v", c.Link, err)
+		case c.Expect != "ok" && (!errors.As(err, &r) || r.Code != c.Expect):
+			t.Errorf("%s: err = %v, want %s", c.Link, err, c.Expect)
+		}
+	}
+	if CheckLink("link", st+"a", nil) == nil {
+		t.Error("an empty storage list allowed a link")
 	}
 }

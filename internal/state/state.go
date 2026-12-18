@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"github.com/ligaxai/ligax-node/protocol"
 )
 
 const (
@@ -19,6 +21,7 @@ const (
 	machineFile = "machine.json"
 	pausedFile  = "paused"
 	statusFile  = "status.json"
+	ordersFile  = "orders.json"
 	LogFile     = "ligax-node.log"
 )
 
@@ -53,6 +56,17 @@ type Machine struct {
 	JoinedAt  time.Time `json:"joined_at"`
 	// PollSeconds is how often to ask while waiting for approval, as Wedge said at join.
 	PollSeconds int `json:"poll_seconds,omitempty"`
+	// Storage is where order links may point. Release builds carry LigaX's list (M8); until then
+	// `join --storage` writes it, for the lane's own test machines only. Never taken from Wedge.
+	Storage protocol.Storage `json:"storage,omitempty"`
+}
+
+// OrderLog is what this machine carried out, kept across restarts (protocol v2): the highest seq,
+// so an order held back and sent later cannot undo a newer one, and each id until it expires, so
+// no order is carried out twice.
+type OrderLog struct {
+	LastSeq int64                `json:"last_seq"`
+	Seen    map[string]time.Time `json:"seen"`
 }
 
 // Status is the run loop's last word, for `ligax-node status`.
@@ -166,13 +180,27 @@ func (s *Store) Status() (*Status, error) {
 
 func (s *Store) SaveStatus(st Status) error { return s.writeJSON(statusFile, st) }
 
+// Orders is the order log; a machine that never carried one out has an empty log.
+func (s *Store) Orders() (OrderLog, error) {
+	var l OrderLog
+	if err := s.readJSON(ordersFile, &l); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return l, err
+	}
+	if l.Seen == nil {
+		l.Seen = map[string]time.Time{}
+	}
+	return l, nil
+}
+
+func (s *Store) SaveOrders(l OrderLog) error { return s.writeJSON(ordersFile, l) }
+
 // Forget deletes the key and everything Wedge told this machine: after it, the machine can only
 // join again with a new code. Used on `leave`, and when Wedge says the machine was removed.
 func (s *Store) Forget() error {
 	var first error
 	// The machine first: a crash part way leaves a key with no machine (join again works), never a
 	// machine with no key (every proof would fail).
-	for _, name := range []string{machineFile, keyFile, pausedFile, statusFile} {
+	for _, name := range []string{machineFile, keyFile, pausedFile, statusFile, ordersFile} {
 		if err := os.Remove(s.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) && first == nil {
 			first = err
 		}

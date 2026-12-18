@@ -2,8 +2,9 @@
 // every 20 seconds and take its signed orders. It keeps going through a lost connection (R1.9) and
 // stops for good only when Wedge says the machine was removed or rejected.
 //
-// This version carries out no order yet: each one is checked against the key pinned at join and
-// then refused as "not in this version". Training and serving come with the packs (M4, M5).
+// Orders are checked against the key pinned at join, the storage list and the order log (protocol
+// v2). This version carries out `recheck` and `remove`; every other action is reported refused as
+// "not in this version". Training and serving come with the packs (M4c, M5).
 package agent
 
 import (
@@ -136,7 +137,9 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 	a.refused = false
 	a.status.LastBeatAt = time.Now().UTC()
 	a.save("online", nil)
-	a.orders(orderKey, answer.Orders)
+	if err := a.orders(ctx, token, orderKey, answer.Orders); err != nil {
+		return 0, err
+	}
 	every := clamp(time.Duration(answer.NextSeconds)*time.Second, defaultBeat)
 	a.window.Every(every)
 	return every, nil
@@ -200,10 +203,12 @@ func (a *Agent) removed(code string) error {
 	return ErrRemoved
 }
 
-// orders checks each order. None is carried out in this version; a forged one is logged as such.
-func (a *Agent) orders(key ed25519.PublicKey, signed []protocol.Signed) {
+// orders checks each order and carries out what this version can. A carried-out order is written
+// to the log before it is acted on, so a crash part way never does it twice. Only `remove` ends the
+// run (ErrRemoved).
+func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey, signed []protocol.Signed) error {
 	if len(signed) == 0 {
-		return
+		return nil
 	}
 	now, ok := a.Client.OrderNow()
 	if !ok {
@@ -211,17 +216,67 @@ func (a *Agent) orders(key ed25519.PublicKey, signed []protocol.Signed) {
 		// and trusting Wedge's would let whoever answers for it bring old orders back to life.
 		a.Log.Warn("orders refused: this machine's clock is far from LigaX's; set its time (NTP)",
 			"orders", len(signed))
-		return
+		return nil
+	}
+	log, err := a.Store.Orders()
+	if err != nil {
+		// A damaged log cannot say what was carried out: do nothing rather than risk a replay.
+		a.Log.Error("orders refused: the order log cannot be read", "error", err.Error())
+		return nil
+	}
+	for id, until := range log.Seen {
+		if now.After(until) {
+			delete(log.Seen, id)
+		}
 	}
 	for _, s := range signed {
+		// Checked in full first; `seq` against the log after, so an order carried out whose report
+		// was lost is reported done again instead of refused as old.
 		o, err := protocol.VerifyOrder(key, s, protocol.Expect{
-			MachineID: a.Machine.MachineID, Now: now, LinkHost: func(string) bool { return false },
+			MachineID: a.Machine.MachineID, Now: now, Storage: a.Machine.Storage,
 		})
 		if err != nil {
+			// Not reported: an order that does not check out may not be Wedge's at all.
 			a.Log.Warn("order refused", "error", err.Error())
 			continue
 		}
-		a.Log.Info("order refused: not carried out by this version", "order_id", o.ID, "action", o.Action)
+		if _, done := log.Seen[o.ID]; done {
+			a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportDone})
+			continue
+		}
+		if o.Seq <= log.LastSeq {
+			a.Log.Warn("order refused", "error", "old_seq", "order_id", o.ID, "seq", o.Seq)
+			continue
+		}
+		switch o.Action {
+		case "recheck", "remove":
+		default:
+			a.Log.Info("order refused: not carried out by this version", "order_id", o.ID, "action", o.Action)
+			a.report(ctx, token, protocol.Report{
+				OrderID: o.ID, State: protocol.ReportRefused, Code: protocol.CodeNotInThisVersion,
+			})
+			continue
+		}
+		log.LastSeq, log.Seen[o.ID] = o.Seq, o.ExpiresAt
+		if err := a.Store.SaveOrders(log); err != nil {
+			a.Log.Error("order not carried out: the order log cannot be written", "error", err.Error())
+			return nil
+		}
+		a.Log.Info("order carried out", "order_id", o.ID, "action", o.Action, "seq", o.Seq)
+		a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportDone})
+		if o.Action == "remove" {
+			return a.removed(protocol.CodeRemoved)
+		}
+		// recheck: the next heartbeat carries fresh readings; the self-test comes with M4d.
+	}
+	return nil
+}
+
+// report sends one report; one that fails is logged, and Wedge sends the order again until it
+// expires, which this machine then reports as done from its log.
+func (a *Agent) report(ctx context.Context, token string, r protocol.Report) {
+	if err := a.Client.Report(ctx, token, r); err != nil {
+		a.Log.Warn("report not sent", "order_id", r.OrderID, "error", err.Error())
 	}
 }
 
