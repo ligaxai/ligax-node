@@ -60,7 +60,8 @@ func TestMainsIsReadFromThePowerSupplies(t *testing.T) {
 	if got := onMains(laptop); got == nil || *got {
 		t.Fatal("a laptop unplugged is on battery")
 	}
-	supply(laptop, "ucsi-source-psy-1", map[string]string{"type": "USB", "online": "1"})
+	supply(laptop, "ucsi-source-psy-1", map[string]string{"type": "USB", "online": "0"})
+	supply(laptop, "tcpm-source-psy-1", map[string]string{"type": "USB", "online": "2"}) // a PPS charger
 	if got := onMains(laptop); got == nil || !*got {
 		t.Fatal("a laptop charging over USB-C is on mains")
 	}

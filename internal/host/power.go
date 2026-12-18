@@ -20,11 +20,12 @@ func onMains(root string) *bool {
 				battery = true
 			}
 		case "Mains", "USB", "USB_C", "USB_PD", "Wireless":
-			switch read1(filepath.Join(d, "online")) {
-			case "1":
-				mains, readable = true, true
-			case "0":
+			// 1 is online; 2 is a USB-C programmable charger (tcpm), online too; 0 is not.
+			switch v := read1(filepath.Join(d, "online")); {
+			case v == "0":
 				readable = true
+			case v != "":
+				mains, readable = true, true
 			}
 		}
 	}
