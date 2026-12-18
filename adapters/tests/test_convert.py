@@ -256,9 +256,9 @@ def test_mlx_to_gguf_keeps_the_strength_and_every_layer(base: Path, tmp_path: Pa
 
 def _has_mlx() -> bool:
     try:
-        import mlx.core  # noqa: F401
+        import mlx.core as mx
 
-        return True
+        return bool(mx.metal.is_available()) or os.environ.get("TRAIN_MLX_ALLOW_CPU") == "1"
     except Exception:  # noqa: BLE001
         return False
 
