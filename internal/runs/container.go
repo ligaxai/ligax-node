@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"time"
@@ -35,6 +38,21 @@ type Launcher interface {
 	Remove(name string)
 }
 
+// PackUser is the user a pack runs as when the program itself runs as root (a system-wide install): never
+// root, and no user the machine has (the program's own folders are given to it, nothing else).
+const PackUser = 10001
+
+// packUser is who a pack runs as, given who the program runs as: the same user, unless that is root.
+func packUser(uid, gid int) (int, int) {
+	if uid == 0 {
+		return PackUser, PackUser
+	}
+	if gid == 0 {
+		gid = uid
+	}
+	return uid, gid
+}
+
 // Docker runs a pack the way engine/SPEC.md and R5.5 ask: as this program's own user, never root; a
 // read-only root; no network; no capabilities and no way to gain any; no Docker socket; only the
 // run's own folders, the base read-only. /tmp is a tmpfs that cannot run code; Triton gets its own
@@ -59,6 +77,9 @@ func (d Docker) Command(image, name string, mounts []Mount) ([]string, error) {
 	if err := CheckImage(image); err != nil {
 		return nil, err
 	}
+	if d.UID <= 0 || d.GID <= 0 {
+		return nil, errors.New("a pack never runs as root")
+	}
 	cmd := []string{d.bin(), "run", "-i", "--rm", "--name", name, "--pull", "never",
 		"--user", strconv.Itoa(d.UID) + ":" + strconv.Itoa(d.GID),
 		"--read-only", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -80,6 +101,27 @@ func (d Docker) Command(image, name string, mounts []Mount) ([]string, error) {
 		cmd = append(cmd, "-v", v)
 	}
 	return append(cmd, image), nil
+}
+
+// Prepare gives a run's folders to the pack's user when that is not the program's own (the program runs as
+// root): the folders are the program's, 0700, and the pack could not read them otherwise. Links are
+// changed themselves, never followed.
+func (d Docker) Prepare(mounts []Mount) error {
+	if os.Geteuid() != 0 || d.UID == 0 {
+		return nil
+	}
+	for _, m := range mounts {
+		err := filepath.WalkDir(m.Path, func(p string, _ fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			return os.Lchown(p, d.UID, d.GID)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Remove takes away the run's container if it outlived its client: the engine kills the docker client,

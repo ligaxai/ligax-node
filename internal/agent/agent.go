@@ -275,6 +275,15 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			})
 			continue
 		}
+		if o.Action == "train.start" {
+			// Checked before the order is logged: a refusal Wedge did not hear is refused again when the
+			// order comes back, never answered "done" from the log as if the run were taken.
+			if code := a.Runs.Refusal(*o.Args.(*protocol.TrainStart)); code != "" {
+				a.Log.Info("run refused", "order_id", o.ID, "code", code)
+				a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportRefused, Code: code})
+				continue
+			}
+		}
 		log.LastSeq, log.Seen[o.ID] = o.Seq, o.ExpiresAt
 		if err := a.Store.SaveOrders(log); err != nil {
 			a.Log.Error("order not carried out: the order log cannot be written", "error", err.Error())

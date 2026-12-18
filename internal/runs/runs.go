@@ -74,8 +74,13 @@ type active struct {
 	state   string
 	prog    int
 	pack    *engine.Run
-	mu      sync.Mutex
-	doneCh  chan struct{}
+	kill    func() // removes the run's container at once; nil until the container's name is known
+	// stopOrder is the train.stop order this run is stopping for: its last report carries the order's id,
+	// so Wedge hears the stop was carried out only once the run has stopped.
+	stopOrder string
+	ended     bool // its last report is queued
+	mu        sync.Mutex
+	doneCh    chan struct{}
 }
 
 const (
@@ -93,8 +98,20 @@ type record struct {
 	Step       int                 `json:"step,omitempty"`
 	Spent      float64             `json:"gpu_seconds,omitempty"` // seconds the trainer ran, all starts together
 	Tokens     int64               `json:"trained_tokens,omitempty"`
+	Prog       int                 `json:"progress,omitempty"` // what Wedge was last told, so it never goes back
+	// Adapter is the trained adapter, kept once the trainer ended with it: a restart uploads exactly these
+	// files and does not train again.
+	Adapter *savedAdapter `json:"adapter,omitempty"`
+	// StopOrder is a train.stop that came while the run was being carried out (see active.stopOrder).
+	StopOrder string `json:"stop_order,omitempty"`
 	// Ended: its last report is queued. A restart then waits for Wedge to take it, never runs it again.
 	Ended bool `json:"ended,omitempty"`
+}
+
+type savedAdapter struct {
+	Format string                 `json:"format"`
+	Dir    string                 `json:"dir"`
+	Files  []protocol.PlannedFile `json:"files"`
 }
 
 func (m *Manager) init() {
@@ -136,6 +153,22 @@ func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainSta
 	return ""
 }
 
+// Refusal says whether a train.start would be refused, and why, without taking it. The order is checked
+// here before it is written to the order log, so a refusal Wedge did not hear is refused again when the
+// order comes back, never answered "done" from the log.
+func (m *Manager) Refusal(a protocol.TrainStart) string {
+	m.init()
+	if code := m.refusal(a); code != "" {
+		return code
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cur != nil {
+		return CodeBusy
+	}
+	return ""
+}
+
 func (m *Manager) refusal(a protocol.TrainStart) string {
 	switch {
 	case m.Launcher == nil || m.Packs[a.Engine] == "":
@@ -165,6 +198,9 @@ func (m *Manager) Resume(ctx context.Context) {
 		return
 	}
 	if rec.Ended {
+		if !m.box.holds(rec.Args.JobID, rec.Args.Attempt) {
+			m.forgetRun(rec.Args.JobID, rec.Args.Attempt) // its last report is gone: nothing will delete it later
+		}
 		return // its last report is in the outbox; the files go when Wedge takes it
 	}
 	m.mu.Lock()
@@ -175,7 +211,8 @@ func (m *Manager) Resume(ctx context.Context) {
 	}
 }
 
-// Stop carries out a train.stop. A run this machine does not hold is reported stopped at once, so Wedge
+// Stop carries out a train.stop. The run's own last report, once it has stopped and its container is
+// gone, carries the order's id. A run this machine does not hold is reported stopped at once, so Wedge
 // can finish a cancel it is waiting on.
 func (m *Manager) Stop(orderID, job string, attempt int) {
 	m.init()
@@ -183,9 +220,19 @@ func (m *Manager) Stop(orderID, job string, attempt int) {
 	cur := m.cur
 	m.mu.Unlock()
 	if cur != nil && cur.rec.Args.JobID == job && cur.rec.Args.Attempt == attempt {
+		cur.mu.Lock()
+		settled := cur.ended || cur.stopOrder != ""
+		if !settled {
+			cur.stopOrder = orderID
+		}
+		cur.mu.Unlock()
+		if settled {
+			// The run already ended, or is stopping for an earlier stop: this one is done as it stands.
+			m.box.add(protocol.Report{OrderID: orderID, State: protocol.ReportDone})
+			m.poke()
+			return
+		}
 		cur.halt(stopOwner)
-		m.box.add(protocol.Report{OrderID: orderID, State: protocol.ReportDone})
-		m.poke()
 		return
 	}
 	m.box.add(protocol.Report{OrderID: orderID, JobID: job, Attempt: attempt, State: protocol.RunStopped,
@@ -237,8 +284,8 @@ func (m *Manager) flush(ctx context.Context) {
 	}, m.taken, m.superseded)
 }
 
-// taken runs after Wedge took a report. The last report of a run ends it here: its files go (R5.6).
-// That report is queued only once the trainer has ended and its container is gone.
+// taken runs after Wedge took a report, or refused it for good. The last report of a run ends it here: its
+// files go (R5.6). That report is queued only once the trainer has ended and its container is gone.
 func (m *Manager) taken(r protocol.Report) {
 	if r.JobID != "" && final(r.State) {
 		m.forgetRun(r.JobID, r.Attempt)
@@ -252,8 +299,13 @@ func (m *Manager) superseded(job string, attempt int) {
 	cur := m.cur
 	m.mu.Unlock()
 	if cur != nil && cur.rec.Args.JobID == job && cur.rec.Args.Attempt == attempt {
-		cur.halt(stopMoved)
-		return // the run's own end deletes its files
+		cur.mu.Lock()
+		ended := cur.ended
+		cur.mu.Unlock()
+		if !ended {
+			cur.halt(stopMoved)
+			return // the run's own end deletes its files
+		}
 	}
 	m.forgetRun(job, attempt)
 }
@@ -289,17 +341,19 @@ func (m *Manager) poke() {
 	}
 }
 
+// halt stops the run, whatever it is doing. Ending its context ends a download or an upload, and asks the
+// pack to stop: it saves a checkpoint, then ends stopped. The memory guard does not wait for that: the
+// container goes at once, since the machine's own programs need the memory now (R1.11).
 func (a *active) halt(why string) {
 	a.mu.Lock()
 	if a.why == "" {
 		a.why = why
 	}
-	pack, stop := a.pack, a.stop
+	kill := a.kill
 	a.mu.Unlock()
-	if pack != nil {
-		pack.Stop() // the pack saves a checkpoint, then ends stopped
-	} else {
-		stop() // still fetching: the downloads end
+	a.stop()
+	if why == stopGuard && kill != nil {
+		go kill()
 	}
 }
 
@@ -312,7 +366,11 @@ func (a *active) reason() string {
 // launch starts the run's goroutine. Called with m.mu held.
 func (m *Manager) launch(parent context.Context, rec record, resumed bool) {
 	ctx, cancel := context.WithCancel(parent)
-	a := &active{rec: rec, resumed: resumed, stop: cancel, state: protocol.RunPreparing, doneCh: make(chan struct{})}
+	a := &active{rec: rec, resumed: resumed, stop: cancel, state: protocol.RunPreparing, prog: rec.Prog,
+		stopOrder: rec.StopOrder, doneCh: make(chan struct{})}
+	if rec.StopOrder != "" {
+		a.why = stopOwner // told to stop before the program last stopped: it ends stopped, not trained on
+	}
 	m.cur = a
 	go func() {
 		defer close(a.doneCh)
@@ -401,7 +459,8 @@ func (m *Manager) memoryCap() int64 {
 	if pct <= 0 || pct >= 100 {
 		pct = guard.DefaultReservePct
 	}
-	keep := total / 100 * uint64(pct)
+	// A further 5% stays free above the guard's line, so a trainer at its cap is not stopped by the guard.
+	keep := total / 100 * uint64(min(pct+5, 99))
 	if avail <= keep {
 		return 0
 	}

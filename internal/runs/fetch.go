@@ -16,9 +16,13 @@ import (
 // KeepFree is the disk a download never eats into: the machine's owner and its other programs need it more.
 const KeepFree = 5 << 30
 
-// fetchTries is how often one file is tried before the run fails. Links last 12 hours (Wedge's signer),
-// so a short loss of network is waited out; a link storage refuses is not tried again.
-const fetchTries = 6
+// fetchPatience is how long, in waits between tries, one file is tried before the run fails. Links last
+// 12 hours (Wedge's signer), so an outage of hours is waited out (a laptop on a train, a router
+// restarting); a link storage refuses, an expired one included, is not tried again.
+const fetchPatience = 6 * time.Hour
+
+// fetchWaitMax is the longest wait between two tries.
+const fetchWaitMax = 2 * time.Minute
 
 // errLinkRefused is storage saying no (an expired or wrong link, a missing object): trying again won't help.
 var errLinkRefused = errors.New("storage refused the link")
@@ -45,21 +49,19 @@ func (f *fetcher) fetch(ctx context.Context, link, want, dest string) error {
 	}
 	_ = os.Remove(dest + ".sha256") // a marker for another hash, or none: the file is fetched again
 	var err error
-	wait := 2 * time.Second
-	for try := 1; try <= fetchTries; try++ {
+	wait, waited := 2*time.Second, time.Duration(0)
+	for {
 		err = f.once(ctx, link, want, dest)
 		if err == nil || errors.Is(err, errLinkRefused) || errors.Is(err, errBadHash) ||
-			errors.Is(err, errLowDisk) || ctx.Err() != nil {
-			break
+			errors.Is(err, errLowDisk) || ctx.Err() != nil || waited >= fetchPatience {
+			return err
 		}
-		if try < fetchTries {
-			if e := f.Sleep(ctx, wait); e != nil {
-				return e
-			}
-			wait = min(wait*2, time.Minute)
+		if e := f.Sleep(ctx, wait); e != nil {
+			return e
 		}
+		waited += wait
+		wait = min(wait*2, fetchWaitMax)
 	}
-	return err
 }
 
 func (f *fetcher) once(ctx context.Context, link, want, dest string) error {

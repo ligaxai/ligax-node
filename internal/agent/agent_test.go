@@ -393,11 +393,17 @@ func TestTrainOrdersGoToTheRunsAndARefusalSaysWhy(t *testing.T) {
 	if got := r.reports(); len(got) != 1 || got[0] != "o-1:refused:"+runs.CodeNoEngine {
 		t.Fatalf("reports = %v", got)
 	}
+	// Wedge did not hear the refusal and sends the order again: refused again, never "done" from the log.
+	r.wedge.orders = []protocol.Signed{r.order("o-1", 1, "train.start", start)}
+	r.run(1)
+	if got := r.reports(); len(got) != 2 || got[1] != "o-1:refused:"+runs.CodeNoEngine {
+		t.Fatalf("reports = %v", got)
+	}
 	// Without Runs (an older build), training is not in this version.
 	r.agent.Runs = nil
 	r.wedge.orders = []protocol.Signed{r.order("o-2", 2, "train.stop", `{"job_id":"j-1","attempt":1}`)}
 	r.run(1)
-	if got := r.reports(); len(got) != 2 || got[1] != "o-2:refused:not_in_this_version" {
+	if got := r.reports(); len(got) != 3 || got[2] != "o-2:refused:not_in_this_version" {
 		t.Fatalf("reports = %v", got)
 	}
 }

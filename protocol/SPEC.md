@@ -219,12 +219,17 @@ delete its files. Reports that could not be sent are kept and sent in order when
 
 A `train.start` is taken by the run's first report (`preparing`, with the order's `order_id`), or refused with a
 code Wedge reads as "place it elsewhere": `busy` (a run is already here), `no_engine` (no pack for that engine on
-this machine), `no_training` (the machine's own policy) or `paused`. A `train.stop` for the run is reported `done`,
-and the run's own `stopped` report follows once its trainer saved and ended; a `train.stop` for a run this machine
-does not hold is answered with that run's `stopped` at once, so a cancel never waits on a machine that has nothing.
-A run's files (data, checkpoints, adapter) are deleted once Wedge took its last report (R5.6); bases stay for the
-next run, and go with everything else on `remove`. A run the program had to leave (it was stopped or restarted)
-goes on from its last checkpoint at the next start, without reporting its order again.
+this machine), `no_training` (the machine's own policy) or `paused`. A refusal is decided before the order is
+written to the order log, so an order sent again after a refusal Wedge did not hear is refused again. A
+`train.stop` for the run is carried out by the run's own last report (`stopped`, or `failed` if it failed first),
+which carries the stop order's `order_id` and is sent only once the trainer has ended and its container is gone; a
+`train.stop` for a run this machine does not hold is answered with that run's `stopped` at once, so a cancel never
+waits on a machine that has nothing. A run's files (data, checkpoints, adapter) are deleted once Wedge took its
+last report, or answered it `attempt_superseded` (R5.6); bases stay for the next run, and go with everything else
+on `remove`. A run the program had to leave (it was stopped or restarted) goes on from its last checkpoint at the
+next start, without reporting its order again; one that had trained but not yet stored its adapter only stores it.
+The memory guard does not wait for the trainer to save: it removes the container at once, and the run fails
+`runaway`.
 
 ## Uploads
 

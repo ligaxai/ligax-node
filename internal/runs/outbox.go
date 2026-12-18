@@ -64,15 +64,33 @@ func mergeable(a, b protocol.Report) bool {
 		a.OrderID == "" && b.OrderID == "" && a.Adapter == nil && b.Adapter == nil && a.Code == "" && b.Code == ""
 }
 
-// dropOne drops the oldest report that only says how a run was going; with none, the oldest of all.
+// dropOne drops the oldest report that only says how a run was going; with none, the oldest that is not a
+// run's last; only then the oldest of all. A run's last report is what deletes its files (taken).
 func (o *outbox) dropOne() {
-	for i, r := range o.pending {
-		if r.OrderID == "" && !final(r.State) {
-			o.pending = append(o.pending[:i], o.pending[i+1:]...)
-			return
+	for _, keep := range []func(protocol.Report) bool{
+		func(r protocol.Report) bool { return r.OrderID != "" || final(r.State) },
+		func(r protocol.Report) bool { return r.JobID != "" && final(r.State) },
+	} {
+		for i, r := range o.pending {
+			if !keep(r) {
+				o.pending = append(o.pending[:i], o.pending[i+1:]...)
+				return
+			}
 		}
 	}
 	o.pending = o.pending[1:]
+}
+
+// holds says whether a report about one run attempt is still waiting.
+func (o *outbox) holds(job string, attempt int) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, r := range o.pending {
+		if r.JobID == job && r.Attempt == attempt {
+			return true
+		}
+	}
+	return false
 }
 
 // drop removes every report of one run attempt (it moved to another machine).
@@ -141,8 +159,8 @@ const (
 	sentDropped                // Wedge refused it as invalid: dropped
 )
 
-// flush sends reports in order until one cannot be sent. taken is told of each report Wedge took, and
-// superseded of each run attempt Wedge says moved.
+// flush sends reports in order until one cannot be sent. taken is told of each report Wedge took or
+// refused for good (either way it is not sent again), and superseded of each run attempt Wedge says moved.
 func (o *outbox) flush(ctx context.Context, send func(context.Context, protocol.Report) error,
 	taken func(protocol.Report), superseded func(job string, attempt int)) error {
 	for {
@@ -159,6 +177,7 @@ func (o *outbox) flush(ctx context.Context, send func(context.Context, protocol.
 			superseded(r.JobID, r.Attempt)
 		case sentDropped:
 			o.pop(r)
+			taken(r)
 		default:
 			return errors.New("reports wait for Wedge")
 		}

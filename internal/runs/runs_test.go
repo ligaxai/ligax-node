@@ -14,10 +14,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,9 +107,16 @@ func fakeTrainer() {
 		emit(map[string]any{"t": "progress", "state": "training", "progress": 5 + 30*s, "step": s, "total_steps": 3})
 		emit(map[string]any{"t": "metric", "step": s, "loss": 2.0 / float64(s), "tokens_seen": 100 * s})
 	}
+	// The held-out loss comes on its own line, for the same step (TRL logs it apart).
+	emit(map[string]any{"t": "metric", "step": 3, "eval_loss": 1.5})
 	ad := filepath.Join(req.OutputDir, "adapter")
 	os.MkdirAll(ad, 0o700)
-	os.WriteFile(filepath.Join(ad, "adapter_model.safetensors"), []byte("weights"), 0o600)
+	if req.Settings["mode"] == "link" {
+		// A pack pointing its adapter at a file outside its folder: never read, never sent.
+		os.Symlink(filepath.Join(req.Base.Path, "model.safetensors"), filepath.Join(ad, "adapter_model.safetensors"))
+	} else {
+		os.WriteFile(filepath.Join(ad, "adapter_model.safetensors"), []byte("weights"), 0o600)
+	}
 	os.WriteFile(filepath.Join(ad, "adapter_config.json"), []byte(`{"peft_type":"LORA"}`), 0o600)
 	emit(map[string]any{"t": "result", "adapter": map[string]any{"format": "peft-safetensors", "dir": ad,
 		"files": []string{"adapter_model.safetensors", "adapter_config.json"}}, "tokens_seen": 300})
@@ -117,10 +126,20 @@ func fakeTrainer() {
 type fakeLauncher struct {
 	mu      sync.Mutex
 	removed []string
+	started int
 }
 
 func (f *fakeLauncher) Command(image, name string, mounts []Mount) ([]string, error) {
+	f.mu.Lock()
+	f.started++
+	f.mu.Unlock()
 	return []string{os.Args[0], "fake-trainer"}, nil
+}
+
+func (f *fakeLauncher) counts() (started, removed int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.started, len(f.removed)
 }
 
 func (f *fakeLauncher) Remove(name string) {
@@ -132,6 +151,7 @@ func (f *fakeLauncher) Remove(name string) {
 // storage is LigaX's bucket, over TLS at example.com, serving GETs and keeping PUTs.
 type storage struct {
 	srv   *httptest.Server
+	down  int // so many GETs answer 503
 	mu    sync.Mutex
 	files map[string][]byte
 	puts  map[string]http.Header
@@ -144,6 +164,11 @@ func newStorage(t *testing.T) *storage {
 		defer s.mu.Unlock()
 		switch r.Method {
 		case http.MethodGet:
+			if s.down > 0 {
+				s.down--
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			b, ok := s.files[r.URL.Path]
 			if !ok {
 				w.WriteHeader(http.StatusForbidden)
@@ -189,12 +214,18 @@ func (s *storage) client() *http.Client {
 	}}
 }
 
-// fakeWedge keeps reports; supersede makes every run report after the first answer 409.
+// fakeWedge keeps reports; supersede makes every run report after the first answer 409. Like Wedge, a
+// report's order is settled (kept here) before its run is checked: supersedeState answers 409 to run
+// reports in that state after keeping them.
 type fakeWedge struct {
-	mu        sync.Mutex
-	reports   []protocol.Report
-	supersede bool
-	link      string // the upload links' bucket path prefix
+	mu             sync.Mutex
+	reports        []protocol.Report
+	supersede      bool
+	supersedeState string
+	link           string // the upload links' bucket path prefix
+	uploadDown     int    // so many /uploads calls fail as if the network were down
+	uploadCalls    int
+	uploadErr      error
 }
 
 func (w *fakeWedge) Report(_ context.Context, _ string, r protocol.Report) error {
@@ -204,10 +235,23 @@ func (w *fakeWedge) Report(_ context.Context, _ string, r protocol.Report) error
 		return &wedge.Error{Status: 409, Code: protocol.CodeAttemptSuperseded}
 	}
 	w.reports = append(w.reports, r)
+	if w.supersedeState != "" && r.State == w.supersedeState && r.JobID != "" {
+		return &wedge.Error{Status: 409, Code: protocol.CodeAttemptSuperseded}
+	}
 	return nil
 }
 
 func (w *fakeWedge) Uploads(_ context.Context, _ string, r protocol.UploadRequest) (*protocol.UploadAnswer, error) {
+	w.mu.Lock()
+	w.uploadCalls++
+	down, failed := w.uploadCalls <= w.uploadDown, w.uploadErr
+	w.mu.Unlock()
+	if down {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: fmt.Errorf("network is unreachable")}
+	}
+	if failed != nil {
+		return nil, failed
+	}
 	a := &protocol.UploadAnswer{}
 	for _, f := range r.Files {
 		a.Links = append(a.Links, protocol.UploadLink{Name: f.Name, Link: w.link + "/a1/" + f.Name,
@@ -319,6 +363,11 @@ func TestARunGoesFromItsOrderToAStoredAdapterAndLeavesNoFiles(t *testing.T) {
 	prog := -1
 	for _, x := range rs {
 		metrics += len(x.Metrics)
+		for _, pt := range x.Metrics {
+			if pt.Step == 3 && (pt.Loss == nil || pt.EvalLoss == nil || *pt.EvalLoss != 1.5) {
+				t.Fatalf("step 3's held-out loss did not join its point: %+v", pt)
+			}
+		}
 		if x.Progress != nil {
 			if *x.Progress < prog {
 				t.Fatalf("progress went back: %d after %d", *x.Progress, prog)
@@ -329,7 +378,8 @@ func TestARunGoesFromItsOrderToAStoredAdapterAndLeavesNoFiles(t *testing.T) {
 	if metrics != 3 || done.Usage == nil || done.Usage.TrainedTokens == nil || *done.Usage.TrainedTokens != 300 {
 		t.Fatalf("metrics %d, usage %+v", metrics, done.Usage)
 	}
-	if !gone(m.recordPath()) || len(r.l.removed) != 1 {
+	// Removed twice: a stale container of the same name before the start, the run's own after it ended.
+	if !gone(m.recordPath()) || len(r.l.removed) != 2 {
 		t.Fatalf("record or container left behind (removed %v)", r.l.removed)
 	}
 	// The base stays for the next run on this base; the run's own data does not.
@@ -358,12 +408,14 @@ func TestAStopOrderStopsTheRunAndReportsItStopped(t *testing.T) {
 	until(t, r.m, "training", func() bool { l, ok := r.w.last("j-1"); return ok && l.Progress != nil && *l.Progress >= 28 })
 	r.m.Stop("o-2", "j-1", 1)
 	until(t, r.m, "stopped", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunStopped })
-	var orderDone bool
+	// The stop order is settled by the run's own stopped report, once the trainer has ended: never before.
 	for _, x := range r.w.all() {
-		orderDone = orderDone || (x.OrderID == "o-2" && x.State == protocol.ReportDone)
+		if x.OrderID == "o-2" && x.State != protocol.RunStopped {
+			t.Fatalf("the stop order was settled before the run stopped: %+v", x)
+		}
 	}
-	if !orderDone {
-		t.Fatal("the stop order was not reported")
+	if l, _ := r.w.last("j-1"); l.OrderID != "o-2" {
+		t.Fatalf("the stopped report does not carry the stop order: %+v", l)
 	}
 	r.m.Wait()
 	until(t, r.m, "files deleted", func() bool { return gone(r.m.runDir("j-1", 1)) })
@@ -487,8 +539,8 @@ func TestOutOfMemoryIsReportedSoWedgeTriesAnotherMachine(t *testing.T) {
 
 func TestTheTrainerIsGivenACapUnderWhatIsFreeLessTheReserve(t *testing.T) {
 	r := newRig(t, "ok")
-	// 100 GiB in all, 80 free, 20% kept: 60 GiB; the policy's 8 GiB is lower and wins.
-	if got := r.m.memoryCap(); got != 60<<30 {
+	// 100 GiB in all, 80 free, 20% kept and 5% more as a margin: 55 GiB; the policy's 8 GiB is lower and wins.
+	if got := r.m.memoryCap(); got != 55<<30 {
 		t.Fatalf("cap %d", got)
 	}
 	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{MemoryCap: 8 << 30} }
@@ -559,6 +611,142 @@ func TestTheContainerIsLockedDown(t *testing.T) {
 	}
 	if _, err := d.Command(img, "n", []Mount{{Path: "/a:/b"}}); err == nil {
 		t.Error("a path with a colon was taken")
+	}
+	// A program installed as root never runs its pack as root.
+	if u, g := packUser(0, 0); u != PackUser || g != PackUser {
+		t.Errorf("root runs packs as %d:%d", u, g)
+	}
+	if u, g := packUser(1000, 0); u != 1000 || g != 1000 {
+		t.Errorf("gid 0 kept: %d:%d", u, g)
+	}
+	if _, err := (Docker{UID: 0, GID: 0}).Command(img, "n", nil); err == nil {
+		t.Error("a pack was given root")
+	}
+}
+
+func TestTheGuardKillsTheTrainerAtOnceAndTheRunFailsAsRunaway(t *testing.T) {
+	r := newRig(t, "wait")
+	var low atomic.Bool
+	r.m.Memory = func() (uint64, uint64, bool) {
+		if low.Load() {
+			return 100 << 30, 2 << 30, true
+		}
+		return 100 << 30, 80 << 30, true
+	}
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "training", func() bool { l, ok := r.w.last("j-1"); return ok && l.Progress != nil && *l.Progress >= 28 })
+	_, before := r.l.counts()
+	low.Store(true)
+	until(t, r.m, "failed", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunFailed })
+	if l, _ := r.w.last("j-1"); l.Code != codeRunaway {
+		t.Fatalf("%+v", l)
+	}
+	// Removed by the guard at once, and again once the trainer ended.
+	if _, after := r.l.counts(); after < before+2 {
+		t.Fatalf("the container was not removed at once: %d then %d", before, after)
+	}
+	r.m.Wait()
+	until(t, r.m, "files deleted", func() bool { return gone(r.m.runDir("j-1", 1)) })
+}
+
+func TestAStoppedRunWedgeHasAlreadyCancelledIsStillDeleted(t *testing.T) {
+	r := newRig(t, "wait")
+	r.w.supersedeState = protocol.RunStopped // Wedge cancelled on the stop order: the run report then gets 409
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "training", func() bool { l, ok := r.w.last("j-1"); return ok && l.Progress != nil && *l.Progress >= 28 })
+	r.m.Stop("o-2", "j-1", 1)
+	r.m.Wait()
+	until(t, r.m, "files deleted", func() bool { return gone(r.m.runDir("j-1", 1)) && gone(r.m.recordPath()) })
+	if l, _ := r.w.last("j-1"); l.OrderID != "o-2" || l.State != protocol.RunStopped {
+		t.Fatalf("the stop order was not settled: %+v", l)
+	}
+}
+
+func TestARunMovedWhileItsAdapterIsStoredIsDeletedNotFailed(t *testing.T) {
+	r := newRig(t, "ok")
+	r.w.uploadErr = &wedge.Error{Status: 409, Code: protocol.CodeAttemptSuperseded}
+	r.m.Start(context.Background(), "o-1", r.order)
+	r.m.Wait()
+	until(t, r.m, "files deleted", func() bool { return gone(r.m.runDir("j-1", 1)) && gone(r.m.recordPath()) })
+	for _, x := range r.w.all() {
+		if final(x.State) {
+			t.Fatalf("a moved run was reported ended: %+v", x)
+		}
+	}
+}
+
+func TestAnAdapterFileThatIsALinkIsNeverReadOrSent(t *testing.T) {
+	r := newRig(t, "link")
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "failed", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunFailed })
+	if l, _ := r.w.last("j-1"); l.Code != codeTrainingFailed {
+		t.Fatalf("%+v", l)
+	}
+	if len(r.st.puts) != 0 {
+		t.Fatal("a linked file was sent")
+	}
+}
+
+func TestTheUploadWaitsOutAnOutageAndARestartUploadsWithoutTrainingAgain(t *testing.T) {
+	// An outage longer than the old five tries: the run still ends done.
+	r := newRig(t, "ok")
+	r.w.uploadDown = 40
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "done", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunDone })
+	r.m.Wait()
+
+	// The program stops while the adapter waits to be stored: the next start only uploads it.
+	r2 := newRig(t, "ok")
+	r2.w.uploadDown = 1 << 30
+	r2.m.Sleep = func(ctx context.Context, _ time.Duration) error { <-ctx.Done(); return ctx.Err() } // still waiting
+	ctx, cancel := context.WithCancel(context.Background())
+	r2.m.Start(ctx, "o-1", r2.order)
+	until(t, r2.m, "uploading", func() bool { l, ok := r2.w.last("j-1"); return ok && l.State == protocol.RunUploading })
+	cancel()
+	r2.m.Wait()
+	trained, _ := r2.l.counts()
+	r2.w.mu.Lock()
+	r2.w.uploadDown = 0
+	r2.w.mu.Unlock()
+	m2 := r2.manager(t, r2.m.Dir)
+	m2.Resume(context.Background())
+	until(t, m2, "done", func() bool { l, ok := r2.w.last("j-1"); return ok && l.State == protocol.RunDone })
+	m2.Wait()
+	if again, _ := r2.l.counts(); again != trained {
+		t.Fatal("a trained run was trained again after a restart")
+	}
+	if l, _ := r2.w.last("j-1"); l.Adapter == nil || len(r2.st.puts) != 2 {
+		t.Fatalf("adapter %v, %d files stored", l.Adapter, len(r2.st.puts))
+	}
+}
+
+func TestADownloadWaitsOutAnOutage(t *testing.T) {
+	r := newRig(t, "ok")
+	r.st.down = 30 // far more than the old six tries
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "done", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunDone })
+	r.m.Wait()
+}
+
+func TestAnEndedRunWhoseLastReportIsGoneIsDeletedOnTheNextStart(t *testing.T) {
+	r := newRig(t, "ok")
+	dir := r.m.runDir("j-1", 1)
+	os.MkdirAll(dir, 0o700)
+	r.m.init()
+	rec := record{OrderID: "o-1", Args: r.order, Ended: true}
+	if err := r.m.saveRecord(&rec); err != nil {
+		t.Fatal(err)
+	}
+	r.m.Resume(context.Background())
+	if !gone(dir) || !gone(r.m.recordPath()) {
+		t.Fatal("an ended run with nothing left to report was kept")
+	}
+}
+
+func TestSignedLinksNeverReachTheLog(t *testing.T) {
+	err := &url.Error{Op: "Get", URL: "https://example.com/b/o?X-Goog-Signature=secretsig", Err: fmt.Errorf("timeout")}
+	if got := scrub(fmt.Errorf("fetch: %w", err)); strings.Contains(got, "Signature") || !strings.Contains(got, "example.com") {
+		t.Fatalf("%q", got)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,8 +33,19 @@ const (
 	codeRunaway         = "runaway"
 )
 
-// plainName is a file name with no folder in it: the only kind an adapter may hold.
-var plainName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+// plainName is a file name with no folder in it: the only kind an adapter may hold. Weights and their
+// config only; nothing a server would run.
+var plainName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}\.(safetensors|json)$`)
+
+// maxAdapterFile caps one adapter file: a rank-64 LoRA of a large base is a few GB at most.
+const maxAdapterFile = 8 << 30
+
+// uploadPatience is how long, in waits between tries, storing the adapter is tried before the run fails:
+// a day, since the training it would waste took hours. uploadWaitMax is the longest wait between tries.
+const (
+	uploadPatience = 24 * time.Hour
+	uploadWaitMax  = 5 * time.Minute
+)
 
 // work carries out one run, from fetching to its last report. ctx ends when the run is stopped or the
 // program is; parent only when the program is.
@@ -42,6 +54,14 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 	dir := m.runDir(args.JobID, args.Attempt)
 	data, out := filepath.Join(dir, "data"), filepath.Join(dir, "out")
 	bdir := m.baseDir(args.Base.RepoID, args.Base.Revision)
+	if a.reason() != "" {
+		m.stopped(parent, a) // a train.stop came before the program last stopped
+		return
+	}
+	if a.rec.Adapter != nil {
+		m.store(ctx, parent, a) // trained before the program last stopped: only the upload is left
+		return
+	}
 	for _, d := range []string{data, out, bdir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			m.fail(a, codeTrainingFailed, "This machine could not make the run's folders.")
@@ -98,12 +118,20 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		}
 	}
 	name := "ligax-run-" + filepath.Base(dir)[2:]
-	cmd, err := m.Launcher.Command(image, name, []Mount{{Path: bdir}, {Path: data}, {Path: out, Write: true}})
+	mounts := []Mount{{Path: bdir}, {Path: data}, {Path: out, Write: true}}
+	cmd, err := m.Launcher.Command(image, name, mounts)
+	if err == nil {
+		if p, ok := m.Launcher.(interface{ Prepare([]Mount) error }); ok {
+			err = p.Prepare(mounts)
+		}
+	}
 	if err != nil {
 		m.Log.Error("pack command", "error", err.Error())
 		m.fail(a, codeTrainingFailed, "This machine could not start the trainer.")
 		return
 	}
+	// A container of this name left by a program that was killed would make the new one fail to start.
+	m.Launcher.Remove(name)
 	var resume any
 	if a.rec.Checkpoint != "" {
 		resume = a.rec.Checkpoint
@@ -128,13 +156,13 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		m.fail(a, codeTrainingFailed, "This machine could not start the trainer.")
 		return
 	}
-	defer m.Launcher.Remove(name)
 	a.mu.Lock()
 	a.pack = run
+	a.kill = func() { m.Launcher.Remove(name) }
 	why := a.why
 	a.mu.Unlock()
-	if why != "" {
-		run.Stop() // halted while the pack was starting
+	if why == stopGuard {
+		go m.Launcher.Remove(name) // halted by the guard while the pack was starting
 	}
 
 	started := time.Now()
@@ -144,6 +172,19 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		g.Guard()
 		go g.Run(gctx)
 		defer func() { g.Release(); gstop() }()
+	}
+	// A metric point is held until the next one, so a held-out loss the trainer logs on its own line for
+	// the same step joins that step's point: Wedge keeps one point per step.
+	var point *protocol.Metric
+	sendPoint := func() {
+		if point == nil {
+			return
+		}
+		a.mu.Lock()
+		state, prog := a.state, a.prog
+		a.mu.Unlock()
+		m.report(a, protocol.Report{State: state, Progress: &prog, Metrics: []protocol.Metric{*point}}, spent())
+		point = nil
 	}
 	for e := range run.Events() {
 		switch e.T {
@@ -172,12 +213,16 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 			if pt.TokensSeen != nil && *pt.TokensSeen > a.rec.Tokens {
 				a.rec.Tokens = *pt.TokensSeen
 			}
-			a.mu.Lock()
-			state, prog := a.state, a.prog
-			a.mu.Unlock()
-			m.report(a, protocol.Report{State: state, Progress: &prog, Metrics: []protocol.Metric{{
-				Step: *pt.Step, Loss: pt.Loss, EvalLoss: pt.EvalLoss, LearningRate: pt.LearningRate, Epoch: pt.Epoch,
-			}}}, spent())
+			if point != nil && point.Step != *pt.Step {
+				sendPoint()
+			}
+			if point == nil {
+				point = &protocol.Metric{Step: *pt.Step}
+			}
+			point.Loss = or(pt.Loss, point.Loss)
+			point.EvalLoss = or(pt.EvalLoss, point.EvalLoss)
+			point.LearningRate = or(pt.LearningRate, point.LearningRate)
+			point.Epoch = or(pt.Epoch, point.Epoch)
 		case "checkpoint":
 			if e.Dir != "" && within(e.Dir, out) {
 				a.rec.Checkpoint = e.Dir
@@ -186,13 +231,23 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 				}
 				a.rec.Spent = spent()
 				started = time.Now()
+				a.mu.Lock()
+				a.rec.Prog = a.prog
+				a.mu.Unlock()
 				_ = m.saveRecord(&a.rec)
 			}
 		}
 	}
+	sendPoint()
 	a.rec.Spent = spent()
 	end := run.Final()
-	if end.T == "result" {
+	// The trainer has ended; its container goes before anything is reported, so a run Wedge hears has
+	// ended holds nothing on this machine any more but its files.
+	m.Launcher.Remove(name)
+	a.mu.Lock()
+	a.kill = nil
+	a.mu.Unlock()
+	if end.T == "result" && a.reason() == "" {
 		m.finish(ctx, parent, a, end, out)
 		return
 	}
@@ -223,10 +278,22 @@ func (m *Manager) stopped(parent context.Context, a *active) {
 		m.end(a, protocol.Report{State: protocol.RunFailed, Code: codeRunaway,
 			Message: "Training was stopped to keep memory free for the machine's other programs."})
 	case stopMoved, stopGone:
+		a.mu.Lock()
+		a.ended = true
+		order := a.stopOrder
+		a.mu.Unlock()
 		m.forgetRun(a.rec.Args.JobID, a.rec.Args.Attempt)
+		if order != "" {
+			m.box.add(protocol.Report{OrderID: order, State: protocol.ReportDone})
+			m.poke()
+		}
 	default:
 		if parent.Err() != nil {
-			// The program is stopping: the run waits on disk with its checkpoint and goes on next start.
+			// The program is stopping: the run waits on disk with its checkpoint (or its adapter) and goes
+			// on next start.
+			a.mu.Lock()
+			a.rec.Prog, a.rec.StopOrder = a.prog, a.stopOrder
+			a.mu.Unlock()
 			_ = m.saveRecord(&a.rec)
 			m.Log.Info("run left for the next start", "job_id", a.rec.Args.JobID, "checkpoint", a.rec.Step)
 			return
@@ -249,7 +316,7 @@ func (m *Manager) fetchFailed(ctx, parent context.Context, a *active, err error,
 	if m.interrupted(ctx, parent, a) {
 		return
 	}
-	m.Log.Warn("fetch", "job_id", a.rec.Args.JobID, "what", what, "error", err.Error())
+	m.Log.Warn("fetch", "job_id", a.rec.Args.JobID, "what", what, "error", scrub(err))
 	switch {
 	case errors.Is(err, errBadHash):
 		m.fail(a, code, "The downloaded "+strings.TrimPrefix(what, "the ")+" did not match what LigaX sent.")
@@ -260,42 +327,59 @@ func (m *Manager) fetchFailed(ctx, parent context.Context, a *active, err error,
 	}
 }
 
-// finish uploads the adapter and reports the run done with its files.
+// finish checks the adapter the trainer named and keeps it in the record, then stores it.
 func (m *Manager) finish(ctx, parent context.Context, a *active, end engine.Event, out string) {
 	var res struct {
-		Adapter engine.Adapter `json:"adapter"`
+		Adapter    engine.Adapter `json:"adapter"`
+		TokensSeen *int64         `json:"tokens_seen"`
 	}
 	if end.Decode(&res) != nil || res.Adapter.Format == "" || !within(res.Adapter.Dir, out) || len(res.Adapter.Files) == 0 {
 		m.fail(a, codeTrainingFailed, "The trainer's result did not name its adapter.")
 		return
 	}
+	if res.TokensSeen != nil && *res.TokensSeen > a.rec.Tokens {
+		a.rec.Tokens = *res.TokensSeen
+	}
 	var files []protocol.PlannedFile
 	for _, n := range res.Adapter.Files {
 		if !plainName.MatchString(n) {
-			m.fail(a, codeTrainingFailed, "The trainer named an adapter file that is not a plain name.")
+			m.fail(a, codeTrainingFailed, "The trainer named an adapter file that is not a plain weights or config file.")
 			return
 		}
-		pf, err := describe(filepath.Join(res.Adapter.Dir, n))
+		pf, err := describe(ctx, filepath.Join(res.Adapter.Dir, n))
 		if err != nil {
+			if m.interrupted(ctx, parent, a) {
+				return
+			}
+			m.Log.Warn("adapter", "job_id", a.rec.Args.JobID, "file", n, "error", err.Error())
 			m.fail(a, codeTrainingFailed, "The adapter's files could not be read.")
 			return
 		}
 		files = append(files, pf)
 	}
+	a.rec.Adapter = &savedAdapter{Format: res.Adapter.Format, Dir: res.Adapter.Dir, Files: files}
+	_ = m.saveRecord(&a.rec)
+	m.store(ctx, parent, a)
+}
+
+// store uploads the adapter in the record and reports the run done with its files.
+func (m *Manager) store(ctx, parent context.Context, a *active) {
+	ad := a.rec.Adapter
 	p := 96
 	m.report(a, protocol.Report{State: protocol.RunUploading, Progress: &p, Message: "Storing the adapter."}, a.rec.Spent)
-	switch err := m.upload(ctx, a, res.Adapter.Dir, files); {
+	switch err := m.upload(ctx, a, ad.Dir, ad.Files); {
 	case err == nil:
 	case wedge.Code(err) == protocol.CodeAttemptSuperseded:
-		m.forgetRun(a.rec.Args.JobID, a.rec.Args.Attempt)
+		a.mu.Lock()
+		a.why = stopMoved
+		a.mu.Unlock()
+		m.stopped(parent, a)
 		return
-	case ctx.Err() != nil && parent.Err() != nil:
-		// The program is stopping mid-upload: keep the record. Next start trains on from the last
-		// checkpoint (a few steps again at most) and uploads then.
-		_ = m.saveRecord(&a.rec)
+	case ctx.Err() != nil:
+		m.stopped(parent, a) // stopped, moved, removed, or the program is stopping: the record keeps the adapter
 		return
 	default:
-		m.Log.Warn("upload", "job_id", a.rec.Args.JobID, "error", err.Error())
+		m.Log.Warn("upload", "job_id", a.rec.Args.JobID, "error", scrub(err))
 		code := codeUploadFailed
 		var we *wedge.Error
 		if errors.As(err, &we) && we.Status == 422 {
@@ -306,25 +390,25 @@ func (m *Manager) finish(ctx, parent context.Context, a *active, end engine.Even
 	}
 	done := 100
 	m.end(a, protocol.Report{State: protocol.RunDone, Progress: &done, Message: "Trained.",
-		Adapter: &protocol.AdapterReport{Format: res.Adapter.Format, Files: files}})
+		Adapter: &protocol.AdapterReport{Format: ad.Format, Files: ad.Files}})
 }
 
 // upload asks Wedge for a link per file, checks each against the bucket list, and PUTs each file with
-// exactly the headers it was signed for. Tried a few times when the network fails.
+// exactly the headers it was signed for. Tried again through an outage of up to uploadPatience; each try
+// asks for fresh links, so an expired one is not a reason to stop.
 func (m *Manager) upload(ctx context.Context, a *active, dir string, files []protocol.PlannedFile) error {
-	var err error
-	wait := 5 * time.Second
-	for try := 1; try <= 5; try++ {
-		err = m.upload1(ctx, a, dir, files)
-		if err == nil || ctx.Err() != nil || !retryable(err) {
+	wait, waited := 5*time.Second, time.Duration(0)
+	for {
+		err := m.upload1(ctx, a, dir, files)
+		if err == nil || ctx.Err() != nil || !retryable(err) || waited >= uploadPatience {
 			return err
 		}
 		if m.Sleep(ctx, wait) != nil {
 			return ctx.Err()
 		}
-		wait = min(wait*2, 2*time.Minute)
+		waited += wait
+		wait = min(wait*2, uploadWaitMax)
 	}
-	return err
 }
 
 // errStored is storage saying the file is already there (written once, x-goog-if-generation-match: 0):
@@ -362,11 +446,14 @@ func (m *Manager) upload1(ctx context.Context, a *active, dir string, files []pr
 }
 
 func (m *Manager) put(ctx context.Context, path string, size int64, l protocol.UploadLink) error {
-	file, err := os.Open(path)
+	file, fi, err := openRegular(path)
 	if err != nil {
-		return err
+		return &wedge.Error{Status: 422, Code: "bad_file", Message: "an adapter file is no longer a plain file"}
 	}
 	defer file.Close()
+	if fi.Size() != size {
+		return &wedge.Error{Status: 422, Code: "bad_file", Message: "an adapter file changed after it was hashed"}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, l.Link, file)
 	if err != nil {
 		return err
@@ -440,25 +527,73 @@ func (m *Manager) fail(a *active, code, msg string) {
 
 // end queues the run's last report. Its files go once Wedge took it (taken). The record stays, marked
 // ended, so a restart before then does not run it again.
+// A train.stop the run stopped for is carried out once this report is queued: the report carries its id.
 func (m *Manager) end(a *active, r protocol.Report) {
+	a.mu.Lock()
+	a.ended = true
+	if a.stopOrder != "" {
+		r.OrderID = a.stopOrder
+	}
+	a.mu.Unlock()
 	a.rec.Ended = true
 	_ = m.saveRecord(&a.rec)
 	m.report(a, r, a.rec.Spent)
 }
 
-// describe gives a file's name, size and SHA-256.
-func describe(path string) (protocol.PlannedFile, error) {
-	f, err := os.Open(path)
+// describe gives an adapter file's name, size and SHA-256. Only a regular file, no bigger than
+// maxAdapterFile, is read (openRegular).
+func describe(ctx context.Context, path string) (protocol.PlannedFile, error) {
+	f, fi, err := openRegular(path)
 	if err != nil {
 		return protocol.PlannedFile{}, err
 	}
 	defer f.Close()
+	if fi.Size() > maxAdapterFile {
+		return protocol.PlannedFile{}, errors.New("an adapter file is too big")
+	}
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, io.LimitReader(ctxReader{ctx, f}, maxAdapterFile+1))
 	if err != nil {
 		return protocol.PlannedFile{}, err
 	}
+	if n != fi.Size() {
+		return protocol.PlannedFile{}, errors.New("an adapter file changed while it was read")
+	}
 	return protocol.PlannedFile{Name: filepath.Base(path), Size: n, SHA256: hex.EncodeToString(h.Sum(nil))}, nil
+}
+
+// ctxReader stops a long read when ctx ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// scrub is an error's text without the link it was about: a signed link is a key to the object for hours,
+// and the log is kept and may be sent with a support request.
+func scrub(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		host := "storage"
+		if u, perr := url.Parse(ue.URL); perr == nil && u.Host != "" {
+			host = u.Host
+		}
+		return ue.Op + " " + host + ": " + ue.Err.Error()
+	}
+	return err.Error()
+}
+
+func or[T any](a, b *T) *T {
+	if a != nil {
+		return a
+	}
+	return b
 }
 
 // within says whether path is dir or inside it, after symlinks: nothing a pack names outside its own

@@ -306,9 +306,12 @@ func run() error {
 	mgr.Resume(ctx)
 	go mgr.Send(ctx)
 	err = a.Run(ctx)
-	// Told to stop: the run saves a checkpoint and waits on disk for the next start.
+	// Told to stop, or the agent itself ended (the machine was removed, or it failed): the run saves a
+	// checkpoint and waits on disk for the next start. Its context is ended here so Wait cannot hang.
+	told := ctx.Err() != nil
+	stop()
 	mgr.Wait()
-	if ctx.Err() != nil {
+	if told {
 		log.Info("stopped")
 		return nil
 	}
