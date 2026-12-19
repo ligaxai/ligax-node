@@ -1,0 +1,5 @@
+# The image's lock plus the test runner, for CI only:
+#   uv pip compile requirements-ci.in --generate-hashes --python-version 3.12 \
+#     --python-platform x86_64-unknown-linux-gnu --torch-backend cpu -o requirements-ci.lock
+-r requirements.in
+pytest==9.0.2

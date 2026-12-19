@@ -1,0 +1,99 @@
+name: train-torch-windows
+
+# train-torch as a native Windows pack (R6a.2, no WSL2). First the pack's own tests and the conformance suite on
+# Windows (drive letters, case, junctions in resume_from), with the CPU build of the same torch; then the pack as it
+# ships (standalone Python, the CUDA 13.2 torch, hash-locked wheels) through the same suite. The runner has no GPU,
+# so the self-test must fail honestly and training runs on the CPU; the GPU pass is M10, on a Windows PC with an
+# NVIDIA card.
+on:
+  pull_request:
+    paths: ["engines/train-torch/**", "engine/**", ".github/workflows/train-torch-windows.yml"]
+  push:
+    branches: [main]
+    paths: ["engines/train-torch/**", "engine/**", ".github/workflows/train-torch-windows.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: train-torch-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: The pinned versions (CPU torch), every package hash-checked
+        working-directory: engines/train-torch
+        run: |
+          python -m venv "$RUNNER_TEMP/tt"
+          "$RUNNER_TEMP/tt/Scripts/python.exe" -m pip install --quiet --no-deps --require-hashes --only-binary=:all: \
+            --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-ci-win.lock
+      - name: TEMPORARY probe (where does a Windows train stall?)
+        working-directory: engines/train-torch
+        timeout-minutes: 6
+        run: PYTHONPATH=. "$RUNNER_TEMP/tt/Scripts/python.exe" tests/probe_hang.py || true
+      - name: Pack tests
+        working-directory: engines/train-torch
+        run: PYTHONPATH=. "$RUNNER_TEMP/tt/Scripts/python.exe" -m pytest -q tests
+      - name: Conformance (engine/SPEC.md)
+        run: |
+          py="$RUNNER_TEMP/tt/Scripts/python.exe"
+          base="$RUNNER_TEMP/base"
+          (cd engines/train-torch && PYTHONPATH=. "$py" -c "from pathlib import Path; from tests.conftest import make_base; make_base(Path(r'$(cygpath -w "$base")'))")
+          export LIGAX_PACK=$("$py" -c "import json,sys; print(json.dumps([sys.argv[1], '-m', 'train_torch']))" "$(cygpath -w "$py")")
+          export LIGAX_PACK_BASE=$("$py" -c "import json,sys; print(json.dumps({'repo_id':'t/tiny','revision':'0'*40,'path':sys.argv[1],'params_b':0.001}))" "$(cygpath -w "$base")")
+          export LIGAX_PACK_ENV=$("$py" -c "import json,sys; print(json.dumps(['PYTHONPATH='+sys.argv[1]]))" "$(cygpath -w "$PWD/engines/train-torch")")
+          LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":4}' \
+          LIGAX_PACK_ALLOW_SELFTEST_FAILURE=1 \
+          go test ./engine/conformance -run TestPack -v -count=1 -timeout 25m
+
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: The Windows lock still carries torch's CUDA libraries
+        run: python engines/train-torch/package/check-win-lock.py
+      - name: Package (standalone Python, CUDA 13.2 torch, hash-locked wheels)
+        run: bash engines/train-torch/package/package-windows.sh "$RUNNER_TEMP/out"
+      - name: The pack as shipped, through the conformance suite (CPU; no GPU on the runner)
+        run: |
+          run="$RUNNER_TEMP/run"; mkdir -p "$run"
+          7z x -bso0 -o"$(cygpath -w "$run")" "$(cygpath -w "$RUNNER_TEMP/out")"/train-torch-*-windows-amd64-cuda13.zip
+          python -m venv "$RUNNER_TEMP/mk"
+          "$RUNNER_TEMP/mk/Scripts/python.exe" -m pip install --quiet --no-deps --require-hashes --only-binary=:all: \
+            --extra-index-url https://download.pytorch.org/whl/cpu -r engines/train-torch/requirements-ci-win.lock
+          base="$RUNNER_TEMP/base"
+          (cd engines/train-torch && PYTHONPATH=. "$RUNNER_TEMP/mk/Scripts/python.exe" -c "from pathlib import Path; from tests.conftest import make_base; make_base(Path(r'$(cygpath -w "$base")'))")
+          py=$(cygpath -w "$run/train-torch/python/python.exe")
+          mk="$RUNNER_TEMP/mk/Scripts/python.exe"
+          # The pack reports only an exception's name; import its libraries here so a missing DLL shows its traceback.
+          "$py" -I -c "import torch, datasets, peft, transformers, trl, bitsandbytes; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
+          export LIGAX_PACK=$("$mk" -c "import json,sys; print(json.dumps([sys.argv[1], '-I', '-m', 'train_torch']))" "$py")
+          export LIGAX_PACK_BASE=$("$mk" -c "import json,sys; print(json.dumps({'repo_id':'t/tiny','revision':'0'*40,'path':sys.argv[1],'params_b':0.001}))" "$(cygpath -w "$base")")
+          LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":4}' \
+          LIGAX_PACK_ALLOW_SELFTEST_FAILURE=1 \
+          go test ./engine/conformance -run TestPack -v -count=1 -timeout 25m
