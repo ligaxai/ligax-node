@@ -43,6 +43,10 @@ jobs:
           python -m venv "$RUNNER_TEMP/tt"
           "$RUNNER_TEMP/tt/Scripts/python.exe" -m pip install --quiet --no-deps --require-hashes --only-binary=:all: \
             --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-ci-win.lock
+      - name: TEMPORARY probe (where does a Windows train stall?)
+        working-directory: engines/train-torch
+        timeout-minutes: 6
+        run: PYTHONPATH=. "$RUNNER_TEMP/tt/Scripts/python.exe" tests/probe_hang.py || true
       - name: Pack tests
         working-directory: engines/train-torch
         run: PYTHONPATH=. "$RUNNER_TEMP/tt/Scripts/python.exe" -m pytest -q tests
@@ -71,6 +75,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: The Windows lock still carries torch's CUDA libraries
+        run: python engines/train-torch/package/check-win-lock.py
       - name: Package (standalone Python, CUDA 13.2 torch, hash-locked wheels)
         run: bash engines/train-torch/package/package-windows.sh "$RUNNER_TEMP/out"
       - name: The pack as shipped, through the conformance suite (CPU; no GPU on the runner)
