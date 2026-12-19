@@ -323,3 +323,24 @@ def test_a_selftest_without_a_gpu_fails_honestly(base: Path) -> None:
     )
     end = final(events)
     assert rc != 0 and end["code"] == "selftest_failed" and end["reason"] == "no_gpu"
+
+
+def test_a_gpu_that_only_emulates_bf16_trains_in_fp32(monkeypatch):
+    # Turing (RTX 20, GTX 16, T4) emulates bf16; TRL's chunked loss then needs a bf16 product into fp32 that only
+    # compute capability 8.0 and up can do. Only native bf16 counts.
+    import torch
+
+    from train_torch.train import _dtype
+
+    asked: list[dict] = []
+
+    def supported(**kw):
+        asked.append(kw)
+        return kw.get("including_emulation", True)  # what a Turing GPU answers
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", supported)
+    assert _dtype(True) == torch.float32
+    assert asked == [{"including_emulation": False}]
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda **kw: True)  # Ampere and later
+    assert _dtype(True) == torch.bfloat16
+    assert _dtype(False) == torch.float32
