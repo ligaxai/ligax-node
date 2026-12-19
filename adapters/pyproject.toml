@@ -1,0 +1,10 @@
+[project]
+name = "ligax-adapters"
+version = "0.1.0"
+description = "LigaX's LoRA adapter converter: mlx-lora, peft-safetensors and gguf-lora, proved by answers (R6a.4)"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"

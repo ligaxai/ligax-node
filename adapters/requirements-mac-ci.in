@@ -1,0 +1,8 @@
+# For the one test that runs MLX and PEFT side by side on a Mac (train-mlx.yml, job mlx-vs-peft): train-mlx's pins,
+# the converter's, and pytest. CI only:
+#   MACOSX_DEPLOYMENT_TARGET=15.0 uv pip compile requirements-mac-ci.in --generate-hashes --python-version 3.12 \
+#     --python-platform aarch64-apple-darwin -o requirements-mac-ci.lock
+-r ../engines/train-mlx/requirements.in
+torch==2.16.0
+peft==0.22.0
+pytest==9.0.2

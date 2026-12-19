@@ -29,3 +29,13 @@ go test ./engine/conformance -run TestPack -v
 ```
 
 On a GPU machine, run the same suite against the image (without `LIGAX_PACK_ALLOW_SELFTEST_FAILURE`).
+
+## Windows (R6a.2)
+
+The same pack runs natively on Windows 11 with an NVIDIA card: no WSL2, nothing installed by the person.
+`package/package-windows.sh OUT` (Git Bash on Windows) builds `train-torch-<version>-windows-amd64-cuda13.zip`: a
+standalone Python ([`PINNED`](PINNED)), every dependency from `requirements-win-amd64.lock` by hash (torch's CUDA 13.2
+build: NVIDIA driver R580 or later), train_torch, and `pack.json`, whose command is
+`python\python.exe -I -m train_torch`. There is no SIGTERM on Windows: a stop is the stop line or standard input
+ending, and the program's Job Object ends Python with the pack. CI (`train-torch-windows.yml`) runs the tests and the
+conformance suite on Windows, then the packaged pack through the suite on the CPU; the GPU pass is M10.
