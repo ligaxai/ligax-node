@@ -327,7 +327,7 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
         # Tests only: a CI Mac in a VM may have no usable GPU. The program never sets this (SafeEnv), and the
         # self-test stays strict, so a customer's Mac without Metal is never offered training.
         if os.environ.get("TRAIN_MLX_ALLOW_CPU") != "1":
-            raise PackError("unsupported_method", "this trainer needs a Mac with Apple silicon")
+            raise PackError("no_gpu", "no Apple silicon GPU is usable (MLX needs Apple silicon and macOS 15 or later)")
         mx.set_default_device(mx.cpu)
     cap = _Cap(r.memory_cap_bytes)
     s = r.settings

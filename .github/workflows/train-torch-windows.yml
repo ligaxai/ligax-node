@@ -75,7 +75,7 @@ jobs:
         run: python engines/train-torch/package/check-win-lock.py
       - name: Package (standalone Python, CUDA 13.2 torch, hash-locked wheels)
         run: bash engines/train-torch/package/package-windows.sh "$RUNNER_TEMP/out"
-      - name: The pack as shipped, through the conformance suite (CPU; no GPU on the runner)
+      - name: The pack as shipped, through the conformance suite (no GPU on the runner, so train must end no_gpu)
         run: |
           run="$RUNNER_TEMP/run"; mkdir -p "$run"
           7z x -bso0 -o"$(cygpath -w "$run")" "$(cygpath -w "$RUNNER_TEMP/out")"/train-torch-*-windows-amd64-cuda13.zip
@@ -91,5 +91,5 @@ jobs:
           export LIGAX_PACK=$("$mk" -c "import json,sys; print(json.dumps([sys.argv[1], '-I', '-m', 'train_torch']))" "$py")
           export LIGAX_PACK_BASE=$("$mk" -c "import json,sys; print(json.dumps({'repo_id':'t/tiny','revision':'0'*40,'path':sys.argv[1],'params_b':0.001}))" "$(cygpath -w "$base")")
           LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":4}' \
-          LIGAX_PACK_ALLOW_SELFTEST_FAILURE=1 \
+          LIGAX_PACK_EXPECT_NO_GPU=1 \
           go test ./engine/conformance -run TestPack -v -count=1 -timeout 25m

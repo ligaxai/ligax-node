@@ -258,6 +258,24 @@ def test_the_learning_rate_reported_is_the_one_each_step_used(base: Path, tmp_pa
     assert rates == pytest.approx([0.01, 0.0075, 0.005, 0.0025])
 
 
+def test_a_train_without_metal_is_refused_as_no_gpu(
+    base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same code train-torch's CUDA pack ends with on a machine without its GPU (SPEC no_gpu)."""
+    import mlx.core as mx
+
+    from train_mlx.protocol import PackError, Stop
+    from train_mlx.request import train_request
+    from train_mlx.train import Hooks, run
+
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    monkeypatch.delenv("TRAIN_MLX_ALLOW_CPU", raising=False)
+    with pytest.raises(PackError) as e:
+        run(train_request(req(base, tmp_path)), Hooks(emit=lambda *_a, **_f: None, stop=Stop()))
+    assert e.value.code == "no_gpu"
+    assert not (tmp_path / "out").exists() or not any((tmp_path / "out").iterdir())
+
+
 def test_an_eval_a_stop_cut_short_runs_first_on_resume(base: Path, tmp_path: Path) -> None:
     from train_mlx.protocol import PackError, Stop
     from train_mlx.request import train_request
