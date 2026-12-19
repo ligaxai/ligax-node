@@ -43,10 +43,6 @@ jobs:
           python -m venv "$RUNNER_TEMP/tt"
           "$RUNNER_TEMP/tt/Scripts/python.exe" -m pip install --quiet --no-deps --require-hashes --only-binary=:all: \
             --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-ci-win.lock
-      - name: TEMPORARY probe (where does a Windows train stall?)
-        working-directory: engines/train-torch
-        timeout-minutes: 6
-        run: PYTHONPATH=. "$RUNNER_TEMP/tt/Scripts/python.exe" tests/probe_hang.py || true
       - name: Pack tests
         working-directory: engines/train-torch
         run: PYTHONPATH=. "$RUNNER_TEMP/tt/Scripts/python.exe" -m pytest -q tests
@@ -92,6 +88,7 @@ jobs:
           mk="$RUNNER_TEMP/mk/Scripts/python.exe"
           # The pack reports only an exception's name; import its libraries here so a missing DLL shows its traceback.
           "$py" -I -c "import torch, datasets, peft, transformers, trl, bitsandbytes; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
+          (cd engines/train-torch && PYTHONPATH=. timeout 300 "$mk" tests/probe_hang.py "$py" || true)  # TEMPORARY
           export LIGAX_PACK=$("$mk" -c "import json,sys; print(json.dumps([sys.argv[1], '-I', '-m', 'train_torch']))" "$py")
           export LIGAX_PACK_BASE=$("$mk" -c "import json,sys; print(json.dumps({'repo_id':'t/tiny','revision':'0'*40,'path':sys.argv[1],'params_b':0.001}))" "$(cygpath -w "$base")")
           LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":4}' \
