@@ -293,7 +293,18 @@ func (c *checker) selftest(ctx context.Context, d engine.Describe) {
 			c.fail("selftest", "the self-test failed (%s); set AllowSelftestFailure only on a machine that cannot pass", f.final.Reason)
 			return
 		}
+		// With no GPU, the self-test must say so by name: the program stops placing work on a machine whose self-test
+		// failed, and a reason like low_disk would send the operator looking in the wrong place.
+		if c.o.ExpectNoGPU && f.final.Reason != "no_gpu" && f.final.Reason != "driver_too_old" {
+			c.fail("selftest", "a GPU build with no GPU to use must fail its self-test with no_gpu or driver_too_old, got %s", f.final.Reason)
+			return
+		}
 		c.pass("selftest (failed honestly: " + f.final.Reason + ")")
+		return
+	}
+	if c.o.ExpectNoGPU {
+		// A self-test that passes with no GPU would let the program place training here that can only fail.
+		c.fail("selftest", "a GPU build with no GPU to use must fail its self-test with no_gpu, not pass")
 		return
 	}
 	var res engine.SelftestResult

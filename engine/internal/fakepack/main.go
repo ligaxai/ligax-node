@@ -110,7 +110,7 @@ func train(req map[string]any, stop chan struct{}) {
 			os.Exit(1)
 		}
 	}
-	if fault == "no_gpu" {
+	if fault == "no_gpu" || fault == "no_gpu_train_only" { // _train_only: the self-test wrongly passed
 		emit(map[string]any{"t": "error", "code": "no_gpu", "message": "built for NVIDIA GPUs; none here"})
 		os.Exit(1)
 	}

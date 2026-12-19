@@ -268,6 +268,9 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 	case end.Code == "bad_request":
 		m.fail(a, codeDataInvalid, short(end.Message))
 	case end.Code == engine.CodeNoGPU:
+		// Wedge treats worker_unavailable as final today: the job fails rather than moving to another machine. The
+		// self-test should have kept the job off this machine; one that loses its GPU after passing is the gap,
+		// and re-placing on worker_unavailable (with this machine refused) is Wedge's follow-up, not the node's.
 		m.fail(a, codeWorkerUnavailable, "This machine has no GPU the trainer can use.")
 	case end.Code == "base_missing":
 		m.fail(a, codeBaseUnavailable, "The base model's files were not complete.")

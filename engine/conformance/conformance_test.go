@@ -96,10 +96,18 @@ func TestBrokenPacksAreCaught(t *testing.T) {
 // A GPU build on a machine with no GPU passes only by ending train with no_gpu, by name: not by training (it would
 // not be the build it says), and not by dying (a crash is what this check exists to catch).
 func TestAGPUBuildWithNoGPUMustSaySo(t *testing.T) {
+	// check names the finding that must catch a bad case: a self-test that passes, or fails for another reason, is
+	// caught there; a train that trains or dies is caught by "train without a GPU".
 	cases := []struct {
-		fault string
-		ok    bool
-	}{{"no_gpu", true}, {"", false}, {"no_final", false}}
+		fault, check string
+		ok           bool
+	}{
+		{"no_gpu", "", true},
+		{"", "selftest", false},
+		{"no_gpu_train_only", "selftest", false},
+		{"always_fails", "selftest", false},
+		{"no_final", "train without a GPU", false},
+	}
 	for _, c := range cases {
 		t.Run("fault="+c.fault, func(t *testing.T) {
 			o := fake(t, "train", c.fault)
@@ -109,7 +117,7 @@ func TestAGPUBuildWithNoGPUMustSaySo(t *testing.T) {
 			if c.ok && len(failed) > 0 {
 				t.Fatalf("failed: %+v", failed)
 			}
-			if !c.ok && !slices.ContainsFunc(failed, func(f Finding) bool { return strings.HasPrefix(f.Check, "train without a GPU") }) {
+			if !c.ok && !slices.ContainsFunc(failed, func(f Finding) bool { return strings.HasPrefix(f.Check, c.check) }) {
 				t.Fatalf("not caught: %+v", r)
 			}
 		})
