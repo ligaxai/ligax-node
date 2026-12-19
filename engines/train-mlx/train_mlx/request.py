@@ -136,9 +136,11 @@ def train_request(req: dict[str, Any]) -> TrainRequest:
         resume_from = _dir(resume, "resume_from")
         # A checkpoint holds pickled optimizer state. Only one this trainer wrote for this run, in this run's
         # folder on this machine, is ever loaded (R1.10): never a path from elsewhere.
-        if os.path.commonpath([resume_from, out]) != out or not os.path.isfile(
-            os.path.join(resume_from, "trainer_state.json")
-        ):
+        try:
+            inside = os.path.commonpath([resume_from, out]) == out
+        except ValueError:  # Windows: paths on two drives have no common path, so it is not inside
+            inside = False
+        if not inside or not os.path.isfile(os.path.join(resume_from, "trainer_state.json")):
             raise PackError("bad_request", "resume_from is not a checkpoint of this run")
     cap = req.get("memory_cap_bytes")
     if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0):

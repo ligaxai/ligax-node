@@ -97,6 +97,30 @@ def take_stdout() -> TextIO:
     return real
 
 
+def take_stdin() -> TextIO:
+    """Keep standard input for the request and the stop line, and point the process's own at the null device.
+
+    On Windows, a read waiting on a pipe holds that pipe: anything else that touches it waits until the read ends.
+    The stop watch keeps a read waiting for the whole run, and a DLL's C runtime looks at the standard handles as it
+    loads, so `import torch` (numpy's DLL) would hang until the stop line came. So the pipe lives on a private
+    descriptor that nothing else knows, and fd 0 and the Windows standard input handle become the null device.
+    Elsewhere it changes nothing a pack does and keeps libraries from reading the program's input."""
+    try:
+        private = os.dup(sys.stdin.fileno())
+    except (OSError, ValueError, AttributeError):
+        return sys.stdin  # no standard input at all: read_request says so
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        ctypes.windll.kernel32.SetStdHandle(-10, msvcrt.get_osfhandle(0))  # STD_INPUT_HANDLE
+    sys.stdin = os.fdopen(0, "r", encoding="utf-8", closefd=False)
+    return os.fdopen(private, "r", encoding="utf-8")
+
+
 def read_request(stdin: TextIO) -> dict[str, Any]:
     line = stdin.readline()
     if not line:

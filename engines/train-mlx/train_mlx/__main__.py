@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import sys
 
-from train_mlx.protocol import PackError, Stop, Wire, read_request, take_stdout
+from train_mlx.protocol import PackError, Stop, Wire, read_request, take_stdin, take_stdout
 
 
 def main(argv: list[str]) -> int:
     wire = Wire(take_stdout())  # first: nothing a library prints may reach the event stream
     verb = argv[1] if len(argv) > 1 else ""
     try:
-        req = read_request(sys.stdin)
+        stdin = take_stdin()  # before any library is imported: see take_stdin
+        req = read_request(stdin)
         stop = Stop()
-        stop.watch(sys.stdin)
+        stop.watch(stdin)
         if verb == "describe":
             from train_mlx import NAME, VERSION
             from train_mlx.request import METHODS
