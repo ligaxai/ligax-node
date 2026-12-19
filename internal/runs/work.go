@@ -24,14 +24,15 @@ import (
 
 // Wedge's error codes a failed run is reported with (it shows only these).
 const (
-	codeBaseUnavailable = "base_model_unavailable"
-	codeDataUnreadable  = "dataset_unreadable"
-	codeDataInvalid     = "dataset_invalid"
-	codeOOM             = "out_of_memory"
-	codeTrainingFailed  = "training_failed"
-	codeUploadFailed    = "upload_failed"
-	codeBadUpload       = "bad_upload"
-	codeRunaway         = "runaway"
+	codeBaseUnavailable   = "base_model_unavailable"
+	codeWorkerUnavailable = "worker_unavailable"
+	codeDataUnreadable    = "dataset_unreadable"
+	codeDataInvalid       = "dataset_invalid"
+	codeOOM               = "out_of_memory"
+	codeTrainingFailed    = "training_failed"
+	codeUploadFailed      = "upload_failed"
+	codeBadUpload         = "bad_upload"
+	codeRunaway           = "runaway"
 )
 
 // plainName is a file name with no folder in it: the only kind an adapter may hold. Weights and their
@@ -266,6 +267,11 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		m.fail(a, codeOOM, "The trainer needed more memory than this machine had free.")
 	case end.Code == "bad_request":
 		m.fail(a, codeDataInvalid, short(end.Message))
+	case end.Code == engine.CodeNoGPU:
+		// Wedge treats worker_unavailable as final today: the job fails rather than moving to another machine. The
+		// self-test should have kept the job off this machine; one that loses its GPU after passing is the gap,
+		// and re-placing on worker_unavailable (with this machine refused) is Wedge's follow-up, not the node's.
+		m.fail(a, codeWorkerUnavailable, "This machine has no GPU the trainer can use.")
 	case end.Code == "base_missing":
 		m.fail(a, codeBaseUnavailable, "The base model's files were not complete.")
 	default:

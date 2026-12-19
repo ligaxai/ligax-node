@@ -60,6 +60,11 @@ def _device(r: TrainRequest) -> tuple[bool, Any]:
     import torch
 
     cuda = torch.cuda.is_available()
+    if not cuda and torch.version.cuda:
+        # A build made for NVIDIA GPUs on a machine with none it can use (no GPU, no driver). Such a build does not
+        # fall back to the CPU safely: its first forward pass asks CUDA whether a graph is being captured and dies
+        # natively on Windows. Ended here by name instead; Wedge places training only where the self-test passed.
+        raise PackError("no_gpu", "this trainer is built for NVIDIA GPUs and this machine has none it can use")
     if r.method == "qlora" and not cuda:
         raise PackError("unsupported_method", "qlora needs an NVIDIA GPU")
     if cuda and r.memory_cap_bytes:
@@ -114,7 +119,7 @@ def train(r: TrainRequest, hooks: Hooks) -> Trained:
     from transformers import AutoModelForCausalLM, AutoTokenizer, EarlyStoppingCallback, TrainerCallback
     from trl import SFTConfig, SFTTrainer
 
-    cuda, dtype = _device(r)
+    cuda, dtype = _device(r)  # before anything touches the GPU
     s = r.settings
     # Safetensors only, nothing from the network, no code from the model folder (R5.4).
     common = {"local_files_only": True, "trust_remote_code": False}
