@@ -299,7 +299,8 @@ func run() error {
 			}
 			return l
 		},
-		Paused: store.Paused,
+		Paused:    store.Paused,
+		KeepAwake: host.KeepAwake,
 	}
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
 		PolicyPath: policy.Path(), Runs: mgr}

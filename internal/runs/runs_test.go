@@ -391,6 +391,26 @@ func TestARunGoesFromItsOrderToAStoredAdapterAndLeavesNoFiles(t *testing.T) {
 	}
 }
 
+func TestTheMachineIsKeptAwakeForTheWholeRunAndNoLonger(t *testing.T) {
+	r := newRig(t, "ok")
+	var mu sync.Mutex
+	held, took := 0, 0
+	r.m.KeepAwake = func(string) (func(), error) {
+		mu.Lock()
+		held, took = held+1, took+1
+		mu.Unlock()
+		return func() { mu.Lock(); held--; mu.Unlock() }, nil
+	}
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "done", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunDone })
+	r.m.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if took != 1 || held != 0 {
+		t.Fatalf("taken %d, still held %d", took, held)
+	}
+}
+
 func TestDataWhoseHashIsWrongFailsTheRunBeforeAnyTrainer(t *testing.T) {
 	r := newRig(t, "ok")
 	r.order.Links.Dataset.SHA256 = strings.Repeat("0", 64)

@@ -10,7 +10,9 @@ LigaX's LoRA and QLoRA trainer for `ligax-node`: TRL + PEFT on PyTorch (D15), sp
 - **Stop and resume (R1.10):** a stop saves and reports a checkpoint of the last finished step, without waiting for the
   running one (nothing before the run's first new step). `resume_from` must
   be a checkpoint inside the run's own output folder: a checkpoint holds pickled optimizer state, so nothing else is
-  ever loaded.
+  ever loaded. A stopped and resumed run trains like one never stopped: a held-out pass the stop skipped (to save in
+  time) is owed, and the resumed run does it before its next step; early stopping's patience count is kept in the
+  checkpoint and restored.
 - **Privacy:** standard output carries events only; no request text reaches standard error or an error message.
 - **Versions and advisories:** [`PINNED`](PINNED).
 
