@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -92,6 +93,29 @@ func TestBrokenPacksAreCaught(t *testing.T) {
 	}
 }
 
+// A GPU build on a machine with no GPU passes only by ending train with no_gpu, by name: not by training (it would
+// not be the build it says), and not by dying (a crash is what this check exists to catch).
+func TestAGPUBuildWithNoGPUMustSaySo(t *testing.T) {
+	cases := []struct {
+		fault string
+		ok    bool
+	}{{"no_gpu", true}, {"", false}, {"no_final", false}}
+	for _, c := range cases {
+		t.Run("fault="+c.fault, func(t *testing.T) {
+			o := fake(t, "train", c.fault)
+			o.ExpectNoGPU = true
+			r := Verify(context.Background(), o)
+			failed := r.Failed()
+			if c.ok && len(failed) > 0 {
+				t.Fatalf("failed: %+v", failed)
+			}
+			if !c.ok && !slices.ContainsFunc(failed, func(f Finding) bool { return strings.HasPrefix(f.Check, "train without a GPU") }) {
+				t.Fatalf("not caught: %+v", r)
+			}
+		})
+	}
+}
+
 // TestPack checks a real pack. See the package comment.
 func TestPack(t *testing.T) {
 	cmdJSON, baseJSON := os.Getenv("LIGAX_PACK"), os.Getenv("LIGAX_PACK_BASE")
@@ -107,6 +131,10 @@ func TestPack(t *testing.T) {
 	}
 	// On a runner with no GPU a trainer's self-test fails honestly (no_gpu); say so, never by default.
 	o.AllowSelftestFailure = os.Getenv("LIGAX_PACK_ALLOW_SELFTEST_FAILURE") == "1"
+	// A GPU build of a trainer on a runner with no GPU: train must end no_gpu by name (see Options.ExpectNoGPU).
+	if os.Getenv("LIGAX_PACK_EXPECT_NO_GPU") == "1" {
+		o.ExpectNoGPU, o.AllowSelftestFailure = true, true
+	}
 	if s := os.Getenv("LIGAX_PACK_SETTINGS"); s != "" {
 		_ = json.Unmarshal([]byte(s), &o.Settings)
 	}

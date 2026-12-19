@@ -92,6 +92,9 @@ func fakeTrainer() {
 	case "oom":
 		emit(map[string]any{"t": "error", "code": "out_of_memory", "message": "too big"})
 		os.Exit(1)
+	case "no_gpu":
+		emit(map[string]any{"t": "error", "code": "no_gpu", "message": "built for NVIDIA GPUs"})
+		os.Exit(1)
 	case "wait":
 		if first == 1 {
 			emit(map[string]any{"t": "progress", "state": "training", "progress": 30, "step": 1, "total_steps": 3})
@@ -533,6 +536,15 @@ func TestOutOfMemoryIsReportedSoWedgeTriesAnotherMachine(t *testing.T) {
 	r.m.Start(context.Background(), "o-1", r.order)
 	until(t, r.m, "failed", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunFailed })
 	if l, _ := r.w.last("j-1"); l.Code != codeOOM {
+		t.Fatalf("%+v", l)
+	}
+}
+
+func TestATrainerWithNoGPUToUseIsReportedAsTheMachineNotTakingIt(t *testing.T) {
+	r := newRig(t, "no_gpu")
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "failed", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunFailed })
+	if l, _ := r.w.last("j-1"); l.Code != codeWorkerUnavailable {
 		t.Fatalf("%+v", l)
 	}
 }

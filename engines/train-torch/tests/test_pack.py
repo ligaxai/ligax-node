@@ -169,6 +169,28 @@ def test_a_stop_saves_a_checkpoint_and_the_run_resumes_past_it(base: Path, tmp_p
     assert steps and steps[0] > ck[0]["step"]
 
 
+def test_a_gpu_build_with_no_gpu_to_use_says_so_before_touching_cuda(
+    base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The shipped CUDA build on a machine with no NVIDIA driver died natively at its first forward pass (Windows CI).
+    # It must end with no_gpu by name instead, before the base model is even loaded.
+    import torch
+
+    from train_torch import train
+    from train_torch.protocol import PackError
+    from train_torch.request import train_request
+
+    monkeypatch.setattr(torch.version, "cuda", "13.2")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    r = req(base, tmp_path)
+    r.pop("from_the_future")
+    events: list[dict] = []
+    with pytest.raises(PackError) as e:
+        train.run(train_request(r), train.Hooks(emit=lambda t, **f: events.append({"t": t, **f})))
+    assert e.value.code == "no_gpu"
+    assert [x.get("progress") for x in events if x["t"] == "progress"] == [0], events
+
+
 def test_a_held_out_set_gives_an_eval_loss(base: Path, tmp_path: Path) -> None:
     held = chats(tmp_path / "held.jsonl", 4)
     events, _, log = pack("train", req(base, tmp_path, held_out_path=str(held)))

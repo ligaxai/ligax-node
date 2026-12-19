@@ -79,6 +79,9 @@ func main() {
 			size = 70 // a size it never tried
 		}
 		switch {
+		case fault == "no_gpu": // a GPU build on a machine with none
+			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "no_gpu", "detail": "no NVIDIA GPU is visible"})
+			os.Exit(1)
 		case fault == "always_fails":
 			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "other", "detail": "no reason"})
 			os.Exit(1)
@@ -106,6 +109,10 @@ func train(req map[string]any, stop chan struct{}) {
 			}
 			os.Exit(1)
 		}
+	}
+	if fault == "no_gpu" {
+		emit(map[string]any{"t": "error", "code": "no_gpu", "message": "built for NVIDIA GPUs; none here"})
+		os.Exit(1)
 	}
 	if fault == "leaks_prompt" || fault == "leaks_early" {
 		b, _ := os.ReadFile(req["dataset_path"].(string))

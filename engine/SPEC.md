@@ -142,5 +142,6 @@ Converting between them is a separate, tested step (lane 2 R6a.4); a pack only n
 
 ## Error codes
 
-`bad_request`, `base_missing`, `unsupported_method`, `out_of_memory`, `stopped`, `selftest_failed`, `failed`,
-and `crashed` (set by the program, never by a pack).
+`bad_request`, `base_missing`, `unsupported_method`, `out_of_memory`, `stopped`, `selftest_failed`, `no_gpu`,
+`failed`, and `crashed` (set by the program, never by a pack). `no_gpu` ends a `train` or `serve` of a pack built for
+a GPU this machine does not have, or cannot use (no driver): by name, before anything touches the GPU, never a crash.
