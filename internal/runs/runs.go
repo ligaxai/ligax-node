@@ -57,6 +57,9 @@ type Manager struct {
 	Limits func() *protocol.Limits
 	Paused func() bool
 	Sleep  func(ctx context.Context, d time.Duration) error
+	// KeepAwake keeps the machine from sleeping for lack of anyone at it while a run is carried out (host.KeepAwake).
+	// Nil: not kept awake.
+	KeepAwake func(why string) (release func(), err error)
 
 	mu     sync.Mutex
 	cur    *active
@@ -382,6 +385,15 @@ func (m *Manager) launch(parent context.Context, rec record, resumed bool) {
 	go func() {
 		defer close(a.doneCh)
 		defer cancel()
+		if m.KeepAwake != nil {
+			// From the first download to the last report: a desktop set to sleep after some quiet minutes would
+			// otherwise sleep in the middle of the run, which counts as no one at the machine.
+			release, err := m.KeepAwake("LigaX is training a model on this machine")
+			if err != nil {
+				m.Log.Warn("the machine may sleep during the run; it goes on when it wakes", "error", err.Error())
+			}
+			defer release()
+		}
 		m.work(ctx, parent, a)
 		m.mu.Lock()
 		if m.cur == a {

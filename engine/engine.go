@@ -41,6 +41,7 @@ const (
 	CodeStopped  = "stopped"
 	CodeCrashed  = "crashed"
 	CodeBadInput = "bad_request"
+	CodeNoGPU    = "no_gpu"
 )
 
 // AdapterFormats are the names a pack may use.
@@ -49,7 +50,7 @@ var AdapterFormats = map[string]bool{FormatPEFT: true, FormatMLX: true, FormatGG
 // ErrorCodes a pack may end with. CodeCrashed is the program's own.
 var ErrorCodes = map[string]bool{
 	"bad_request": true, "base_missing": true, "unsupported_method": true, "out_of_memory": true,
-	"stopped": true, "selftest_failed": true, "failed": true,
+	"stopped": true, "selftest_failed": true, "no_gpu": true, "failed": true,
 }
 
 // SelftestReasons are the fixed reasons a failed self-test may give (Wedge shows a help page for each).

@@ -92,6 +92,9 @@ func fakeTrainer() {
 	case "oom":
 		emit(map[string]any{"t": "error", "code": "out_of_memory", "message": "too big"})
 		os.Exit(1)
+	case "no_gpu":
+		emit(map[string]any{"t": "error", "code": "no_gpu", "message": "built for NVIDIA GPUs"})
+		os.Exit(1)
 	case "wait":
 		if first == 1 {
 			emit(map[string]any{"t": "progress", "state": "training", "progress": 30, "step": 1, "total_steps": 3})
@@ -388,6 +391,26 @@ func TestARunGoesFromItsOrderToAStoredAdapterAndLeavesNoFiles(t *testing.T) {
 	}
 }
 
+func TestTheMachineIsKeptAwakeForTheWholeRunAndNoLonger(t *testing.T) {
+	r := newRig(t, "ok")
+	var mu sync.Mutex
+	held, took := 0, 0
+	r.m.KeepAwake = func(string) (func(), error) {
+		mu.Lock()
+		held, took = held+1, took+1
+		mu.Unlock()
+		return func() { mu.Lock(); held--; mu.Unlock() }, nil
+	}
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "done", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunDone })
+	r.m.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if took != 1 || held != 0 {
+		t.Fatalf("taken %d, still held %d", took, held)
+	}
+}
+
 func TestDataWhoseHashIsWrongFailsTheRunBeforeAnyTrainer(t *testing.T) {
 	r := newRig(t, "ok")
 	r.order.Links.Dataset.SHA256 = strings.Repeat("0", 64)
@@ -533,6 +556,15 @@ func TestOutOfMemoryIsReportedSoWedgeTriesAnotherMachine(t *testing.T) {
 	r.m.Start(context.Background(), "o-1", r.order)
 	until(t, r.m, "failed", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunFailed })
 	if l, _ := r.w.last("j-1"); l.Code != codeOOM {
+		t.Fatalf("%+v", l)
+	}
+}
+
+func TestATrainerWithNoGPUToUseIsReportedAsTheMachineNotTakingIt(t *testing.T) {
+	r := newRig(t, "no_gpu")
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "failed", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunFailed })
+	if l, _ := r.w.last("j-1"); l.Code != codeWorkerUnavailable {
 		t.Fatalf("%+v", l)
 	}
 }

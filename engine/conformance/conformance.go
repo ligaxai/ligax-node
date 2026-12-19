@@ -53,6 +53,9 @@ type Options struct {
 	// AllowSelftestFailure passes an honest failed self-test (a machine with no GPU). Off by
 	// default: a pack that always says "failed" must not pass.
 	AllowSelftestFailure bool
+	// ExpectNoGPU checks a GPU build of a trainer on a machine with no GPU (a CI runner): train must end with no_gpu
+	// by name, never crash; stop and resume are skipped, since nothing trains. Implies AllowSelftestFailure.
+	ExpectNoGPU bool
 	// WorkDir holds datasets and outputs. Default a new temporary folder.
 	WorkDir string
 }
@@ -115,6 +118,9 @@ func Verify(ctx context.Context, o Options) Report {
 	if o.MemoryCap == 0 {
 		o.MemoryCap = 8 << 30
 	}
+	if o.ExpectNoGPU {
+		o.AllowSelftestFailure = true
+	}
 	if o.WorkDir == "" {
 		o.WorkDir, _ = os.MkdirTemp("", "ligax-conformance-")
 	}
@@ -130,6 +136,12 @@ func Verify(ctx context.Context, o Options) Report {
 	switch d.Kind {
 	case engine.KindTrain:
 		dataset := c.dataset()
+		if o.ExpectNoGPU {
+			c.trainNoGPU(ctx, dataset)
+			c.unknownSetting(ctx, dataset)
+			c.pass("stop and resume: skipped, no GPU (expected)")
+			break
+		}
 		c.train(ctx, d, dataset)
 		c.unknownSetting(ctx, dataset)
 		c.stopAndResume(ctx, d, dataset)
@@ -281,7 +293,18 @@ func (c *checker) selftest(ctx context.Context, d engine.Describe) {
 			c.fail("selftest", "the self-test failed (%s); set AllowSelftestFailure only on a machine that cannot pass", f.final.Reason)
 			return
 		}
+		// With no GPU, the self-test must say so by name: the program stops placing work on a machine whose self-test
+		// failed, and a reason like low_disk would send the operator looking in the wrong place.
+		if c.o.ExpectNoGPU && f.final.Reason != "no_gpu" && f.final.Reason != "driver_too_old" {
+			c.fail("selftest", "a GPU build with no GPU to use must fail its self-test with no_gpu or driver_too_old, got %s", f.final.Reason)
+			return
+		}
 		c.pass("selftest (failed honestly: " + f.final.Reason + ")")
+		return
+	}
+	if c.o.ExpectNoGPU {
+		// A self-test that passes with no GPU would let the program place training here that can only fail.
+		c.fail("selftest", "a GPU build with no GPU to use must fail its self-test with no_gpu, not pass")
 		return
 	}
 	var res engine.SelftestResult
@@ -380,6 +403,23 @@ func (c *checker) train(ctx context.Context, d engine.Describe, dataset string) 
 		return
 	}
 	c.pass("train")
+}
+
+// trainNoGPU: with no GPU to use, a GPU build's train ends with no_gpu, keeping every rule on the way.
+func (c *checker) trainNoGPU(ctx context.Context, dataset string) {
+	f, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-train"), nil, nil), nil)
+	if err != nil {
+		c.fail("train without a GPU", "could not start: %v", err)
+		return
+	}
+	if !c.rules("train without a GPU", f) {
+		return
+	}
+	if f.final.T != engine.EvError || f.final.Code != engine.CodeNoGPU {
+		c.fail("train without a GPU", "must end with error no_gpu, got %s %s: %s", f.final.T, f.final.Code, f.final.Message)
+		return
+	}
+	c.pass("train without a GPU")
 }
 
 func (c *checker) unknownSetting(ctx context.Context, dataset string) {
