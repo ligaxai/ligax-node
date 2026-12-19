@@ -15,7 +15,7 @@ func TestARefusedInhibitorIsReportedNotTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	if _, err := hold("test"); err == nil || !strings.Contains(err.Error(), "Access denied") {
+	if _, err := hold("test"); err == nil || !strings.Contains(err.Error(), "Access denied") || !strings.Contains(err.Error(), "system-wide") {
 		t.Fatalf("err = %v", err)
 	}
 }

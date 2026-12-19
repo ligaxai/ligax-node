@@ -44,7 +44,14 @@ func hold(why string) (func(), error) {
 	// systemd-inhibit that logind refuses (no system bus, polkit says no) exits at once: that is a hold not taken.
 	select {
 	case <-done:
-		return nil, fmt.Errorf("systemd-inhibit: %s", strings.TrimSpace(stderr.String()))
+		msg := strings.TrimSpace(stderr.String())
+		if strings.Contains(msg, "Access denied") {
+			// polkit gives a sleep block to a local desktop session or root, not to a program installed for one
+			// user (a user service is in no session): say what would let it, not only that it failed.
+			return nil, fmt.Errorf("systemd-inhibit: %s: a program installed for one user cannot keep this machine "+
+				"awake; install it system-wide (sudo) for that", msg)
+		}
+		return nil, fmt.Errorf("systemd-inhibit: %s", msg)
 	case <-time.After(inhibitSettle):
 	}
 	return func() {

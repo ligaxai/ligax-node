@@ -29,6 +29,8 @@ go test ./engine/conformance -run TestPack -v
 ```
 
 On a GPU machine, run the same suite against the image (without `LIGAX_PACK_ALLOW_SELFTEST_FAILURE`).
+Running from source on a GPU also needs a C compiler and Python's headers (`gcc` and `python3.12-dev` on Debian or
+Ubuntu): Triton compiles a small launcher the first time it touches the GPU. The image installs both.
 
 ## Windows (R6a.2)
 
