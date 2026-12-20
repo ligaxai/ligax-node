@@ -125,3 +125,38 @@ func TestAMacServingPackBindsNothing(t *testing.T) {
 		t.Errorf("the client got %q through the passed socket", g)
 	}
 }
+
+// A pack sits inside the program's state folder, which is closed to it, and may still find its own folder:
+// a launcher script's `cd "$(dirname "$0")"` (train-mlx's) looks up every folder above. Found live on dev, where
+// the train-mlx self-test ended at once; the folders above may be looked up, never listed.
+func TestAMacPackFindsItsOwnFolderInsideTheClosedState(t *testing.T) {
+	packs := stateWithPacks(t)
+	state := filepath.Dir(packs)
+	dir := filepath.Join(packs, "abc123", "train-x")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "train-x")
+	body := "#!/bin/sh\nhere=$(cd \"$(dirname \"$0\")\" && pwd) && echo cd=ok\n" +
+		"ls \"$1\" >/dev/null 2>&1 && echo list-state=ok || echo list-state=denied\n" +
+		"ls \"$2\" >/dev/null 2>&1 && echo list-packs=ok || echo list-packs=denied\n" +
+		"stat \"$1/sibling.json\" >/dev/null 2>&1 && echo stat-sibling=ok || echo stat-sibling=denied\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A file beside the packs: looking up the folders above must not open their entries' metadata (`subpath`
+	// in place of `literal` would, and the list checks alone would not see it).
+	if err := os.WriteFile(filepath.Join(state, "sibling.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := exec.Command(os.Args[0], "pack-exec", packs, "ligax-run-1", "--read", filepath.Join(packs, "abc123"),
+		"--", script, state, packs).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	for _, want := range []string{"cd=ok", "list-state=denied", "list-packs=denied", "stat-sibling=denied"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("want %s in:\n%s", want, b)
+		}
+	}
+}

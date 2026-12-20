@@ -52,10 +52,13 @@ func Run(ctx context.Context, e Env) []Problem {
 	var ps []Problem
 	add := func(level, text, fix string) { ps = append(ps, Problem{level, text, fix}) }
 
-	if e.GOOS != "linux" {
-		// It joins and reports, so LigaX can see it; training and serving here come later.
-		add(Note, "On this system the program only reports; it takes no work yet.",
-			"Use a Linux machine to train and serve; Windows and Mac follow in a later version.")
+	if e.GOOS == "darwin" {
+		// A Mac runs every pack in /usr/bin/sandbox-exec's sandbox, and none without it (SECURITY.md;
+		// the runner uses that path, never one found on PATH).
+		if !e.Exists("/usr/bin/sandbox-exec") {
+			add(Note, "This Mac has no sandbox-exec, so it can join but runs no training or model.",
+				"Use a Mac with macOS's own /usr/bin/sandbox-exec in place.")
+		}
 	}
 	if err := writable(e.StateDir); err != nil {
 		add(Stop, fmt.Sprintf("The program cannot write its folder %s.", e.StateDir),
@@ -69,9 +72,13 @@ func Run(ctx context.Context, e Env) []Problem {
 		add(Note, "systemd is not running, so the program cannot start itself with the machine.",
 			"Join with --no-service and start `ligax-node run` some other way.")
 	}
-	if _, err := e.LookPath("nvidia-smi"); err != nil {
-		add(Note, "No NVIDIA GPU was found (nvidia-smi is missing).",
-			"Install NVIDIA's driver for this GPU; this program never installs or changes it.")
+	// A Mac trains and serves on its own GPU (Metal); elsewhere training needs an NVIDIA one, and a machine
+	// without one can still serve small models on its processor (AT-14).
+	if e.GOOS != "darwin" {
+		if _, err := e.LookPath("nvidia-smi"); err != nil {
+			add(Note, "No NVIDIA GPU was found (nvidia-smi is missing): this machine can serve small models but not train.",
+				"If it has an NVIDIA GPU, install NVIDIA's driver for it; this program never installs or changes it.")
+		}
 	}
 	if p := DriverProblem(e.Driver); p != nil {
 		ps = append(ps, *p)

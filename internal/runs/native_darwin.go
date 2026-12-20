@@ -88,6 +88,27 @@ func confine(packs string, reads, writes []string, serving Serving, sock string,
 		profile += `(allow network-bind network-inbound (local unix-socket (path-literal (param "SOCK"))))` + "\n"
 		profile += `(allow network-outbound (remote unix-socket (path-literal (param "SOCK"))))` + "\n"
 	}
+	// The folders above each allowed one may be looked up, never listed or read: a pack resolving its own path
+	// (a shell's `cd`, Python finding its prefix) stats every parent, and the state folder above the packs is
+	// closed to it. `literal`, so only each folder's own stat shows (its size, link count and times, which hint
+	// at how many entries it has and when they changed); its entries are never listed, read or stat'd.
+	above := map[string]bool{}
+	n := 0
+	for _, list := range [][]string{reads, writes} {
+		for _, p := range list {
+			r, err := real(p)
+			if err != nil {
+				return nil, err
+			}
+			for d := filepath.Dir(r); d != "/" && d != "." && !above[d]; d = filepath.Dir(d) {
+				above[d] = true
+				key := "U" + strconv.Itoa(n)
+				n++
+				args = append(args, "-D", key+"="+d)
+				profile += `(allow file-read-metadata (literal (param "` + key + `")))` + "\n"
+			}
+		}
+	}
 	for i, list := range [][]string{reads, writes} {
 		rule := "(allow file-read*"
 		if i == 1 {
