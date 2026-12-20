@@ -270,14 +270,22 @@ func TestEveryRuleOfTheListIsChecked(t *testing.T) {
 		"build twice": {func(m map[string]any) {
 			m["programs"] = append(m["programs"].([]any), program(m, 0))
 		}, "bad_list", "linux-amd64 twice"},
-		"supported not built":     {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.3.2", "1.1.0"} }, "bad_list", `"1.1.0" is out of place`},
-		"a build not supported":   {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.3.2"} }, "bad_list", "every program version"},
-		"supported out of order":  {func(m map[string]any) { m["supported"] = []any{"1.3.2", "1.4.0", "1.2.5"} }, "bad_list", `"1.4.0" is out of place`},
-		"supported named twice":   {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.4.0", "1.2.5"} }, "bad_list", `"1.4.0" is out of place`},
-		"four supported":          {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.3.2", "1.2.5", "1.2.4"} }, "bad_list", "at most three"},
-		"pack with both shapes":   {func(m map[string]any) { pack(m, 0)["archive"] = "x.tar.gz" }, "bad_list", `unknown field "archive"`},
-		"image by tag":            {func(m map[string]any) { pack(m, 0)["image"] = "latest" }, "bad_list", "manifest digest"},
-		"pack twice":              {func(m map[string]any) { m["packs"] = append(m["packs"].([]any), pack(m, 1)) }, "bad_list", "spec 1 twice"},
+		"supported not built":    {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.3.2", "1.1.0"} }, "bad_list", `"1.1.0" is out of place`},
+		"a build not supported":  {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.3.2"} }, "bad_list", "every program version"},
+		"supported out of order": {func(m map[string]any) { m["supported"] = []any{"1.3.2", "1.4.0", "1.2.5"} }, "bad_list", `"1.4.0" is out of place`},
+		"supported named twice":  {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.4.0", "1.2.5"} }, "bad_list", `"1.4.0" is out of place`},
+		"four supported":         {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.3.2", "1.2.5", "1.2.4"} }, "bad_list", "at most three"},
+		"pack with both shapes":  {func(m map[string]any) { pack(m, 0)["archive"] = "x.tar.gz" }, "bad_list", `unknown field "archive"`},
+		"image by tag":           {func(m map[string]any) { pack(m, 0)["image"] = "latest" }, "bad_list", "manifest digest"},
+		"pack twice":             {func(m map[string]any) { m["packs"] = append(m["packs"].([]any), pack(m, 1)) }, "bad_list", "spec 1 twice"},
+		"archive twice": {func(m map[string]any) {
+			p := map[string]any{}
+			for k, v := range pack(m, 2) {
+				p[k] = v
+			}
+			p["spec"], p["sha256"] = 2, strings.Repeat("9", 64)
+			m["packs"] = append(m["packs"].([]any), p)
+		}, "bad_list", "archive train-mlx-0.3.0-darwin-arm64-metal.tar.gz twice"},
 		"pack spec 0":             {func(m map[string]any) { pack(m, 1)["spec"] = 0 }, "bad_list", "spec 0"},
 		"pack size 0":             {func(m map[string]any) { pack(m, 1)["size"] = 0 }, "bad_list", "sha256 and size"},
 		"pack archive of another": {func(m map[string]any) { pack(m, 1)["archive"] = "train-mlx-0.3.0-darwin-arm64-metal.tar.gz" }, "bad_list", "sha256 and size"},
@@ -309,7 +317,7 @@ func TestEveryRuleOfTheListIsChecked(t *testing.T) {
 	for k, v := range pack(m, 2) {
 		p2[k] = v
 	}
-	p2["spec"] = 2
+	p2["spec"], p2["version"], p2["archive"] = 2, "0.4.0", "train-mlx-0.4.0-darwin-arm64-metal.tar.gz"
 	m["packs"] = append(m["packs"].([]any), p2)
 	raw = marshal(t, m)
 	l, err := Verify(raw, Sign(raw, priv), keys, during)

@@ -33,8 +33,9 @@ type fakeWedge struct {
 	reports   []protocol.Report
 	orderKey  ed25519.PrivateKey
 	orders    []protocol.Signed
-	badTokens int  // answer this many heartbeats with token_invalid
-	down      bool // answer everything with a 503 page, as a load balancer does
+	badTokens int    // answer this many heartbeats with token_invalid
+	down      bool   // answer everything with a 503 page, as a load balancer does
+	release   *int64 // the release_serial the heartbeat answer names; nil: left out
 }
 
 func (f *fakeWedge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -73,7 +74,8 @@ func (f *fakeWedge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var hb protocol.Heartbeat
 		json.NewDecoder(r.Body).Decode(&hb)
 		f.beats = append(f.beats, hb)
-		json.NewEncoder(w).Encode(protocol.HeartbeatAnswer{Protocol: 1, Orders: f.orders, NextSeconds: 20})
+		json.NewEncoder(w).Encode(protocol.HeartbeatAnswer{Protocol: 1, Orders: f.orders, NextSeconds: 20,
+			ReleaseSerial: f.release})
 		f.orders = nil
 	case "/machines/agent/v1/report":
 		var rep protocol.Report
@@ -450,5 +452,60 @@ func TestARefusalOnBatteryIsRefusedAgainNeverDropped(t *testing.T) {
 	want := "o-1:refused:" + runs.CodeOnBattery
 	if got := r.reports(); len(got) != 2 || got[0] != want || got[1] != want {
 		t.Fatalf("reports = %v", got)
+	}
+}
+
+type fakeRelease struct {
+	serial  *int64
+	problem string
+}
+
+func (f fakeRelease) Serial() *int64  { return f.serial }
+func (f fakeRelease) Problem() string { return f.problem }
+
+// The heartbeat says which release list the machine holds and where it stands, and Wedge's release_serial
+// is passed on as a hint. A build that uses no list sends neither field.
+func TestTheHeartbeatCarriesTheReleaseListAndPassesOnTheHint(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.run(1)
+	raw, _ := json.Marshal(r.wedge.beats[0])
+	if strings.Contains(string(raw), "list_serial") || strings.Contains(string(raw), "release_problem") {
+		t.Fatalf("a build without a list sent release fields: %s", raw)
+	}
+
+	r = newRig(t)
+	r.wedge.set("approved")
+	held, wedgeHas := int64(41), int64(42)
+	r.wedge.release = &wedgeHas
+	var heard []int64
+	r.agent.Release = fakeRelease{serial: &held, problem: "update_needed"}
+	r.agent.Hint = func(s int64) { heard = append(heard, s) }
+	r.run(1)
+	hb := r.wedge.beats[0]
+	if hb.ListSerial == nil || *hb.ListSerial != 41 || hb.ReleaseProblem != "update_needed" {
+		t.Fatalf("heartbeat = %+v", hb)
+	}
+	if len(heard) != 1 || heard[0] != 42 {
+		t.Fatalf("hint = %v", heard)
+	}
+}
+
+// Orders are checked against the storage list as it is now (from the release list), not as it was at join.
+func TestOrdersAreCheckedAgainstTheStorageListAsItIsNow(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.agent.Machine.Storage = protocol.Storage{{Host: "storage.googleapis.com", Name: "old-runs"}}
+	r.agent.Storage = func() protocol.Storage {
+		return protocol.Storage{{Host: "storage.googleapis.com", Name: "ligax-runs"}}
+	}
+	link := func(bucket string) string {
+		return `{"base":{"repo_id":"o/m","revision":"` + strings.Repeat("a", 40) + `","files":[{"name":"m.safetensors","link":"https://storage.googleapis.com/` + bucket + `/m.safetensors","sha256":"` + strings.Repeat("1", 64) + `"}]}}`
+	}
+	r.wedge.orders = []protocol.Signed{r.order("o-1", 1, "prepare", link("old-runs")), r.order("o-2", 2, "prepare", link("ligax-runs"))}
+	r.run(1)
+	reps := r.reports()
+	if len(reps) != 1 || !strings.HasPrefix(reps[0], "o-2:") || !strings.Contains(r.log.String(), "bad_link") {
+		t.Fatalf("reports = %+v, log = %s", reps, r.log.String())
 	}
 }

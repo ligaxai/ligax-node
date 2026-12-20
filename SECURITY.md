@@ -43,3 +43,12 @@ with LigaX's release key, and it answers only on `127.0.0.1` (engine/SPEC.md).
 On every system the model server behind `serve-llamacpp` answers chats and its admin routes only to callers
 holding a key made for that run (its health and model list stay open), and the pack exposes one route, chat,
 to the program alone.
+
+## What the program trusts on disk
+
+A release build takes its packs, the storage it uploads to, and the versions still supported only from a release
+list signed by LigaX's release keys built into it (docs/release-list.md). It checks the list's signatures again at
+every start, and downloads a pack archive only when the list it holds names it, keeping it only when its size and
+SHA-256 are the listed ones. Beyond that, the program's state folder is trusted for integrity: it is open only to
+the account the program runs as (and administrators), and whoever can write there can already change what the
+machine runs, so an attack that needs that access is out of scope as above.
