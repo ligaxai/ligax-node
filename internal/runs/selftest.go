@@ -9,7 +9,6 @@ package runs
 // while a run is carried out, and a run is never started while it goes: one thing at a time.
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -63,10 +62,8 @@ type savedTest struct {
 	Key    string   `json:"key"`
 	Result SelfTest `json:"result"`
 	// Partial: a larger base was cut short for want of memory after a smaller one passed. The pass stands
-	// (the machine trains what it proved), and the larger base is tried again after lowMemoryFor, counted
-	// from Tried, the last try.
-	Partial bool   `json:"partial,omitempty"`
-	Tried   string `json:"tried,omitempty"`
+	// (the machine trains what it proved), and the larger bases alone are tried again after lowMemoryFor.
+	Partial bool `json:"partial,omitempty"`
 }
 
 // retryDue says whether a saved result is owed a new test though nothing changed: a low-memory verdict, or
@@ -78,7 +75,7 @@ func (s savedTest) retryDue() bool {
 	if !s.Partial {
 		return false
 	}
-	at, err := time.Parse(time.RFC3339, cmp.Or(s.Tried, s.Result.At))
+	at, err := time.Parse(time.RFC3339, s.Result.At)
 	return err == nil && time.Since(at) > lowMemoryFor
 }
 
@@ -255,8 +252,16 @@ func (m *Manager) Due(ctx context.Context) {
 		return // tried again at a later heartbeat
 	}
 	key := m.testKey(ctx)
-	if s, ok := m.saved(); ok && s.Key == key && !s.retryDue() {
-		return
+	// A day-later try for a larger base starts above what was proved: the smaller base is not trained
+	// again, and a try cut short keeps the pass (it is the floor), so the machine never loses its reading.
+	var floor *float64
+	if s, ok := m.saved(); ok && s.Key == key {
+		if !s.retryDue() {
+			return
+		}
+		if s.Partial && s.Result.State == "passed" {
+			floor = s.Result.TrainUpToB
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -277,24 +282,13 @@ func (m *Manager) Due(ctx context.Context) {
 				defer release()
 			}
 		}
-		res, cut, partial := m.selftest(cctx)
+		res, cut, partial := m.selftest(cctx, floor)
 		// Cut short (the program stopping, the machine leaving, the guard, too little memory free to
 		// cap it), or a recheck came while it ran: not saved, so it is owed again. The check and the
 		// write hold the lock Recheck takes, so a recheck cannot land between them.
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if cut && cctx.Err() == nil && m.rechecks == began {
-			// A day-later try of a larger base, cut short before even the smallest passed again: the pass
-			// it had stands, and the next try is a day from now, not every cutAgainAfter.
-			if s, ok := m.saved(); ok && s.Key == key && s.Partial {
-				s.Tried = time.Now().UTC().Format(time.RFC3339)
-				if err := writeJSON(m.selftestPath(), s); err != nil {
-					m.Log.Error("self-test not saved", "error", err.Error())
-				}
-				m.cutAt, m.cuts, m.cutKey = time.Time{}, 0, ""
-				m.Log.Info("self-test cut short: the last pass stands")
-				return
-			}
 			// Cut short again and again with the same machine and bases: it is not the moment, it is the
 			// machine (a desktop never has more free, or the test itself takes the memory the guard keeps).
 			// Saved, so it is not trained on every cutAgainAfter; the verdict is tried again after a day.
@@ -348,7 +342,8 @@ func (m *Manager) testPacks() []string {
 //
 // cut is true when a pack was stopped for what the machine was doing before it proved anything: nothing is
 // decided. partial is true when a larger base was cut short after a smaller one passed: the pass stands.
-func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut, partial bool) {
+// floor, when set, is the size an earlier test proved: only larger bases are tried, and it stands as passed.
+func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut, partial bool) {
 	out := SelfTest{State: "failed", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}}
 	bases := m.held()
 	sort.SliceStable(bases, func(i, j int) bool { return bases[i].ParamsB < bases[j].ParamsB })
@@ -356,7 +351,14 @@ func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut, partial bool) 
 	var failed *engine.Event
 	for _, eng := range m.testPacks() {
 		var best *float64
+		if floor != nil && strings.HasPrefix(eng, "train-") {
+			v := *floor
+			best = &v
+		}
 		for _, b := range bases {
+			if best != nil && b.ParamsB <= *best {
+				continue // proved already
+			}
 			dir := m.baseDir(b.RepoID, b.Revision)
 			req := []map[string]any{{"repo_id": b.RepoID, "revision": b.Revision, "path": dir, "params_b": b.ParamsB}}
 			res, ev := m.selftestPack(ctx, eng, m.pack(eng), req, []Mount{{Path: dir}})

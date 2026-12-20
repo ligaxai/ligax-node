@@ -603,12 +603,19 @@ func TestALargerBaseCutShortKeepsWhatTheSmallerProved(t *testing.T) {
 	if !saved.Partial || saved.retryDue() {
 		t.Fatalf("not marked to try the larger base later, or owed at once: %+v", saved)
 	}
-	// A day on, the larger base is owed again; a try cut short again keeps the pass and waits a day.
-	saved.Tried = time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
-	writeJSON(r.m.selftestPath(), saved)
+	// A day on, the larger base alone is owed again: the smaller is not trained again (it would fail now),
+	// and a try cut short keeps the pass and waits another day.
+	dayOld := func() {
+		cur, _ := r.m.saved()
+		cur.Result.At = time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
+		writeJSON(r.m.selftestPath(), cur)
+	}
+	dayOld()
 	if again, _ := r.m.saved(); !again.retryDue() {
 		t.Fatal("the larger base was never tried again")
 	}
+	smallDir := r.m.baseDir("t/small", "r1")
+	os.WriteFile(filepath.Join(smallDir, "no-result"), nil, 0o600)
 	low.Store(false)
 	os.WriteFile(filepath.Join(dir, "slow-once"), nil, 0o600)
 	os.Remove(filepath.Join(dir, "started"))
@@ -617,13 +624,12 @@ func TestALargerBaseCutShortKeepsWhatTheSmallerProved(t *testing.T) {
 	low.Store(true)
 	r.m.Wait()
 	after, _ := r.m.saved()
-	if after.Result.State != "passed" || !after.Partial || after.retryDue() {
-		t.Fatalf("the retry lost the pass or is owed at once: %+v", after)
+	if after.Result.State != "passed" || after.Result.TrainUpToB == nil || *after.Result.TrainUpToB != 1 || !after.Partial || after.retryDue() {
+		t.Fatalf("the retry lost the pass, trained the smaller base again, or is owed at once: %+v", after)
 	}
 	// With room, the larger base passes and the result is whole.
 	low.Store(false)
-	after.Tried = time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
-	writeJSON(r.m.selftestPath(), after)
+	dayOld()
 	r.m.Due(context.Background())
 	r.m.Wait()
 	whole, _ := r.m.saved()
