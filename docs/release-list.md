@@ -265,6 +265,8 @@ the list itself from its first start.
 4. Wedge fetches and checks the list itself, keeps its own highest serial, and uses the same codes (lane 1's M8).
    Placement treats `update_needed`, `release_list_stale` and `no_release_list` alike: no run goes to that machine.
 5. The signer publishes each native pack archive next to the list, under its archive name.
-6. Both list objects carry `Cache-Control: no-store` (asked of lane 1 with this change; confirm in M8).
-7. Pruning and lane 1's self-test (`prepare`/`selftest` chores, M4d) share one guard: no prune while a chore runs.
-   Joined when both branches are on main.
+6. The signer writes both list objects with `Cache-Control: no-store` (M8); archives are content-addressed and keep
+   normal caching.
+7. Pruning and lane 1's self-test (`prepare`/`selftest` chores, M4d) share one guard: `Prune` does nothing while
+   `m.chore != ""` (read under `m.mu`) and leaves the clean-up to the next list or start. Whichever branch reaches
+   main second adds the check.
