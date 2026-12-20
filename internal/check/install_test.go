@@ -158,7 +158,10 @@ func TestADockerTheStepsCannotSetUpIsNamed(t *testing.T) {
 		path, real, version string
 		want                bool
 	}{
-		{"/snap/bin/docker", "/usr/bin/snap", "Docker version 28.1.1", true}, // how snapd installs a command
+		{"/snap/bin/docker", "/usr/bin/snap", "Docker version 28.1.1", true},               // how snapd installs a command
+		{"/var/lib/snapd/snap/bin/docker", "/usr/bin/snap", "Docker version 28.1.1", true}, // Fedora, Arch: only the link's end says snap
+		{"/snap/bin/docker", "/snap/docker/2915/bin/docker", "Docker version 28.1.1", true},
+		{"/usr/local/bin/docker", "/snap/docker/2915/bin/docker", "Docker version 28.1.1", true},
 		{"/usr/bin/docker", "/usr/bin/podman", "podman version 5.4.0", true},
 		{"/usr/bin/docker", "/usr/bin/docker", "Docker version 29.1.0, build abc", false},
 	} {
