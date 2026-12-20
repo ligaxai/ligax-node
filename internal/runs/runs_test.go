@@ -130,6 +130,11 @@ func fakeTrainer() {
 		os.WriteFile(filepath.Join(ad, "adapter_model.safetensors"), []byte("weights"), 0o600)
 	}
 	os.WriteFile(filepath.Join(ad, "adapter_config.json"), []byte(`{"peft_type":"LORA"}`), 0o600)
+	if req.Settings["mode"] == "swap_out" {
+		// A pack putting a link where its output folder was: the program must not read through it.
+		os.Rename(req.OutputDir, req.OutputDir+".elsewhere")
+		os.Symlink(req.OutputDir+".elsewhere", req.OutputDir)
+	}
 	emit(map[string]any{"t": "result", "adapter": map[string]any{"format": "peft-safetensors", "dir": ad,
 		"files": []string{"adapter_model.safetensors", "adapter_config.json"}}, "tokens_seen": 300})
 }
@@ -766,6 +771,18 @@ func TestAnAdapterFileThatIsALinkIsNeverReadOrSent(t *testing.T) {
 	}
 	if len(r.st.puts) != 0 {
 		t.Fatal("a linked file was sent")
+	}
+}
+
+func TestAnOutputFolderReplacedByALinkIsNeverReadOrSent(t *testing.T) {
+	r := newRig(t, "swap_out")
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "failed", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunFailed })
+	if l, _ := r.w.last("j-1"); l.Code != codeTrainingFailed || !strings.Contains(l.Message, "replaced") {
+		t.Fatalf("%+v", l)
+	}
+	if len(r.st.puts) != 0 {
+		t.Fatal("a file was sent through the link")
 	}
 }
 

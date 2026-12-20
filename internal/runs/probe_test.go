@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 )
 
@@ -34,4 +35,25 @@ func sandboxProbe(a []string) {
 		l.Close()
 	}
 	try("listen", err)
+	_, err = os.Stderr.WriteString("")
+	if err == nil {
+		err = os.WriteFile("/dev/stderr", nil, 0o600)
+	}
+	try("write-stderr", err)
+	// Only whether the sandbox lets the program start at all counts, not how it exits (`open -h` exits 1).
+	start := func(name string, arg ...string) error {
+		c := exec.Command(name, arg...)
+		if err := c.Start(); err != nil {
+			return err
+		}
+		c.Wait()
+		return nil
+	}
+	try("exec-open", start("/usr/bin/open", "-h"))
+	try("exec-osascript", start("/usr/bin/osascript", "-e", "1"))
+	err = os.Rename(a[2], a[2]+".moved")
+	if err == nil {
+		os.Rename(a[2]+".moved", a[2])
+	}
+	try("move-out", err)
 }

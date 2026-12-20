@@ -45,20 +45,16 @@ func killRecorded(pidFile string) {
 // nowhere but a fresh run-<name>.pid in the program's own packs folder, and a pack whose pid could not be
 // written, or that could not be confined, never runs.
 func PackExec(args []string) error {
-	usage := errors.New("usage: ligax-node pack-exec <packs folder> <run name> [--listen] [--read P]… [--write P]… -- <command…>")
+	usage := errors.New("usage: ligax-node pack-exec <packs folder> <run name> [--read P]… [--write P]… -- <command…>")
 	if len(args) < 4 {
 		return usage
 	}
 	dir, name := args[0], args[1]
 	var reads, writes, cmd []string
-	listen := false
 	for i := 2; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "--":
 			cmd = args[i+1:]
-		case a == "--listen":
-			listen = true
-			continue
 		case (a == "--read" || a == "--write") && i+1 < len(args) && filepath.IsAbs(args[i+1]):
 			if a == "--read" {
 				reads = append(reads, args[i+1])
@@ -84,7 +80,7 @@ func PackExec(args []string) error {
 	if !filepath.IsAbs(cmd[0]) {
 		return errors.New("a pack's command must be a full path")
 	}
-	run, err := confine(dir, reads, writes, listen, cmd)
+	run, err := confine(dir, reads, writes, cmd)
 	if err != nil {
 		return err
 	}

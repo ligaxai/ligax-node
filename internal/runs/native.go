@@ -68,6 +68,8 @@ type Native struct {
 	Target     string
 	MaxBytes   int64
 	MaxEntries int
+	// confined: packs must start through pack-exec (a Mac); without Exe none starts.
+	confined bool
 
 	mu sync.Mutex
 }
@@ -78,7 +80,8 @@ func NewNative(stateDir string) *Native {
 	if runtime.GOOS == "darwin" {
 		exe, _ = os.Executable()
 	}
-	return &Native{Dir: filepath.Join(stateDir, "packs"), Exe: exe, Target: runtime.GOOS + "-" + runtime.GOARCH}
+	return &Native{Dir: filepath.Join(stateDir, "packs"), Exe: exe, Target: runtime.GOOS + "-" + runtime.GOARCH,
+		confined: runtime.GOOS == "darwin"}
 }
 
 // packJSON is the pack's own description of itself, at the top of its folder.
@@ -199,11 +202,11 @@ func (n *Native) Command(ref, name string, mounts []Mount) ([]string, error) {
 		return nil, fmt.Errorf("pack.json's command %q is not a file in the pack", pj.Command[0])
 	}
 	cmd := append([]string{filepath.Join(dest, man.Root, filepath.FromSlash(rel))}, pj.Command[1:]...)
+	if n.confined && n.Exe == "" {
+		return nil, errors.New("this program's own path cannot be found, so the pack cannot be started in its sandbox")
+	}
 	if n.Exe != "" {
 		wrap := []string{n.Exe, "pack-exec", n.Dir, name, "--read", dest}
-		if strings.HasPrefix(pj.Name, "serve-") {
-			wrap = append(wrap, "--listen") // a model server answers the program on 127.0.0.1 (engine/SPEC.md)
-		}
 		for _, m := range mounts {
 			if m.Write {
 				wrap = append(wrap, "--write", m.Path)

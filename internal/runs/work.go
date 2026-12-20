@@ -366,6 +366,12 @@ func (m *Manager) finish(ctx, parent context.Context, a *active, end engine.Even
 		Adapter    engine.Adapter `json:"adapter"`
 		TokensSeen *int64         `json:"tokens_seen"`
 	}
+	// The output folder itself must still be the real folder the program made: a pack that replaced it with a
+	// link would have the program read and upload files from wherever the link points.
+	if fi, err := os.Lstat(out); err != nil || !fi.IsDir() {
+		m.fail(a, codeTrainingFailed, "The trainer's output folder was replaced.")
+		return
+	}
 	if end.Decode(&res) != nil || res.Adapter.Format == "" || !within(res.Adapter.Dir, out) || len(res.Adapter.Files) == 0 {
 		m.fail(a, codeTrainingFailed, "The trainer's result did not name its adapter.")
 		return

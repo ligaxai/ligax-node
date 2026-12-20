@@ -34,34 +34,26 @@ func TestAMacPackIsConfinedToItsRun(t *testing.T) {
 			c.Close()
 		}
 	}()
-	probe := func(listen bool) string {
-		args := []string{"pack-exec", packs, "ligax-run-1", "--read", data, "--write", out}
-		if listen {
-			args = append(args, "--listen")
-		}
-		args = append(args, "--", os.Args[0], "sandbox-probe", filepath.Join(state, "machine.key"),
-			filepath.Join(home, "planted"), out, filepath.Join(data, "dataset.jsonl"), ln.Addr().String())
-		cmd := exec.Command(os.Args[0], args...)
-		cmd.Env = append(os.Environ(), "HOME="+home)
-		b, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v: %s", err, b)
-		}
-		return string(b)
+	cmd := exec.Command(os.Args[0], "pack-exec", packs, "ligax-run-1", "--read", data, "--write", out,
+		"--", os.Args[0], "sandbox-probe", filepath.Join(state, "machine.key"),
+		filepath.Join(home, "planted"), out, filepath.Join(data, "dataset.jsonl"), ln.Addr().String())
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, b)
 	}
-	got := probe(false)
+	got := string(b)
+	// The sandbox cannot hold a listening socket to the loopback, so nothing may listen at all; and nothing
+	// may start a program outside the sandbox (open, osascript), or move the output folder away.
 	for _, want := range []string{"read-key=denied", "write-home=denied", "write-out=ok", "read-data=ok",
-		"network=denied", "write-tmp=ok", "listen=denied"} {
+		"network=denied", "write-tmp=ok", "listen=denied", "write-stderr=ok", "exec-open=denied",
+		"exec-osascript=denied", "move-out=denied"} {
 		if !strings.Contains(got, want) {
-			t.Errorf("trainer: want %s in:\n%s", want, got)
+			t.Errorf("want %s in:\n%s", want, got)
 		}
 	}
-	// A model server may listen on the loopback, and still reach nothing.
-	got = probe(true)
-	for _, want := range []string{"listen=ok", "network=denied", "read-key=denied"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("server: want %s in:\n%s", want, got)
-		}
+	if fi, err := os.Lstat(out); err != nil || !fi.IsDir() {
+		t.Error("the output folder was moved")
 	}
 	if _, err := os.Stat(filepath.Join(home, "planted")); err == nil {
 		t.Error("the pack wrote into the home folder")
