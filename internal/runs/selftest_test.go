@@ -535,7 +535,7 @@ func TestARecheckDuringATestThatIsCutShortIsNotMadeToWait(t *testing.T) {
 	r.m.Wait()
 }
 
-func TestGuardStopsInARowNeverMakeAVerdict(t *testing.T) {
+func TestGuardStopsInARowMakeAVerdictThatIsTriedAgainAfterADay(t *testing.T) {
 	againAtOnce(t)
 	r := newRig(t, "ok")
 	var low atomic.Bool
@@ -552,17 +552,83 @@ func TestGuardStopsInARowNeverMakeAVerdict(t *testing.T) {
 	r.m.Wait()
 	dir := r.m.baseDir("t/small", "r1")
 	os.Remove(filepath.Join(r.m.Dir, "runs", "selftest.json"))
-	for i := 0; i < cutsForVerdict+1; i++ {
+	for i := 0; i < cutsForVerdict; i++ {
+		if s := selftestOf(t, r.m); s != nil {
+			t.Fatalf("a verdict after %d guard stops: %+v", i, s)
+		}
 		os.WriteFile(filepath.Join(dir, "slow-once"), nil, 0o600)
 		os.Remove(filepath.Join(dir, "started"))
 		low.Store(false)
 		r.m.Due(context.Background())
 		until(t, r.m, "the self-test to start", func() bool { return !gone(filepath.Join(dir, "started")) })
-		low.Store(true) // the owner takes the memory: the guard stops it
+		low.Store(true) // the guard stops it: the owner, or the test itself, took the memory
 		r.m.Wait()
 	}
-	if s := selftestOf(t, r.m); s != nil {
-		t.Fatalf("guard stops made a verdict: %+v", s)
+	// Not a training run every cutAgainAfter for ever: low memory, tried again after a day.
+	s := selftestOf(t, r.m)
+	if s == nil || s.State != "failed" || s.Reason == nil || *s.Reason != "low_memory" {
+		t.Fatalf("guard stops in a row made no verdict: %+v", s)
+	}
+}
+
+func TestALargerBaseCutShortKeepsWhatTheSmallerProved(t *testing.T) {
+	againAtOnce(t)
+	r := newRig(t, "ok")
+	var low atomic.Bool
+	r.m.Memory = func() (uint64, uint64, bool) {
+		if low.Load() {
+			return 100 << 30, 2 << 30, true
+		}
+		return 100 << 30, 80 << 30, true
+	}
+	small := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), small); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Wait()
+	// The larger base waits when it starts, and the guard stops it there; the smaller one ran first.
+	large := r.prepare(t, "t/large", map[string][]byte{"model.safetensors": safetensors(4_000_000), "slow-once": []byte("x")})
+	if code := r.m.Prepare(context.Background(), large); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	dir := r.m.baseDir("t/large", "r1")
+	until(t, r.m, "the larger base's test", func() bool { return !gone(filepath.Join(dir, "started")) })
+	low.Store(true)
+	r.m.Wait()
+	s := selftestOf(t, r.m)
+	if s == nil || s.State != "passed" || s.TrainUpToB == nil || *s.TrainUpToB != 1 {
+		t.Fatalf("the smaller pass was not kept at its own size: %+v", s)
+	}
+	saved, _ := r.m.saved()
+	if !saved.Partial || saved.retryDue() {
+		t.Fatalf("not marked to try the larger base later, or owed at once: %+v", saved)
+	}
+	// A day on, the larger base is owed again; a try cut short again keeps the pass and waits a day.
+	saved.Tried = time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
+	writeJSON(r.m.selftestPath(), saved)
+	if again, _ := r.m.saved(); !again.retryDue() {
+		t.Fatal("the larger base was never tried again")
+	}
+	low.Store(false)
+	os.WriteFile(filepath.Join(dir, "slow-once"), nil, 0o600)
+	os.Remove(filepath.Join(dir, "started"))
+	r.m.Due(context.Background())
+	until(t, r.m, "the larger base's test again", func() bool { return !gone(filepath.Join(dir, "started")) })
+	low.Store(true)
+	r.m.Wait()
+	after, _ := r.m.saved()
+	if after.Result.State != "passed" || !after.Partial || after.retryDue() {
+		t.Fatalf("the retry lost the pass or is owed at once: %+v", after)
+	}
+	// With room, the larger base passes and the result is whole.
+	low.Store(false)
+	after.Tried = time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)
+	writeJSON(r.m.selftestPath(), after)
+	r.m.Due(context.Background())
+	r.m.Wait()
+	whole, _ := r.m.saved()
+	if whole.Partial || whole.Result.TrainUpToB == nil || *whole.Result.TrainUpToB != 4 {
+		t.Fatalf("the larger base passed but was not kept: %+v", whole)
 	}
 }
 
