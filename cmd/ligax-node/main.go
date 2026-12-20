@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -419,6 +420,7 @@ func checkEnv(dir, base string) check.Env {
 		e.Memory = total
 	}
 	e.DiskFree = host.Read(context.Background(), dir).DiskFree
+	e.Driver = host.DriverVersion(context.Background())
 	if base != "" {
 		e.Reach = func(ctx context.Context) error {
 			// Any answer at all, even "not found", proves the address and its certificate.
@@ -452,7 +454,9 @@ func checkCmd(args []string) error {
 			return err
 		}
 	}
-	problems := check.Run(context.Background(), checkEnv(dir, strings.TrimRight(*base, "/")))
+	env := checkEnv(dir, strings.TrimRight(*base, "/"))
+	problems := check.Run(context.Background(), env)
+	defer offerInstall(check.Needs(env))
 	release := releaseCheck(dir)
 	for _, line := range release {
 		fmt.Println("- Release list:", line)
@@ -468,6 +472,56 @@ func checkCmd(args []string) error {
 		return errors.New("this machine cannot join until the problems above are fixed")
 	}
 	return nil
+}
+
+// offerInstall offers what `check` can install (R1.8): it prints the exact commands, asks, and runs them as
+// root only on a yes typed at a terminal. Not at a terminal, it only prints them.
+func offerInstall(n check.Need) {
+	if !n.Any() {
+		return
+	}
+	f, err := os.Open("/etc/os-release")
+	if err != nil {
+		fmt.Println("\nTo install them, follow", check.Guides)
+		return
+	}
+	osr := check.OSRelease(f)
+	f.Close()
+	who := ""
+	if u, err := user.Current(); err == nil {
+		who = u.Username
+	}
+	script, err := check.Script(n, osr, who)
+	if err != nil {
+		fmt.Println("\nThis program has no install steps for this Linux. Follow", check.Guides)
+		return
+	}
+	fmt.Println("\nThese commands would install them (as root):")
+	for _, l := range strings.Split(strings.TrimRight(script, "\n"), "\n") {
+		fmt.Println("    " + l)
+	}
+	if !check.IsTerminal(os.Stdin) {
+		fmt.Println("Run `ligax-node check` in a terminal to be asked, or run them yourself.")
+		return
+	}
+	running := 0
+	if out, err := exec.Command("docker", "ps", "-q").Output(); err == nil {
+		running = len(strings.Fields(string(out)))
+	}
+	if !check.Ask(os.Stdin, os.Stdout, check.Question(n, running)) {
+		fmt.Println("Nothing was installed.")
+		return
+	}
+	cmd := exec.Command("sh", "-c", script)
+	if os.Geteuid() != 0 {
+		cmd = exec.Command("sudo", "sh", "-c", script)
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Println("The install did not finish:", err.Error()+". Nothing else was changed by this program; the output above says where it stopped.")
+		return
+	}
+	fmt.Println("Installed. Log out and in again so the docker group applies, then run `ligax-node check` again.")
 }
 
 func status() error {

@@ -38,6 +38,11 @@ Type the code when asked rather than after `join` on the command line: other use
 command line while it runs. Run every command as the user who joined; joined with `sudo`, use `sudo` for the
 rest too.
 
+On Linux, `check` in a terminal offers to install what is missing: Docker, and NVIDIA's Container Toolkit
+when the machine has an NVIDIA GPU. It shows the steps first (the ones Docker and NVIDIA publish), runs them
+with `sudo` only after a yes, and never installs or changes the GPU driver. The training engine needs driver
+580 or newer; `check` names an older one.
+
 After `join` the machine waits until a person approves it in LigaX, comparing the code the program prints
 with the one on the screen. `join` then installs a service, so the program starts on its own and comes back after a crash:
 
