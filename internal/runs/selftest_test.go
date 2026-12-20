@@ -336,7 +336,10 @@ type pruneLauncher struct {
 	pruned int
 }
 
-func (p *pruneLauncher) Prune(context.Context, map[string]bool) []string { p.pruned++; return []string{"x"} }
+func (p *pruneLauncher) Prune(context.Context, map[string]bool) []string {
+	p.pruned++
+	return []string{"x"}
+}
 
 func TestNoPackIsPrunedWhileABaseIsFetchedOrTested(t *testing.T) {
 	r := newRig(t, "ok")
