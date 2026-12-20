@@ -414,7 +414,7 @@ func TestAMachineChoosesTheBuildForItsHardware(t *testing.T) {
 		// No GPU: no trainer (it is CUDA only), and the CPU server.
 		"Windows without a GPU": {"windows-amd64", false, map[string]string{"serve-llamacpp": "windows-amd64-cpu"}},
 		"Linux with NVIDIA": {"linux-amd64", true, map[string]string{
-			"train-torch": "linux-amd64-cuda12", "serve-llamacpp": "linux-amd64-cuda12"}},
+			"train-torch": "linux-amd64-cuda13", "serve-llamacpp": "linux-amd64-cuda12"}},
 		"Linux arm": {"linux-arm64", false, map[string]string{"serve-llamacpp": "linux-arm64-cpu"}},
 	} {
 		got := targets(Choose(l.PacksFor(c.system, 1), c.nvidia))

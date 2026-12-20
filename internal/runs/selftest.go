@@ -483,7 +483,7 @@ func (m *Manager) selftestPack(
 		// 126 from its sandbox and nothing else said so). The self-test runs on LigaX's pinned bases with
 		// no customer data, so its tail may be logged.
 		m.Log.Error("self-test: ended without a result", "engine", eng, "end", end.T, "code", end.Code,
-			"reason", end.Reason, "stderr_tail", tail(run.Log(), 2048))
+			"reason", end.Reason, "message", end.Message, "detail", end.Detail, "stderr_tail", tail(run.Log(), 2048))
 		return fail("The " + eng + " engine's self-test ended without a result.")
 	}
 	var res engine.SelftestResult

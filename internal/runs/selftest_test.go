@@ -161,7 +161,7 @@ func TestASelfTestThatEndsWithNoResultLogsWhatThePackSaid(t *testing.T) {
 	}
 	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "failed" })
 	r.m.Wait()
-	if got := out.String(); !strings.Contains(got, "ended without a result") || !strings.Contains(got, "Not a directory") {
+	if got := out.String(); !strings.Contains(got, "ended without a result") || !strings.Contains(got, "Not a directory") || !strings.Contains(got, "126") {
 		t.Fatalf("the log does not say why: %s", got)
 	}
 }
