@@ -127,8 +127,8 @@ func (o *outbox) first() (protocol.Report, bool) {
 	return o.pending[0], true
 }
 
-// pop removes the first report if it is still r (a merge may have grown it meanwhile: then it stays, to
-// be sent again with the newer numbers).
+// pop removes the first report if it is still r. A merge may have grown it meanwhile: then it stays, to be
+// sent again with the newer numbers, less the points Wedge just took (sent twice, a step shows twice).
 func (o *outbox) pop(r protocol.Report) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -139,8 +139,23 @@ func (o *outbox) pop(r protocol.Report) {
 	b, _ := json.Marshal(r)
 	if string(a) == string(b) {
 		o.pending = o.pending[1:]
+	} else if mergeable(o.pending[0], r) {
+		o.pending[0].Metrics = o.pending[0].Metrics[sentPoints(r.Metrics, o.pending[0].Metrics):]
 	}
 	o.save()
+}
+
+// sentPoints is how many of now's first points are the end of sent. A merge appends, and the cap trims from
+// the front, so what was sent and still waits is the longest end of sent that now starts with.
+func sentPoints(sent, now []protocol.Metric) int {
+	for k := min(len(sent), len(now)); k > 0; k-- {
+		a, _ := json.Marshal(sent[len(sent)-k:])
+		b, _ := json.Marshal(now[:k])
+		if string(a) == string(b) {
+			return k
+		}
+	}
+	return 0
 }
 
 func (o *outbox) empty() bool {
