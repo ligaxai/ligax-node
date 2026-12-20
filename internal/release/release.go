@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -114,11 +116,16 @@ type wire struct {
 	Storage   protocol.Storage  `json:"storage"`
 }
 
-// sigFile is release-list.json.sig.
+// sigFile is release-list.json.sig: one signature, or two while a key is being rotated, so a machine that
+// carries only the old key keeps taking lists through the whole rotation.
 type sigFile struct {
-	Format int    `json:"format"`
-	KeyID  string `json:"key_id"`
-	Sig    string `json:"sig"`
+	Format int         `json:"format"`
+	Sigs   []signature `json:"sigs"`
+}
+
+type signature struct {
+	KeyID string `json:"key_id"`
+	Sig   string `json:"sig"`
 }
 
 // KeyID names a release key: the first 8 bytes of its SHA-256, in hex. Worked out from the key, never
@@ -156,19 +163,23 @@ func ParseKeys(s string) ([]ed25519.PublicKey, error) {
 	return keys, nil
 }
 
-// Sign makes release-list.json.sig for a list's exact bytes. The signer does this with the offline key;
-// the program only verifies. Here for tests and for the signer's own reference.
-func Sign(key ed25519.PrivateKey, list []byte) []byte {
+// Sign makes release-list.json.sig for a list's exact bytes, with one key or, during a rotation, two. The
+// signer does this with the offline keys; the program only verifies. Here for tests and the signer's reference.
+func Sign(list []byte, keys ...ed25519.PrivateKey) []byte {
 	msg := append([]byte(domain), list...)
-	out, _ := json.Marshal(sigFile{Format: Format, KeyID: KeyID(key.Public().(ed25519.PublicKey)),
-		Sig: protocol.B64.EncodeToString(ed25519.Sign(key, msg))})
+	f := sigFile{Format: Format}
+	for _, k := range keys {
+		f.Sigs = append(f.Sigs, signature{KeyID: KeyID(k.Public().(ed25519.PublicKey)),
+			Sig: protocol.B64.EncodeToString(ed25519.Sign(k, msg))})
+	}
+	out, _ := json.Marshal(f)
 	return out
 }
 
-// Verify checks a list's signature against the built-in keys, then every rule in docs/release-list.md, and
-// that now is inside its validity. It does not compare serials: the caller keeps the highest it has taken
-// and refuses any list at or below it (Newer).
-func Verify(list, sig []byte, keys []ed25519.PublicKey, now time.Time) (*List, error) {
+// Load checks a list's signatures against the built-in keys and every rule in docs/release-list.md, but not
+// the time. It is how a machine reads back the list it holds: one that has expired since still names the
+// packs the machine runs (Expired says so, and CheckUpdate refuses). A new list is taken through Verify.
+func Load(list, sig []byte, keys []ed25519.PublicKey) (*List, error) {
 	var s sigFile
 	if err := protocol.DecodeStrict(sig, &s); err != nil {
 		return nil, problem("bad_signature", "the signature file: %v", err)
@@ -176,33 +187,65 @@ func Verify(list, sig []byte, keys []ed25519.PublicKey, now time.Time) (*List, e
 	if s.Format != Format {
 		return nil, problem("bad_signature", "signature format %d", s.Format)
 	}
-	var key ed25519.PublicKey
-	for _, k := range keys {
-		if KeyID(k) == s.KeyID {
-			key = k
+	if len(s.Sigs) == 0 || len(s.Sigs) > MaxKeys {
+		return nil, problem("bad_signature", "one or two signatures")
+	}
+	msg := append([]byte(domain), list...)
+	good, seen := 0, map[string]bool{}
+	for _, sg := range s.Sigs {
+		if seen[sg.KeyID] {
+			return nil, problem("bad_signature", "key %q signs twice", sg.KeyID)
 		}
+		seen[sg.KeyID] = true
+		var key ed25519.PublicKey
+		for _, k := range keys {
+			if KeyID(k) == sg.KeyID {
+				key = k
+			}
+		}
+		if key == nil {
+			continue // a key this build does not carry: the next or the last one of a rotation
+		}
+		// A signature by a key this build trusts must hold, even when the other one does: a bad one means
+		// the file was changed, and is never outvoted.
+		raw, err := protocol.B64.DecodeString(sg.Sig)
+		if err != nil || len(raw) != ed25519.SignatureSize || !ed25519.Verify(key, msg, raw) {
+			return nil, problem("bad_signature", "the signature by key %q does not match the list", sg.KeyID)
+		}
+		good++
 	}
-	if key == nil {
-		return nil, problem("unknown_key", "signed with key %q, which this build does not carry", s.KeyID)
+	if good == 0 {
+		return nil, problem("unknown_key", "signed only by keys this build does not carry")
 	}
-	raw, err := protocol.B64.DecodeString(s.Sig)
-	if err != nil || len(raw) != ed25519.SignatureSize {
-		return nil, problem("bad_signature", "the signature is not 64 bytes of base64url")
-	}
-	if !ed25519.Verify(key, append([]byte(domain), list...), raw) {
-		return nil, problem("bad_signature", "the signature does not match the list")
-	}
-	l, err := parse(list)
+	return parse(list)
+}
+
+// Verify is Load and the time: a list is taken only between issued_at and expires_at. It does not compare
+// serials: the caller stores the highest it has taken, on its own, and refuses any list at or below it (Newer).
+func Verify(list, sig []byte, keys []ed25519.PublicKey, now time.Time) (*List, error) {
+	l, err := Load(list, sig, keys)
 	if err != nil {
 		return nil, err
 	}
 	if now.Add(Skew).Before(l.IssuedAt) {
 		return nil, problem("not_yet_valid", "issued %s", l.IssuedAt.Format(time.RFC3339))
 	}
-	if !now.Add(-Skew).Before(l.ExpiresAt) {
+	if l.Expired(now) {
 		return nil, problem("release_list_expired", "expired %s", l.ExpiresAt.Format(time.RFC3339))
 	}
 	return l, nil
+}
+
+// Expired says whether the list's validity has ended, with the clock allowance.
+func (l *List) Expired(now time.Time) bool { return !now.Add(-Skew).Before(l.ExpiresAt) }
+
+// Standing is whether a program version may take new work under this list: only a supported one. The
+// program checks this itself, so a Wedge that never sends `update` cannot keep it on a dropped version.
+func (l *List) Standing(running string) error {
+	if !l.IsSupported(running) {
+		return problem("update_needed", "%s is no longer supported; the current version is %s", running, l.Current())
+	}
+	return nil
 }
 
 // Newer says whether a list may replace the one a machine holds: its serial must be higher.
@@ -275,18 +318,15 @@ func parse(raw []byte) (*List, error) {
 		builds[p.Version+" "+p.Target] = true
 		versions[p.Version] = true
 	}
-	if len(l.Supported) == 0 || len(l.Supported) > 3 {
-		return bad("supported names the current version and at most the two before it")
+	// supported is exactly the versions with builds, newest first, at most three: the list offers no build
+	// it does not support, so nothing can pick an older one, and a version pulled for a flaw leaves both.
+	if len(l.Supported) == 0 || len(l.Supported) > 3 || len(l.Supported) != len(versions) {
+		return bad("supported names every program version in the list, at most three")
 	}
-	seen := map[string]bool{}
-	for _, v := range l.Supported {
-		if !versions[v] || seen[v] {
-			return bad("supported version %q is not a program build, or is named twice", v)
+	for i, v := range l.Supported {
+		if !versions[v] || (i > 0 && Compare(l.Supported[i-1], v) <= 0) {
+			return bad("supported must name the program versions newest first, each once; %q is out of place", v)
 		}
-		seen[v] = true
-	}
-	if !seen[l.Current()] {
-		return bad("the current version %s is not supported", l.Current())
 	}
 
 	packs := map[string]bool{}
@@ -330,10 +370,12 @@ func parse(raw []byte) (*List, error) {
 			return bad("pack %s target %q", p.Engine, p.Target)
 		case p.Spec < 1:
 			return bad("pack %s spec %d", p.Engine, p.Spec)
-		case packs[p.Engine+" "+p.Target]:
-			return bad("pack %s %s twice", p.Engine, p.Target)
+		case packs[fmt.Sprint(p.Engine, " ", p.Target, " ", p.Spec)]:
+			return bad("pack %s %s spec %d twice", p.Engine, p.Target, p.Spec)
 		}
-		packs[p.Engine+" "+p.Target] = true
+		// One entry per engine, target and spec: while supported programs speak different specs, the list
+		// carries a pack for each, so none of them is left without one.
+		packs[fmt.Sprint(p.Engine, " ", p.Target, " ", p.Spec)] = true
 		l.Packs = append(l.Packs, p)
 	}
 
@@ -377,7 +419,8 @@ func (l *List) Build(version, target string) (Program, bool) {
 }
 
 // PacksFor are the packs built for a machine's GOOS-GOARCH that speak a spec this program speaks. Which
-// build of an engine a machine uses (cpu, cuda12, metal) is the machine's choice, from its own hardware.
+// build of an engine a machine uses (cpu, cuda12, metal) is the machine's choice, from its own hardware; where
+// one engine has packs for two specs, the program takes the highest it speaks.
 func (l *List) PacksFor(target string, specs ...int) []Pack {
 	var out []Pack
 	for _, p := range l.Packs {
@@ -442,7 +485,7 @@ func parts(v string) ([3]int, bool) {
 // CheckUpdate is the program's check of an `update` order against the list it holds: the hash and the
 // archive's name come from the list, never from the order (docs/release-list.md, "The update order").
 func (l *List) CheckUpdate(running, target string, u protocol.Update, now time.Time) (Program, error) {
-	if !now.Add(-Skew).Before(l.ExpiresAt) {
+	if l.Expired(now) {
 		return Program{}, problem("release_list_expired", "the list this machine holds expired %s",
 			l.ExpiresAt.Format(time.RFC3339))
 	}
@@ -453,7 +496,12 @@ func (l *List) CheckUpdate(running, target string, u protocol.Update, now time.T
 	if Compare(u.Version, running) <= 0 {
 		return Program{}, problem("downgrade", "%s is not newer than %s", u.Version, running)
 	}
-	if !strings.HasSuffix(u.Link, "/"+b.Archive) || u.SHA256 != b.SHA256 {
+	if !l.IsSupported(u.Version) {
+		return Program{}, problem("not_in_release_list", "%s is not supported", u.Version)
+	}
+	// The link's path, not the whole link: a signed storage link carries its signature in the query.
+	link, err := url.Parse(u.Link)
+	if err != nil || path.Base(link.Path) != b.Archive || u.SHA256 != b.SHA256 {
 		return Program{}, problem("mismatch", "the order's link or sha256 is not the list's %s", b.Archive)
 	}
 	return b, nil

@@ -37,7 +37,7 @@ func key(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 
 var during = time.Date(2027, 1, 20, 0, 0, 0, 0, time.UTC)
 
-func marshal(t *testing.T, m map[string]any) []byte {
+func marshal(t *testing.T, m any) []byte {
 	t.Helper()
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -54,10 +54,19 @@ func code(err error) string {
 	return ""
 }
 
+// sigOver is a signature file made by hand, for the cases Sign would never make.
+func sigOver(t *testing.T, sigs ...signature) []byte {
+	return marshal(t, sigFile{Format: 1, Sigs: sigs})
+}
+
+func sigBy(id string, k ed25519.PrivateKey, msg []byte) signature {
+	return signature{KeyID: id, Sig: protocol.B64.EncodeToString(ed25519.Sign(k, msg))}
+}
+
 func TestTheExampleListIsTaken(t *testing.T) {
 	pub, priv := key(t)
 	raw, _ := os.ReadFile("../../docs/release-list.example.json")
-	l, err := Verify(raw, Sign(priv, raw), []ed25519.PublicKey{pub}, during)
+	l, err := Verify(raw, Sign(raw, priv), []ed25519.PublicKey{pub}, during)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,36 +100,35 @@ func TestASignatureMustBeTheReleaseKeysOverTheExactBytes(t *testing.T) {
 	other, otherPriv := key(t)
 	raw := marshal(t, example(t))
 	keys := []ed25519.PublicKey{pub}
+	msg := append([]byte(domain), raw...)
 
-	// One byte changed after signing: a space the JSON reader would not mind is still refused.
-	if _, err := Verify(append(append([]byte{}, raw...), ' '), Sign(priv, raw), keys, during); code(err) != "bad_signature" {
-		t.Fatalf("changed bytes: %v", err)
-	}
-	// Signed by a key this build does not carry.
-	if _, err := Verify(raw, Sign(otherPriv, raw), keys, during); code(err) != "unknown_key" {
-		t.Fatalf("other key: %v", err)
-	}
-	// A second built-in key is enough: rotation.
-	if _, err := Verify(raw, Sign(otherPriv, raw), []ed25519.PublicKey{pub, other}, during); err != nil {
-		t.Fatalf("second key: %v", err)
-	}
-	// A signature over the bytes alone (as for an order) is not one over the list.
-	plain, _ := json.Marshal(sigFile{Format: 1, KeyID: KeyID(pub), Sig: protocol.B64.EncodeToString(ed25519.Sign(priv, raw))})
-	if _, err := Verify(raw, plain, keys, during); code(err) != "bad_signature" {
-		t.Fatalf("no domain: %v", err)
-	}
-	// A key id that names the right key over another key's signature.
-	lie, _ := json.Marshal(sigFile{Format: 1, KeyID: KeyID(pub),
-		Sig: protocol.B64.EncodeToString(ed25519.Sign(otherPriv, append([]byte(domain), raw...)))})
-	if _, err := Verify(raw, lie, keys, during); code(err) != "bad_signature" {
-		t.Fatalf("wrong key id: %v", err)
-	}
-	// The signature file itself is read strictly.
-	var sf map[string]any
-	_ = json.Unmarshal(Sign(priv, raw), &sf)
-	sf["extra"] = 1
-	if _, err := Verify(raw, marshal(t, sf), keys, during); code(err) != "bad_signature" {
-		t.Fatalf("extra field in signature: %v", err)
+	for name, c := range map[string]struct {
+		list, sig []byte
+		keys      []ed25519.PublicKey
+		want      string
+	}{
+		// One byte changed after signing: a space the JSON reader would not mind is still refused.
+		"changed bytes": {append(append([]byte{}, raw...), ' '), Sign(raw, priv), keys, "bad_signature"},
+		"other key":     {raw, Sign(raw, otherPriv), keys, "unknown_key"},
+		// A second built-in key is enough: the end of a rotation.
+		"second built-in key": {raw, Sign(raw, otherPriv), []ed25519.PublicKey{pub, other}, ""},
+		// During a rotation the list is signed by both, and a machine with only the old key takes it.
+		"both keys, old machine": {raw, Sign(raw, priv, otherPriv), keys, ""},
+		"both keys, new machine": {raw, Sign(raw, priv, otherPriv), []ed25519.PublicKey{other}, ""},
+		// A signature over the bytes alone (as for an order) is not one over the list.
+		"no domain": {raw, sigOver(t, sigBy(KeyID(pub), priv, raw)), keys, "bad_signature"},
+		// The right key's id over another key's signature.
+		"wrong key id": {raw, sigOver(t, sigBy(KeyID(pub), otherPriv, msg)), keys, "bad_signature"},
+		// A bad signature by a trusted key is never outvoted by a good one.
+		"one good, one bad": {raw, sigOver(t, sigBy(KeyID(pub), priv, msg), sigBy(KeyID(other), priv, msg)),
+			[]ed25519.PublicKey{pub, other}, "bad_signature"},
+		"same key twice": {raw, sigOver(t, sigBy(KeyID(pub), priv, msg), sigBy(KeyID(pub), priv, msg)), keys, "bad_signature"},
+		"no signature":   {raw, sigOver(t), keys, "bad_signature"},
+		"extra field":    {raw, []byte(strings.Replace(string(Sign(raw, priv)), `{"format":1`, `{"extra":1,"format":1`, 1)), keys, "bad_signature"},
+	} {
+		if _, err := Verify(c.list, c.sig, c.keys, during); code(err) != c.want {
+			t.Errorf("%s: %v, want %q", name, err, c.want)
+		}
 	}
 }
 
@@ -137,16 +145,39 @@ func TestAListIsTakenOnlyWhileValid(t *testing.T) {
 		{time.Date(2027, 2, 10, 9, 4, 0, 0, time.UTC), ""},
 		{time.Date(2027, 2, 10, 9, 6, 0, 0, time.UTC), "release_list_expired"},
 	} {
-		if _, err := Verify(raw, Sign(priv, raw), keys, c.at); code(err) != c.want {
+		if _, err := Verify(raw, Sign(raw, priv), keys, c.at); code(err) != c.want {
 			t.Fatalf("at %s: %v, want %q", c.at, err, c.want)
 		}
+	}
+}
+
+// A machine restarted after its list expired still reads it, so it keeps its packs; it installs nothing new.
+func TestAHeldListThatExpiredStillNamesThePacksButNoUpdate(t *testing.T) {
+	pub, priv := key(t)
+	raw := marshal(t, example(t))
+	later := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+	l, err := Load(raw, Sign(raw, priv), []ed25519.PublicKey{pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !l.Expired(later) || len(l.PacksFor("darwin-arm64", 1)) != 2 {
+		t.Fatal("the held list should be expired and still name its packs")
+	}
+	b, _ := l.Build("1.4.0", "darwin-arm64")
+	u := protocol.Update{Version: "1.4.0", Link: "https://storage.example.com/example-runs/" + b.Archive, SHA256: b.SHA256}
+	if _, err := l.CheckUpdate("1.3.2", "darwin-arm64", u, later); code(err) != "release_list_expired" {
+		t.Fatalf("update on an expired list: %v", err)
+	}
+	// Load still checks the signature.
+	if _, err := Load(append(raw, ' '), Sign(raw, priv), []ed25519.PublicKey{pub}); code(err) != "bad_signature" {
+		t.Fatalf("changed held list: %v", err)
 	}
 }
 
 func TestAnOlderListNeverReplacesANewerOne(t *testing.T) {
 	pub, priv := key(t)
 	raw := marshal(t, example(t))
-	l, err := Verify(raw, Sign(priv, raw), []ed25519.PublicKey{pub}, during)
+	l, err := Verify(raw, Sign(raw, priv), []ed25519.PublicKey{pub}, during)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,88 +186,118 @@ func TestAnOlderListNeverReplacesANewerOne(t *testing.T) {
 	}
 }
 
+// The program holds itself to supported: a Wedge that never sends `update` cannot keep it on a dropped version.
+func TestAProgramNoLongerSupportedTakesNoWork(t *testing.T) {
+	pub, priv := key(t)
+	raw := marshal(t, example(t))
+	l, err := Verify(raw, Sign(raw, priv), []ed25519.PublicKey{pub}, during)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.Standing("1.2.5") != nil || code(l.Standing("1.1.0")) != "update_needed" || code(l.Standing("dev")) != "update_needed" {
+		t.Fatal("standing")
+	}
+}
+
 func TestEveryRuleOfTheListIsChecked(t *testing.T) {
 	pub, priv := key(t)
 	keys := []ed25519.PublicKey{pub}
-	cases := map[string]func(m map[string]any){
-		"unknown field":         func(m map[string]any) { m["rollout"] = "now" },
-		"missing field":         func(m map[string]any) { delete(m, "storage") },
-		"format 2":              func(m map[string]any) { m["format"] = 2 },
-		"serial 0":              func(m map[string]any) { m["serial"] = 0 },
-		"too long":              func(m map[string]any) { m["expires_at"] = "2027-02-26T09:00:01Z" },
-		"ends before it starts": func(m map[string]any) { m["expires_at"] = "2027-01-10T09:00:00Z" },
-		"not UTC":               func(m map[string]any) { m["issued_at"] = "2027-01-11T10:00:00+01:00" },
-		"no programs":           func(m map[string]any) { m["programs"] = []any{} },
-		"bad version": func(m map[string]any) {
-			p := m["programs"].([]any)[0].(map[string]any)
-			p["version"], p["archive"] = "1.04.0", "ligax-node-1.04.0-linux-amd64.tar.gz"
-		},
-		"wrong archive name": func(m map[string]any) {
-			m["programs"].([]any)[0].(map[string]any)["archive"] = "other.tar.gz"
-		},
-		"windows tarball": func(m map[string]any) {
-			for _, p := range m["programs"].([]any) {
-				if p := p.(map[string]any); p["target"] == "windows-amd64" {
+	type rule struct {
+		change func(m map[string]any)
+		code   string
+		says   string
+	}
+	program := func(m map[string]any, i int) map[string]any { return m["programs"].([]any)[i].(map[string]any) }
+	pack := func(m map[string]any, i int) map[string]any { return m["packs"].([]any)[i].(map[string]any) }
+	for name, c := range map[string]rule{
+		"unknown field":         {func(m map[string]any) { m["rollout"] = "now" }, "bad_list", `unknown field "rollout"`},
+		"missing field":         {func(m map[string]any) { delete(m, "storage") }, "bad_list", `missing field "storage"`},
+		"format 2":              {func(m map[string]any) { m["format"] = 2 }, "unknown_format", "format 2"},
+		"serial 0":              {func(m map[string]any) { m["serial"] = 0 }, "bad_list", "serial 0"},
+		"too long":              {func(m map[string]any) { m["expires_at"] = "2027-02-26T09:00:01Z" }, "bad_list", "at most 45 days"},
+		"ends before it starts": {func(m map[string]any) { m["expires_at"] = "2027-01-10T09:00:00Z" }, "bad_list", "after issued_at"},
+		"not UTC":               {func(m map[string]any) { m["issued_at"] = "2027-01-11T10:00:00+01:00" }, "bad_list", "not UTC"},
+		"no programs":           {func(m map[string]any) { m["programs"] = []any{} }, "bad_list", "no program builds"},
+		"bad version": {func(m map[string]any) {
+			program(m, 0)["version"], program(m, 0)["archive"] = "1.04.0", "ligax-node-1.04.0-linux-amd64.tar.gz"
+		}, "bad_list", `program version "1.04.0"`},
+		"wrong archive name": {func(m map[string]any) { program(m, 0)["archive"] = "other.tar.gz" }, "bad_list", `"other.tar.gz" is not`},
+		"windows tarball": {func(m map[string]any) {
+			for i := range m["programs"].([]any) {
+				if p := program(m, i); p["target"] == "windows-amd64" {
 					p["archive"] = strings.Replace(p["archive"].(string), ".zip", ".tar.gz", 1)
 				}
 			}
-		},
-		"build twice": func(m map[string]any) {
-			ps := m["programs"].([]any)
-			m["programs"] = append(ps, ps[0])
-		},
-		"supported not built": func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.1.0"} },
-		"current unsupported": func(m map[string]any) { m["supported"] = []any{"1.3.2"} },
-		"four supported":      func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.3.2", "1.2.5", "1.4.0"} },
-		"pack with both shapes": func(m map[string]any) {
-			m["packs"].([]any)[0].(map[string]any)["archive"] = "x.tar.gz"
-		},
-		"image on a Mac": func(m map[string]any) {
+		}, "bad_list", "windows-amd64.zip"},
+		"build twice": {func(m map[string]any) {
+			m["programs"] = append(m["programs"].([]any), program(m, 0))
+		}, "bad_list", "linux-amd64 twice"},
+		"supported not built":     {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.3.2", "1.1.0"} }, "bad_list", `"1.1.0" is out of place`},
+		"a build not supported":   {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.3.2"} }, "bad_list", "every program version"},
+		"supported out of order":  {func(m map[string]any) { m["supported"] = []any{"1.3.2", "1.4.0", "1.2.5"} }, "bad_list", `"1.4.0" is out of place`},
+		"supported named twice":   {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.4.0", "1.2.5"} }, "bad_list", `"1.4.0" is out of place`},
+		"four supported":          {func(m map[string]any) { m["supported"] = []any{"1.4.0", "1.3.2", "1.2.5", "1.2.4"} }, "bad_list", "at most three"},
+		"pack with both shapes":   {func(m map[string]any) { pack(m, 0)["archive"] = "x.tar.gz" }, "bad_list", `unknown field "archive"`},
+		"image by tag":            {func(m map[string]any) { pack(m, 0)["image"] = "latest" }, "bad_list", "manifest digest"},
+		"pack twice":              {func(m map[string]any) { m["packs"] = append(m["packs"].([]any), pack(m, 1)) }, "bad_list", "spec 1 twice"},
+		"pack spec 0":             {func(m map[string]any) { pack(m, 1)["spec"] = 0 }, "bad_list", "spec 0"},
+		"pack size 0":             {func(m map[string]any) { pack(m, 1)["size"] = 0 }, "bad_list", "sha256 and size"},
+		"pack archive of another": {func(m map[string]any) { pack(m, 1)["archive"] = "train-mlx-0.3.0-darwin-arm64-metal.tar.gz" }, "bad_list", "sha256 and size"},
+		"bad storage": {func(m map[string]any) {
+			m["storage"] = []any{map[string]any{"host": "localhost", "name": "runs"}}
+		}, "bad_list", "storage localhost/runs"},
+		"image on a Mac": {func(m map[string]any) {
 			m["packs"] = append(m["packs"].([]any), map[string]any{"engine": "train-mlx", "version": "0.3.0",
 				"target": "darwin-arm64-gpu", "spec": 1, "image": "sha256:" + strings.Repeat("a", 64)})
-		},
-		"image by tag": func(m map[string]any) {
-			m["packs"].([]any)[0].(map[string]any)["image"] = "latest"
-		},
-		"pack twice": func(m map[string]any) {
-			ps := m["packs"].([]any)
-			m["packs"] = append(ps, ps[1])
-		},
-		"pack spec 0": func(m map[string]any) { m["packs"].([]any)[1].(map[string]any)["spec"] = 0 },
-		"pack size 0": func(m map[string]any) { m["packs"].([]any)[1].(map[string]any)["size"] = 0 },
-		"bad storage": func(m map[string]any) {
-			m["storage"] = []any{map[string]any{"host": "localhost", "name": "runs"}}
-		},
-	}
-	for name, change := range cases {
+		}, "bad_list", "manifest digest"},
+	} {
 		m := example(t)
-		change(m)
+		c.change(m)
 		raw := marshal(t, m)
-		_, err := Verify(raw, Sign(priv, raw), keys, during)
-		if err == nil {
-			t.Errorf("%s: taken", name)
+		_, err := Verify(raw, Sign(raw, priv), keys, during)
+		if code(err) != c.code || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: %v, want %s saying %q", name, err, c.code, c.says)
 		}
-		t.Logf("%s: %v", name, err)
 	}
 	// A repeated key is refused even where Go's reader would keep the last one.
 	raw := marshal(t, example(t))
 	twice := []byte(strings.Replace(string(raw), `"serial":42`, `"serial":42,"serial":43`, 1))
-	if _, err := Verify(twice, Sign(priv, twice), keys, during); code(err) != "bad_list" {
+	if _, err := Verify(twice, Sign(twice, priv), keys, during); code(err) != "bad_list" {
 		t.Fatalf("repeated key: %v", err)
+	}
+	// Two packs of one engine for two specs are allowed: each supported program keeps one it speaks.
+	m := example(t)
+	p2 := map[string]any{}
+	for k, v := range pack(m, 2) {
+		p2[k] = v
+	}
+	p2["spec"] = 2
+	m["packs"] = append(m["packs"].([]any), p2)
+	raw = marshal(t, m)
+	l, err := Verify(raw, Sign(raw, priv), keys, during)
+	if err != nil || len(l.PacksFor("darwin-arm64", 2)) != 1 || len(l.PacksFor("darwin-arm64", 1, 2)) != 3 {
+		t.Fatalf("two specs: %v", err)
 	}
 }
 
 func TestAnUpdateTakesItsHashFromTheList(t *testing.T) {
 	pub, priv := key(t)
 	raw := marshal(t, example(t))
-	l, err := Verify(raw, Sign(priv, raw), []ed25519.PublicKey{pub}, during)
+	l, err := Verify(raw, Sign(raw, priv), []ed25519.PublicKey{pub}, during)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b, _ := l.Build("1.4.0", "darwin-arm64")
-	good := protocol.Update{Version: "1.4.0", Link: "https://storage.example.com/example-runs/" + b.Archive, SHA256: b.SHA256}
+	link := "https://storage.example.com/example-runs/releases/" + b.Archive
+	good := protocol.Update{Version: "1.4.0", Link: link, SHA256: b.SHA256}
 	if got, err := l.CheckUpdate("1.3.2", "darwin-arm64", good, during); err != nil || got.Archive != b.Archive {
 		t.Fatalf("good update: %v", err)
+	}
+	// A signed storage link carries its signature in the query; the file is the same.
+	signed := good
+	signed.Link = link + "?X-Goog-Signature=ab&X-Goog-Expires=600"
+	if _, err := l.CheckUpdate("1.3.2", "darwin-arm64", signed, during); err != nil {
+		t.Fatalf("signed link: %v", err)
 	}
 	for name, c := range map[string]struct {
 		running string
@@ -244,12 +305,14 @@ func TestAnUpdateTakesItsHashFromTheList(t *testing.T) {
 		at      time.Time
 		want    string
 	}{
-		"not listed": {"1.3.2", protocol.Update{Version: "1.5.0", Link: good.Link, SHA256: good.SHA256}, during, "not_in_release_list"},
-		"downgrade":  {"1.4.0", protocol.Update{Version: "1.3.2", Link: good.Link, SHA256: good.SHA256}, during, "downgrade"},
-		"same":       {"1.4.0", good, during, "downgrade"},
-		"other hash": {"1.3.2", protocol.Update{Version: "1.4.0", Link: good.Link, SHA256: strings.Repeat("0", 64)}, during, "mismatch"},
-		"other file": {"1.3.2", protocol.Update{Version: "1.4.0", Link: "https://storage.example.com/example-runs/x.tar.gz", SHA256: good.SHA256}, during, "mismatch"},
-		"expired":    {"1.3.2", good, time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC), "release_list_expired"},
+		"not listed":    {"1.3.2", protocol.Update{Version: "1.5.0", Link: link, SHA256: b.SHA256}, during, "not_in_release_list"},
+		"downgrade":     {"1.4.0", protocol.Update{Version: "1.3.2", Link: link, SHA256: b.SHA256}, during, "downgrade"},
+		"same":          {"1.4.0", good, during, "downgrade"},
+		"other hash":    {"1.3.2", protocol.Update{Version: "1.4.0", Link: link, SHA256: strings.Repeat("0", 64)}, during, "mismatch"},
+		"other file":    {"1.3.2", protocol.Update{Version: "1.4.0", Link: "https://storage.example.com/example-runs/x.tar.gz", SHA256: b.SHA256}, during, "mismatch"},
+		"name in query": {"1.3.2", protocol.Update{Version: "1.4.0", Link: "https://storage.example.com/example-runs/x.tar.gz?f=/" + b.Archive, SHA256: b.SHA256}, during, "mismatch"},
+		"other target":  {"1.3.2", protocol.Update{Version: "1.4.0", Link: strings.Replace(link, "darwin", "linux", 1), SHA256: b.SHA256}, during, "mismatch"},
+		"expired":       {"1.3.2", good, time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC), "release_list_expired"},
 	} {
 		if _, err := l.CheckUpdate(c.running, "darwin-arm64", c.u, c.at); code(err) != c.want {
 			t.Errorf("%s: %v, want %s", name, err, c.want)

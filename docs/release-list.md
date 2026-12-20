@@ -15,7 +15,7 @@ before M8 starts; a change after that is a new `format`.
 | File | What it is |
 |---|---|
 | `release-list.json` | The list. Its exact bytes are what is signed; nothing re-encodes it before checking |
-| `release-list.json.sig` | `{"format": 1, "key_id": "<16 hex>", "sig": "<base64url, no padding>"}` |
+| `release-list.json.sig` | `{"format": 1, "sigs": [{"key_id": "<16 hex>", "sig": "<base64url, no padding>"}]}`: one signature, or two during a key rotation |
 
 The signature is Ed25519 over `ligax-release-list\x00` followed by the list's bytes. The prefix keeps a signature
 made for something else (an order, a package) from ever passing as a list. `key_id` is the first 8 bytes of the
@@ -23,22 +23,34 @@ SHA-256 of the 32-byte public key, in hex. It is worked out from the key, never 
 one key and be checked against another.
 
 **Keys.** Release builds carry up to two public keys (`-X main.releaseKeys=<base64url>,<base64url>`). A list is
-taken only when its signature checks out against the key its `key_id` names, and that key is one of the built-in
-ones. Rotation: release a program that carries the old key and the new one, wait until every supported version
-carries both (R6.3: three releases), then sign with the new key and drop the old one in the next release. The
-private key stays offline or in a KMS key that only the signer can use. The order key cannot sign a list, and
-Wedge's answers cannot supply a hash.
+taken when at least one of its signatures is by a built-in key and checks out. A signature by a key the build does
+not carry is passed over; a signature by a key it does carry that does not check out refuses the whole list, even
+when the other one holds, because it means the file was changed. The private keys stay offline or in a KMS key
+only the signer can use. The order key cannot sign a list, and Wedge's answers cannot supply a hash.
+
+**Rotation.** 1) Release a program that carries the old key and the new one. 2) From then on the signer signs every
+list with **both** keys, so a machine that carries only the old key keeps taking lists. 3) Once every supported
+version carries both keys (R6.3: three releases), sign with the new key only, and drop the old key from the next
+release. A machine still on a build with only the old key after step 3 is more than three releases behind, so it
+is already out of `supported` and takes no work; it is put right by installing again from LigaX's screen.
+
+**A leaked key.** Whoever holds a leaked key can sign a list naming any code, with a serial above every real one,
+and every machine whose build trusts that key would take it. Nothing in the list can undo that. What limits it: the
+list still has to be fetched from the release address (the thief also needs to write there, or to be on the
+machine's network path), and LigaX releases at once a program signed with the other key that drops the leaked one,
+then tells customers to update. This is why the keys stay offline or in a KMS key the signer alone can use: a leak
+is the event to prevent; recovering from one is slow.
 
 **Why a list is not taken** (`internal/release`, shown by `ligax-node check`):
 
 | Code | When |
 |---|---|
-| `bad_signature` | the signature file is malformed, or the signature does not match the list's bytes |
-| `unknown_key` | the `key_id` is not one of the build's keys |
+| `bad_signature` | the signature file is malformed, or a signature by a built-in key does not match the list's bytes |
+| `unknown_key` | no signature is by one of the build's keys |
 | `unknown_format` | `format` is not one this program reads |
 | `bad_list` | any rule below is broken |
 | `not_yet_valid`, `release_list_expired` | the time is outside `issued_at` … `expires_at` |
-| `old_serial` | the serial is not above the one the machine holds |
+| `old_serial` | the serial is not above the highest the machine has taken |
 
 ## The list
 
@@ -58,10 +70,10 @@ Wedge's answers cannot supply a hash.
 | Field | Rule |
 |---|---|
 | `format` | `1`. A program refuses a format it does not know, so a new one ships after the programs that read it |
-| `serial` | A whole number above 0. The program keeps the highest serial it has taken and refuses any list at or below it. Two lists never share a serial |
+| `serial` | A whole number above 0, at most 2^53. The program stores the highest serial it has taken, in its own file (never worked out again from the list it holds), and refuses any list at or below it. Two lists never share a serial |
 | `issued_at`, `expires_at` | RFC 3339, UTC. `expires_at` is after `issued_at` and at most 45 days later. A list is taken only between the two, with 5 minutes' allowance for clocks |
 | `programs` | Each program build this list offers, below. The newest version is the current one |
-| `supported` | The versions Wedge still gives work to: the current one and the two before it (R6.3). Each is in `programs`. Wedge shows "Update needed" for any other version |
+| `supported` | Every version in `programs`, newest first, at most three: the current one and the two before it (R6.3). The list offers no build it does not support, so a version pulled for a flaw leaves both fields. A program not in `supported` takes no new work (below) |
 | `packs` | Each engine pack, below |
 | `storage` | Where order links may point: `{"host", "name"}` buckets, `protocol.Storage`'s shape (it moves here from the build flags and `join --storage`) |
 
@@ -92,7 +104,10 @@ entry per version and target.
 `spec` is the `engine/SPEC.md` version the pack speaks; a program uses only packs whose spec it speaks. A native
 pack (a Mac, Windows) has `archive`, `sha256` and `size`, and its name follows `native.go`'s rule. A container pack
 (Linux) has `image`: the manifest digest only. The registry path is built into the program, so the list cannot
-point a machine at another registry. One entry per engine and target.
+point a machine at another registry.
+
+One entry per engine, target and spec. While the supported programs speak different specs, the list carries a pack
+for each spec any of them speaks, so none of them is left without one; a program takes the highest spec it speaks.
 
 ## What reads it, and when
 
@@ -106,23 +121,29 @@ checks the signature itself.
   could not fetch and check itself);
 - and at least once every 6 hours.
 
-It keeps the last list it took, with its signature, in the state folder, and checks them again at every start.
-From the list it takes:
+It keeps the last list it took, with its signature, in the state folder, and the highest serial it has taken in a file
+of its own. At every start it checks the held list's signatures and rules again, but not its dates (`release.Load`):
+a list that has expired since still names the packs the machine runs. From the list it takes:
 - the packs for its own target, which replace today's `join --packs` (kept for test machines, refused once a list
   has been taken);
 - the storage list, which replaces the `--storage` build flag and `join --storage`.
 
 A list that fails any check leaves the machine on the list it had, and `ligax-node check` says why.
 
-**An expired list.** When the list a machine holds expires, it keeps running the packs it has, because stopping every
-customer's work when the signer is late would turn a missed signing into an outage. It installs nothing new
-(no update, no new pack) until it holds a fresh list. `ligax-node check` and the heartbeat say `release_list_expired`,
-so Wedge shows it.
+**A program no longer supported.** When the list a machine holds does not name the running version in `supported`,
+the program takes no new work and says `update_needed` in its heartbeat and in `ligax-node check` (running work
+finishes). It checks this itself, so a Wedge that never sends `update` cannot keep a machine on a dropped version.
+
+**An expired list.** When the list a machine holds expires, it keeps running the packs it has, through restarts too,
+because stopping every customer's work when the signer is late would turn a missed signing into an outage. It installs
+nothing new (no update, no new pack) until it holds a fresh list. `ligax-node check` and the heartbeat say
+`release_list_expired`, so Wedge shows it. A machine whose list expired more than 45 days ago may still be on a
+version since dropped: `supported` is read from the list it holds, so it keeps working until a fresh list arrives.
 
 **Wedge** reads the same two files from the same address, checks them with the same public keys, and keeps the
 highest serial. It uses the list for:
 - `supported` and "Update needed" (R6.3);
-- the `update` order, which it sends only for a version in `programs`;
+- the `update` order, which it sends only for a version in `supported`;
 - the version and serial each machine reports in its heartbeat.
 
 Wedge's engine ↔ hardware table (R1.4) can only switch a pairing **off** for a pack the list names. A pairing that is
@@ -135,15 +156,16 @@ name from the list, never from the order. It refuses the order with:
 
 | Code | When |
 |---|---|
-| `not_in_release_list` | the version has no build for this target |
+| `not_in_release_list` | the version has no build for this target, or is not supported |
 | `downgrade` | the version is not newer than the running one |
 | `release_list_expired` | the list the machine holds has expired |
-| `mismatch` | the order's `link` does not end in the list's archive name, or its `sha256` differs |
+| `mismatch` | the last part of the order's `link` path is not the list's archive name (the query, where a signed storage link keeps its signature, is not read), or its `sha256` differs |
 
 Format 1 keeps `link` and `sha256` in the order so the protocol does not change. Protocol v3 can drop them.
 
 The update itself follows R6.2: download, check the hash and size, switch, health check, and go back to the
-version it had if the health check fails. Going back is local and needs no order.
+version it had if the health check fails. Going back is local and needs no order, and is not a downgrade: the
+program goes back to the build it was already running, which it kept.
 
 ## Rollout is outside the signed bytes, on purpose
 
@@ -151,26 +173,37 @@ R6.2 sends each release to LigaX's boxes first and to customers a week later, an
 up a release. That is Wedge's choice of **when** to send an `update` order, and it is advisory: it is not in the
 signed list.
 
-The reason: holding or speeding up a release must not need the offline key. The bound is the signed list. Wedge can
-only offer versions in `programs`, the program refuses anything older than it runs, and every build in the list is
-LigaX-signed code. So the most a taken-over Wedge can do with rollout is send a customer a signed release a week
-early, or hold one back. Holding back cannot go on forever: once a version drops out of `supported`, the next list
-stops offering it.
+The reason: holding or speeding up a release must not need the offline key. The bound is the signed list, checked on
+the machine:
+- the program updates only to a version in `supported` and newer than the one it runs;
+- every build in the list is LigaX-signed code;
+- a program whose own version is not in `supported` takes no new work.
+
+So the most a taken-over Wedge can do with rollout is send a customer a signed release a week early, or hold one
+back until that version leaves `supported`. From then on the machine stops taking work and says `update_needed`;
+it does not keep running dropped code for customers. To make the machine update by itself in that case, the
+program can fetch `Current()` from the release address on its own, which R6.2 brings in stage 4.
 
 ## Packs a machine no longer needs
 
-After a new list is taken, the program removes from `packs/` every archive and unpacked folder that neither this
-list nor the one before it names for this target, and that no run is using. The one before is kept, so a machine
-that goes back after a failed update still has its packs. A Linux machine does the same for images it pulled, by
-digest.
+After a new list is taken, the program removes from `packs/` every archive and unpacked folder that this list does
+not name for this target, except:
+- what a run is using;
+- the packs the running program uses, until a new version has passed its health check, so a machine that goes back
+  after a failed update still has its packs.
+
+A Linux machine does the same for the images it pulled, by digest.
 
 ## The install script
 
 The install script is lane 1's M8 (R6.1). It stays about one screen long and public, and it checks the program
 before running it. For Linux the proposal is:
 - the script carries the release public key;
-- it fetches the list and its signature, and checks them with `openssl pkeyutl -verify -rawin` (OpenSSL 3, present
-  on every supported distribution);
+- it fetches the list and its signature, and checks one signature with
+  `openssl pkeyutl -verify -pubin -inkey <key.pem> -rawin -in <msg> -sigfile <sig.bin>` (OpenSSL 3), where `<msg>`
+  is `printf 'ligax-release-list\0'` followed by the list's bytes, and `<sig.bin>` is the `sig` value turned into
+  64 raw bytes (`-` → `+`, `_` → `/`, padding restored, then base64-decoded). These steps are not yet run against
+  a real list; lane 1 confirms them with the script in M8;
 - it checks the archive's SHA-256 against the list's entry for its target, and only then unpacks and runs it.
 
 On a Mac and on Windows the installer packages are signed by Apple and Microsoft (R6a.9), and the program checks
