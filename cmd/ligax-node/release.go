@@ -141,6 +141,13 @@ var releaseFixes = map[string]string{
 	"release_list_unreadable": "The release list this machine keeps cannot be read, and was not used. It is fetched again.",
 }
 
+// heldNoneFixes replaces releaseFixes for a refusal reason when the machine holds no list: the codes are the
+// same, but "the list on this machine" and "older than the one it has" would then be untrue.
+var heldNoneFixes = map[string]string{
+	"release_list_expired": "The release list at LigaX's address has expired, so it was not taken; the machine waits for a fresh one.",
+	"old_serial":           "The release list offered was older than one this machine took before, and was not used.",
+}
+
 // releaseCheck is what `ligax-node check` prints for the release list, one line each: where the machine
 // stands, and why the last list fetched was refused (saved by the service, release.ReasonFile). None when
 // all is well or the build uses no list.
@@ -158,11 +165,14 @@ func releaseCheck(dir string) []string {
 	}
 	_ = h.Open()
 	var out []string
-	for _, code := range []string{h.Problem(), h.Reason()} {
+	problem := h.Problem()
+	for i, code := range []string{problem, h.Reason()} {
 		if code == "" || (len(out) > 0 && strings.HasSuffix(out[0], "("+code+")")) {
 			continue
 		}
-		if fix, ok := releaseFixes[code]; ok {
+		if fix, ok := heldNoneFixes[code]; ok && i == 1 && problem == "no_release_list" {
+			out = append(out, fmt.Sprintf("%s (%s)", fix, code))
+		} else if fix, ok := releaseFixes[code]; ok {
 			out = append(out, fmt.Sprintf("%s (%s)", fix, code))
 		} else {
 			out = append(out, code)

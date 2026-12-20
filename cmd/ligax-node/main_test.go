@@ -1,9 +1,13 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/ligaxai/ligax-node/internal/release"
+	"github.com/ligaxai/ligax-node/internal/state"
 	"github.com/ligaxai/ligax-node/protocol"
 )
 
@@ -74,5 +78,28 @@ func TestAReleaseBuildNeedsItsAddress(t *testing.T) {
 	releaseAddress = "https://releases.example.com/ligax"
 	if h, err := newHolder(t.TempDir()); h == nil || err != nil {
 		t.Fatalf("a release build: %v", err)
+	}
+}
+
+// With no list held, check says so, and gives the last refusal in words true of a machine that holds none.
+func TestCheckWithNoListHeldDoesNotSpeakOfAListOnTheMachine(t *testing.T) {
+	oldKeys, oldAddr := releaseKeys, releaseAddress
+	defer func() { releaseKeys, releaseAddress = oldKeys, oldAddr }()
+	pub := make([]byte, 32)
+	pub[0] = 1
+	releaseKeys, releaseAddress = protocol.B64.EncodeToString(pub), "https://releases.example.com/ligax"
+	dir := t.TempDir()
+	if got := releaseCheck(dir); got != nil {
+		t.Fatalf("before join: %v", got)
+	}
+	if err := (&state.Store{Dir: dir}).SaveMachine(state.Machine{MachineID: "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, release.ReasonFile), []byte("release_list_expired\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := releaseCheck(dir)
+	if len(got) != 2 || !strings.HasSuffix(got[0], "(no_release_list)") || got[1] != heldNoneFixes["release_list_expired"]+" (release_list_expired)" {
+		t.Fatalf("got %q", got)
 	}
 }

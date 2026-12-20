@@ -72,7 +72,7 @@ is the event to prevent; recovering from one is slow.
 | Field | Rule |
 |---|---|
 | `format` | `1`. A program refuses a format it does not know, so a new one ships after the programs that read it |
-| `serial` | A whole number above 0, at most 2^53. The program stores the highest serial it has taken, in its own file (never worked out again from the list it holds), and refuses any list at or below it. Two lists never share a serial |
+| `serial` | A whole number above 0, at most 2^53. The program stores the highest serial it has taken, in its own file (never worked out again from the list it holds), and refuses any list below it, or at it unless that is the list it last took and lost from disk. Two lists never share a serial |
 | `issued_at`, `expires_at` | RFC 3339, UTC. `expires_at` is after `issued_at` and at most 45 days later. A list is taken only between the two, with 5 minutes' allowance for clocks |
 | `programs` | Each program build this list offers, below. The newest version is the current one |
 | `supported` | Every version in `programs`, newest first, at most three: the current one and the two before it (R6.3). The list offers no build it does not support, so a version pulled for a flaw leaves both fields. A program not in `supported` takes no new work (below) |
@@ -108,7 +108,8 @@ pack (a Mac, Windows) has `archive`, `sha256` and `size`, and its name follows `
 (Linux) has `image`: the manifest digest only. The registry path is built into the program, so the list cannot
 point a machine at another registry.
 
-One entry per engine, target and spec. While the supported programs speak different specs, the list carries a pack
+One entry per engine, target and spec, and no two entries name the same `archive` (a machine keeps an archive under
+its name, so one name must mean one set of bytes; a list that repeats one is refused `bad_list`). While the supported programs speak different specs, the list carries a pack
 for each spec any of them speaks, so none of them is left without one; a program takes the highest spec it speaks.
 
 ## What reads it, and when
@@ -270,3 +271,4 @@ the list itself from its first start.
 7. Pruning and lane 1's self-test (`prepare`/`selftest` chores, M4d) share one guard: `Prune` does nothing while
    `m.chore != ""` (read under `m.mu`) and leaves the clean-up to the next list or start. Whichever branch reaches
    main second adds the check.
+8. No two pack entries name the same `archive`; Wedge's reader refuses such a list too.
