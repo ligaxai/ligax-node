@@ -36,8 +36,21 @@ func TestKillEndsThePackAndItsChildrenAtOnce(t *testing.T) {
 	if time.Since(began) > 5*time.Second {
 		t.Fatal("Kill waited for a grace period")
 	}
-	if err := syscall.Kill(-pid, 0); err == nil {
+	if !groupGone(pid) {
 		t.Fatal("the pack's child outlived Kill")
 	}
 	r.Kill() // ended: nothing to do, and the pid may belong to someone else now
+}
+
+// groupGone waits for a killed process group to be gone. A killed child is a zombie until its new parent
+// reaps it (on Linux, init or a subreaper, in its own time), and a signal to a zombie's group still
+// succeeds, so one look straight after the kill can see a group that is already dead.
+func groupGone(pgid int) bool {
+	for i := 0; i < 250; i++ {
+		if syscall.Kill(-pgid, 0) != nil {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return false
 }

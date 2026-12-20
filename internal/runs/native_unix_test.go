@@ -65,7 +65,7 @@ func TestAPackLeftByAKilledProgramIsEndedByRemove(t *testing.T) {
 		cmd.Process.Kill()
 		t.Fatal("the recorded pack outlived Remove")
 	}
-	if err := syscall.Kill(-cmd.Process.Pid, 0); err == nil {
+	if !groupGone(cmd.Process.Pid) {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		t.Fatal("the pack's child outlived Remove")
 	}
@@ -187,4 +187,16 @@ func TestARunTrainsFromANativePack(t *testing.T) {
 			}
 		})
 	}
+}
+
+// groupGone waits for a killed process group to be gone: a killed child stays a zombie until its new parent
+// (init, on Linux) reaps it, and its group still takes signals until then.
+func groupGone(pgid int) bool {
+	for i := 0; i < 250; i++ {
+		if syscall.Kill(-pgid, 0) != nil {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return false
 }
