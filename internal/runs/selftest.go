@@ -231,6 +231,9 @@ func (m *Manager) Due(ctx context.Context) {
 			return // too little free for a run: tried again at a later heartbeat
 		}
 	}
+	if _, known := m.hardware(ctx); !known {
+		return // tried again at a later heartbeat
+	}
 	key := m.testKey(ctx)
 	if s, ok := m.saved(); ok && s.Key == key {
 		return
@@ -451,28 +454,31 @@ func (m *Manager) testGuard(stop func()) *guard.Guard {
 // hwEvery is how often the hardware is read again for the key: a GPU removed shows within this.
 const hwEvery = 10 * time.Minute
 
-func (m *Manager) hardware(ctx context.Context) string {
+// hardware is the machine's hardware for the key, and whether it is known. A failed read (nvidia-smi
+// timing out, as a first call often does while the driver wakes) keeps the last good one; with none
+// yet, it is not known and is read again next time, so no test is keyed on a guess.
+func (m *Manager) hardware(ctx context.Context) (string, bool) {
 	if m.Hardware == nil {
-		return ""
+		return "", true
 	}
 	m.hwMu.Lock()
 	defer m.hwMu.Unlock()
 	if m.hwAt.IsZero() || time.Since(m.hwAt) > hwEvery {
-		// A failed read (nvidia-smi timing out) keeps the last good one: it would otherwise hide the
-		// result and start a second test until the tool answered again.
-		if hw, ok := m.Hardware(ctx); ok || m.hwAt.IsZero() {
-			m.hw = hw
+		if hw, ok := m.Hardware(ctx); ok {
+			m.hw, m.hwAt = hw, time.Now()
+		} else if !m.hwAt.IsZero() {
+			m.hwAt = time.Now() // the last good one stands until the next try
 		}
-		m.hwAt = time.Now()
 	}
-	return m.hw
+	return m.hw, !m.hwAt.IsZero()
 }
 
 // testKey names what a result was proved with: this program, each pack, each base, the hardware and the
 // machine's own policy. Any of them changed, the stored result is not sent and the test runs again.
 func (m *Manager) testKey(ctx context.Context) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v2\x00%s\x00hw\x00%s\x00", m.Version, m.hardware(ctx))
+	hw, _ := m.hardware(ctx)
+	fmt.Fprintf(h, "v2\x00%s\x00hw\x00%s\x00", m.Version, hw)
 	for _, eng := range sortedKeys(m.Packs) {
 		fmt.Fprintf(h, "pack\x00%s\x00%s\x00", eng, m.Packs[eng])
 	}

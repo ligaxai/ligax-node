@@ -313,7 +313,7 @@ func run() error {
 			for _, g := range gpus {
 				mem := uint64(0)
 				if g.MemoryTotal != nil {
-					mem = *g.MemoryTotal >> 10 // whole GB (nvidia-smi says MiB)
+					mem = *g.MemoryTotal >> 30 // whole GB (host.GPU holds bytes)
 				}
 				names = append(names, fmt.Sprintf("%s:%d", g.Name, mem))
 			}

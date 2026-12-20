@@ -301,3 +301,32 @@ func TestLeavingEndsABaseFetchAndLeavesNoFiles(t *testing.T) {
 		t.Fatal("a base was taken after the machine left")
 	}
 }
+
+func TestAFailedHardwareReadKeepsTheLastGoodOneAndNoneYetStartsNoTest(t *testing.T) {
+	r := newRig(t, "ok")
+	reads := []struct {
+		hw string
+		ok bool
+	}{{"", false}, {"gpu:24|64", true}, {"", false}}
+	n := 0
+	r.m.Hardware = func(context.Context) (string, bool) { x := reads[min(n, len(reads)-1)]; n++; return x.hw, x.ok }
+	if hw, known := r.m.hardware(context.Background()); known || hw != "" {
+		t.Fatalf("a failed first read was taken as known: %q", hw)
+	}
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	r.m.Due(context.Background()) // nothing held yet; Prepare below calls Due after the fetch
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+	r.m.hwMu.Lock()
+	r.m.hwAt = time.Now().Add(-2 * hwEvery) // due to be read again: the read fails
+	r.m.hwMu.Unlock()
+	if hw, known := r.m.hardware(context.Background()); !known || hw != "gpu:24|64" {
+		t.Fatalf("the last good read was not kept: %q %v", hw, known)
+	}
+	if s := selftestOf(t, r.m); s == nil || s.State != "passed" {
+		t.Fatalf("a failed read hid the result: %+v", s)
+	}
+}
