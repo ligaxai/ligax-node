@@ -178,6 +178,9 @@ func (n *Native) Pull(ctx context.Context, ref string) error {
 // Command is pack.json's command, found inside the pack's folder. A native pack sees the machine's own
 // paths; on a Mac the mounts are the only folders of the program's own it may open (pack-exec's sandbox).
 func (n *Native) Command(ref, name string, mounts []Mount) ([]string, error) {
+	if n.confined && n.Exe == "" {
+		return nil, errors.New("this program's own path cannot be found, so the pack cannot be started in its sandbox")
+	}
 	m := packRef.FindStringSubmatch(ref)
 	if m == nil {
 		return nil, CheckPack(ref)
@@ -202,9 +205,6 @@ func (n *Native) Command(ref, name string, mounts []Mount) ([]string, error) {
 		return nil, fmt.Errorf("pack.json's command %q is not a file in the pack", pj.Command[0])
 	}
 	cmd := append([]string{filepath.Join(dest, man.Root, filepath.FromSlash(rel))}, pj.Command[1:]...)
-	if n.confined && n.Exe == "" {
-		return nil, errors.New("this program's own path cannot be found, so the pack cannot be started in its sandbox")
-	}
 	if n.Exe != "" {
 		wrap := []string{n.Exe, "pack-exec", n.Dir, name, "--read", dest}
 		for _, m := range mounts {

@@ -51,9 +51,44 @@ func sandboxProbe(a []string) {
 	}
 	try("exec-open", start("/usr/bin/open", "-h"))
 	try("exec-osascript", start("/usr/bin/osascript", "-e", "1"))
-	err = os.Rename(a[2], a[2]+".moved")
+	// Into the temp folder, which the pack may write: the move a pack would make.
+	moved := filepath.Join(os.TempDir(), "ligax-probe-out-"+fmt.Sprint(os.Getpid()))
+	err = os.Rename(a[2], moved)
 	if err == nil {
-		os.Rename(a[2]+".moved", a[2])
+		os.Rename(moved, a[2])
 	}
 	try("move-out", err)
+	// Through the system's own Python, when it has one (pythonProbes): opening an app through the LaunchServices
+	// API, not the open command, and reaching the background download service, which makes requests from
+	// outside the sandbox.
+	for _, p := range pythonProbes {
+		out, err := exec.Command("/usr/bin/python3", "-I", "-c", p.code, os.TempDir()).Output()
+		if err == nil && string(out) != "ok\n" {
+			err = fmt.Errorf("%s", out)
+		}
+		try(p.name, err)
+	}
+}
+
+// pythonProbes run with the system's Python and print ok when what they try works.
+var pythonProbes = []struct{ name, code string }{
+	{"lsopen-api", `import ctypes, os, sys
+app = os.path.join(sys.argv[1], "ligax-probe-%d.app" % os.getpid())
+os.makedirs(app + "/Contents/MacOS")
+open(app + "/Contents/Info.plist", "w").write('<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>p</string><key>CFBundleIdentifier</key><string>ai.ligax.probe</string></dict></plist>')
+open(app + "/Contents/MacOS/p", "w").write("#!/bin/sh\nexit 0\n"); os.chmod(app + "/Contents/MacOS/p", 0o755)
+cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+ls = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+cf.CFURLCreateWithFileSystemPath.restype = ctypes.c_void_p
+cf.CFURLCreateWithFileSystemPath.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_bool]
+ls.LSOpenCFURLRef.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+u = cf.CFURLCreateWithFileSystemPath(None, cf.CFStringCreateWithCString(None, app.encode(), 0x08000100), 0, True)
+print("ok" if ls.LSOpenCFURLRef(u, None) == 0 else "denied")`},
+	{"svc-nsurlsessiond", `import ctypes
+lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+port = ctypes.c_uint()
+kr = lib.bootstrap_look_up(ctypes.c_uint.in_dll(lib, "bootstrap_port"), b"com.apple.nsurlsessiond", ctypes.byref(port))
+print("ok" if kr == 0 else "denied")`},
 }

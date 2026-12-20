@@ -19,8 +19,16 @@ func killGroup(cmd *exec.Cmd) {
 	_ = cmd.Process.Kill()
 }
 
-// started and release matter on Windows only (its Job Object); a process group needs neither, and the
+// started matters on Windows only (its Job Object); a process group needs nothing at the start, and the
 // memory limit is not enforced here (Pack.MemoryLimit).
 func started(*exec.Cmd, uint64) error { return nil }
 
-func release(*exec.Cmd) {}
+// release ends whatever the pack left in its group once the pack itself has been waited for, as closing the
+// job does on Windows: a pack that exits normally must not leave a child working on in the run's folders.
+// It runs straight after the wait: a group id is not handed out again while any member is alive, and pids
+// are given out in turn, so in that moment the group is the pack's or no one's.
+func release(cmd *exec.Cmd) {
+	if cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+}

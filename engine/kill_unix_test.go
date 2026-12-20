@@ -54,3 +54,27 @@ func groupGone(pgid int) bool {
 	}
 	return false
 }
+
+// A pack that ends normally leaves nothing behind: a child it started in the background, with its output
+// closed, is ended with it (on Windows the job does this).
+func TestAChildLeftByAPackThatEndedIsEnded(t *testing.T) {
+	p := Pack{Command: []string{"/bin/sh", "-c",
+		`sleep 60 >/dev/null 2>&1 </dev/null & echo $! ; echo '{"t":"result","ok":true}'`}}
+	r, err := p.Start(context.Background(), "train", map[string]any{"v": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Discard()
+	pid := r.cmd.Process.Pid
+	done := make(chan Event, 1)
+	go func() { done <- r.Final() }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pack did not end")
+	}
+	<-r.exited
+	if !groupGone(pid) {
+		t.Fatal("a child of the pack outlived it")
+	}
+}

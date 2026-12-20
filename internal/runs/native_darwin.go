@@ -13,13 +13,15 @@ import (
 const sandboxExec = "/usr/bin/sandbox-exec"
 
 // packProfile is what a native pack may do on a Mac. Later rules win. Everything is allowed but:
-//   - any network, which a trainer never needs (R5.5: the program brings the data in), and name lookups,
-//     which would carry data out as DNS queries;
+//   - any network, which a trainer never needs (R5.5: the program brings the data in);
+//   - every system service (mach-lookup) but the Metal shader compiler, which MLX and llama.cpp need on a GPU.
+//     Services run outside the sandbox, so one that makes requests is a way out: review showed a background
+//     download (nsurlsessiond) and name lookups (mDNSResponder) carrying data off the machine. Denying all and
+//     allowing one closes the ones nobody has found yet too;
 //   - starting anything outside the sandbox: LaunchServices (`open`) and Apple events start a program through
 //     launchd, not as the pack's child, so it would run with the person's full rights (seen in review: an app
 //     written to the temp folder and opened read the machine's key);
-//   - writing anywhere but the temp folder, the pack's own output and standard streams, and the run's output
-//     folder;
+//   - writing anywhere but the temp folder, the standard streams and the run's output folder;
 //   - reading the person's home folder or the program's state folder (the machine's key, its trusted order
 //     key, other runs) beyond the pack and the run's own folders.
 //
@@ -27,10 +29,12 @@ const sandboxExec = "/usr/bin/sandbox-exec"
 const packProfile = `(version 1)
 (allow default)
 (deny network*)
-(deny mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.mDNSResponder"))
+(deny mach-lookup)
+(allow mach-lookup (global-name "com.apple.MTLCompilerService"))
 (deny lsopen)
 (deny appleevent-send)
-(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/usr/bin/launchctl"))
+(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl")
+  (literal "/usr/bin/launchctl"))
 (deny file-write* (subpath "/"))
 (allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper")
   (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/fd/[0-9]+$")

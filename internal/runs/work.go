@@ -385,7 +385,7 @@ func (m *Manager) finish(ctx, parent context.Context, a *active, end engine.Even
 			m.fail(a, codeTrainingFailed, "The trainer named an adapter file that is not a plain weights or config file.")
 			return
 		}
-		pf, err := describe(ctx, filepath.Join(res.Adapter.Dir, n))
+		pf, err := describe(ctx, out, filepath.Join(res.Adapter.Dir, n))
 		if err != nil {
 			if m.interrupted(ctx, parent, a) {
 				return
@@ -465,6 +465,7 @@ func (m *Manager) upload1(ctx context.Context, a *active, dir string, files []pr
 	if err != nil {
 		return err
 	}
+	out := filepath.Join(m.runDir(a.rec.Args.JobID, a.rec.Args.Attempt), "out")
 	byName := map[string]protocol.UploadLink{}
 	for _, l := range ans.Links {
 		if err := protocol.CheckLink("uploads.link", l.Link, m.Storage); err != nil {
@@ -477,15 +478,15 @@ func (m *Manager) upload1(ctx context.Context, a *active, dir string, files []pr
 		if !ok {
 			return &wedge.Error{Status: 422, Code: "invalid", Message: "no upload link for " + f.Name}
 		}
-		if err := m.put(ctx, filepath.Join(dir, f.Name), f.Size, l); err != nil && !errors.Is(err, errStored) {
+		if err := m.put(ctx, out, filepath.Join(dir, f.Name), f.Size, l); err != nil && !errors.Is(err, errStored) {
 			return err
 		}
 	}
 	return nil
 }
 
-func (m *Manager) put(ctx context.Context, path string, size int64, l protocol.UploadLink) error {
-	file, fi, err := openRegular(path)
+func (m *Manager) put(ctx context.Context, out, path string, size int64, l protocol.UploadLink) error {
+	file, fi, err := openRegular(out, path)
 	if err != nil {
 		return &wedge.Error{Status: 422, Code: "bad_file", Message: "an adapter file is no longer a plain file"}
 	}
@@ -581,8 +582,8 @@ func (m *Manager) end(a *active, r protocol.Report) {
 
 // describe gives an adapter file's name, size and SHA-256. Only a regular file, no bigger than
 // maxAdapterFile, is read (openRegular).
-func describe(ctx context.Context, path string) (protocol.PlannedFile, error) {
-	f, fi, err := openRegular(path)
+func describe(ctx context.Context, out, path string) (protocol.PlannedFile, error) {
+	f, fi, err := openRegular(out, path)
 	if err != nil {
 		return protocol.PlannedFile{}, err
 	}

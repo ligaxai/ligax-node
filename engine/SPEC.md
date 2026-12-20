@@ -43,8 +43,9 @@ sticky bits are dropped, entry times kept, and the unpacked tree is made read-on
 file by file against what was unpacked, and unpacked again on any change, so a pack must never write inside itself
 (a Python pack runs `python -I -B`: `-I` drops `PYTHONDONTWRITEBYTECODE`, so `-B` is what stops bytecode). The pack runs as the program's own user. On a Mac it starts through
 `ligax-node pack-exec`, which records its pid (so a pack left by a program that was killed is ended by the next
-one), moves into the run's output folder and runs it in a sandbox: no network at all (not even listening or name lookups), nothing started outside the
-sandbox (`open`, LaunchServices, Apple events), writing only to the run's output folder and the temp folder (the
+one), moves into the run's output folder and runs it in a sandbox: no network at all (not even listening), no system service but the Metal shader compiler
+(services run outside the sandbox; some make requests for their caller), nothing started outside the sandbox
+(`open`, LaunchServices, Apple events), writing only to the run's output folder and the temp folder (the
 folder itself cannot be moved), and nothing of the home or state folders beyond the pack and the run's own folders.
 A Mac sandbox cannot limit listening to the loopback, so serving on a Mac brings its own rule. On Windows it runs in a Job Object that ends with the program, with a
 memory limit, but with the service account's rights and network: Windows is the weakest of the three (R6a.7).

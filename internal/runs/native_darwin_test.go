@@ -58,4 +58,24 @@ func TestAMacPackIsConfinedToItsRun(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, "planted")); err == nil {
 		t.Error("the pack wrote into the home folder")
 	}
+	// The Python probes need the system's Python (the command line tools); where it is missing they say
+	// denied whatever the sandbox does, so they prove nothing and are not asked for.
+	if exec.Command("/usr/bin/python3", "-I", "-c", "1").Run() != nil {
+		t.Log("no system Python: the LaunchServices and service probes were not run")
+		return
+	}
+	for _, want := range []string{"lsopen-api=denied", "svc-nsurlsessiond=denied"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("want %s in:\n%s", want, got)
+		}
+	}
+}
+
+// On a Mac a pack is never started outside its sandbox: with no path to this program to start it through,
+// there is no command.
+func TestAMacPackIsNotStartedWhenTheProgramCannotBeFound(t *testing.T) {
+	n := &Native{Dir: t.TempDir(), Exe: "", Target: "darwin-arm64", confined: true}
+	if _, err := n.Command("train-mlx-0.1.0.tar.gz@sha256:"+strings.Repeat("0", 64), "ligax-run-1", nil); err == nil {
+		t.Fatal("a command came back with no way to sandbox it")
+	}
 }

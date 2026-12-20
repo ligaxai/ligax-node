@@ -17,11 +17,14 @@ Every engine pack is started by this program only on a signed order, from a rele
 with LigaX's release key, and it answers only on `127.0.0.1` (engine/SPEC.md).
 
 - **Linux:** packs run as container images by digest.
-- **Mac:** packs run as the signed-in person, in their own process group, which the program ends whole, and in
-  a sandbox (`sandbox-exec`): no network at all, not even listening or name lookups; nothing started outside the
-  sandbox (no `open`, LaunchServices, Apple events or `launchctl`, which would run a program with the person's
-  full rights); no writing outside the run's output folder and the temp folder, and the output folder itself
-  cannot be moved or replaced; and nothing of the person's home folder or the program's own folder (its key, the
+- **Mac:** packs run as the signed-in person, in their own process group, which the program ends whole when the
+  pack ends or is stopped (a child that leaves the group with `setsid` is not ended, but stays in the sandbox and
+  the program reads nothing through it, below), and in a sandbox (`sandbox-exec`): no network at all, not even
+  listening; no system service but the Metal shader compiler, since services run outside the sandbox and some make
+  requests for their caller (name lookups, background downloads); nothing started outside the sandbox (no `open`,
+  LaunchServices, Apple events or `launchctl`, which would run a program with the person's full rights); no writing outside the run's output folder and the temp folder, and the output folder itself
+  cannot be moved or replaced, and the program reads the adapter only from inside it, folder by folder, so a link
+  swapped in while it reads leads nowhere; and nothing of the person's home folder or the program's own folder (its key, the
   order key it trusts) beyond the pack and the run's own folders. A Mac without `sandbox-exec` runs no pack. A
   Mac sandbox cannot let a program listen on `127.0.0.1` only, so a model server on a Mac needs its own rule,
   which comes with serving.
