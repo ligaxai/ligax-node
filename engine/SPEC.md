@@ -41,10 +41,20 @@ links and special files, links that point up or out of their folder (and any lin
 written through a link, and a Mac's `._` metadata entries (archive with `COPYFILE_DISABLE=1`). Setuid, setgid and
 sticky bits are dropped, entry times kept, and the unpacked tree is made read-only; before every run it is checked
 file by file against what was unpacked, and unpacked again on any change, so a pack must never write inside itself
-(a Python pack runs `python -I -B`: `-I` drops `PYTHONDONTWRITEBYTECODE`, so `-B` is what stops bytecode). The pack runs as the program's own user with that user's rights and
-network: a container's isolation does not exist there (R6a.7). On Windows it runs in a Job Object that ends with the
-program, with a memory limit; on a Mac it starts through `ligax-node pack-exec`, which records its pid so a pack left
-by a program that was killed is ended by the next one.
+(a Python pack runs `python -I -B`: `-I` drops `PYTHONDONTWRITEBYTECODE`, so `-B` is what stops bytecode). The pack runs as the program's own user. On a Mac it starts through
+`ligax-node pack-exec`, which records its pid (so a pack left by a program that was killed is ended by the next
+one), moves into the run's output folder and runs it in a sandbox: no network at all (not even listening), no system service but the Metal shader compiler
+(services run outside the sandbox; some make requests for their caller), nothing started outside the sandbox
+(`open`, LaunchServices, Apple events), writing only to the run's output folder and the temp folder (the
+folder itself cannot be moved), and nothing of the home or state folders beyond the pack and the run's own folders.
+A server (`serve`, and a server's `selftest`) binds no port there: the sandbox can pin a port but not its
+address, and a connection taken on every address would stay open after the listener closed. Instead
+`pack-exec` opens `127.0.0.1:<port>` itself and passes it down: the pack answers on the socket whose number is
+in `LIGAX_LISTEN_FD`, and refuses it unless it is that address. A server the pack runs behind its own
+(llama-server) listens on the Unix socket named in `LIGAX_INNER_SOCKET`, the only socket the sandbox lets it
+open. Without these variables (Linux, Windows) a pack binds `127.0.0.1:<port>` and its inner server's port
+itself, as before. On Windows it runs in a Job Object that ends with the program, with a
+memory limit, but with the service account's rights and network: Windows is the weakest of the three (R6a.7).
 Either way, the digest or hash a machine may run comes from the **release list signed with the release key**
 (M8), never from anything Wedge's order key signs: a taken-over Wedge can switch a pairing of engine and
 hardware off (R1.4), but cannot choose or downgrade the code that runs.
@@ -143,7 +153,7 @@ Events:
  "dir":"/…"}],"port":9412,"memory_cap_bytes":…}
 ```
 
-`port` is free when it is sent. The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
+`port` is free when it is sent (on a Mac, already open: `LIGAX_LISTEN_FD` above). The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
 `POST /v1/chat/completions` (streaming, tool calls) on `127.0.0.1:<port>` and nothing the program does not need: no
 route that loads an adapter from a path a caller names. On stop it lets running answers finish, up to the 30 s.
 

@@ -53,7 +53,12 @@ def _finite(v: Any) -> float | None:
 def _is_oom(e: BaseException) -> bool:
     import torch
 
-    return isinstance(e, torch.OutOfMemoryError) or "out of memory" in str(e).lower()
+    # MemoryError and "not enough memory" (torch's CPU allocator on Windows): host memory, which on Windows is the
+    # pack's Job Object limit (engine.Pack.MemoryLimit). Wedge moves an out_of_memory run to another machine.
+    text = str(e).lower()
+    return (
+        isinstance(e, (torch.OutOfMemoryError, MemoryError)) or "out of memory" in text or "not enough memory" in text
+    )
 
 
 def _device(r: TrainRequest) -> tuple[bool, Any]:

@@ -344,3 +344,16 @@ def test_a_gpu_that_only_emulates_bf16_trains_in_fp32(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda **kw: True)  # Ampere and later
     assert _dtype(True) == torch.bfloat16
     assert _dtype(False) == torch.float32
+
+
+def test_host_memory_running_out_is_out_of_memory() -> None:
+    # On Windows the pack's Job Object caps host memory: an allocation past it is a MemoryError, or torch's CPU
+    # allocator saying "not enough memory". Wedge moves an out_of_memory run to another machine.
+    import torch
+
+    from train_torch.train import _is_oom
+
+    assert _is_oom(MemoryError())
+    assert _is_oom(RuntimeError("DefaultCPUAllocator: not enough memory: you tried to allocate 1073741824 bytes."))
+    assert _is_oom(torch.OutOfMemoryError("CUDA out of memory"))
+    assert not _is_oom(ValueError("bad shape"))

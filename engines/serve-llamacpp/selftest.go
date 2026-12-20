@@ -115,7 +115,7 @@ func firstWordMS(ctx context.Context, l *llama, message string) (int, error) {
 	defer cancel()
 	req := l.post(cctx, "/v1/chat/completions", body)
 	start := time.Now()
-	res, err := http.DefaultClient.Do(req)
+	res, err := l.client.Do(req)
 	if err != nil {
 		return 0, err
 	}

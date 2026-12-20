@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,9 +52,12 @@ const (
 // hash, unpacked once into Dir/<hash>, and made read-only; every Pull checks the unpacked tree file by file
 // against the manifest written when it was unpacked, and unpacks it again when anything differs.
 //
-// A native pack has no container around it: it reads and writes what this program's user can, and no
-// memory cap holds it on a Mac (Windows puts it in a Job Object with one, engine.Pack.MemoryLimit). The
-// packs are LigaX's own, signed releases; the memory guard (R1.11) still watches the machine.
+// A native pack has no container around it. On a Mac pack-exec starts it in a sandbox: no network, no
+// writing outside the run's output folder and the temp folder, and nothing of the program's state folder or
+// the person's home folder but the pack and the run's own folders (native_darwin.go). On Windows it runs as
+// the program's service account, with that account's rights and network (R6a.7). No memory cap holds it on
+// a Mac (Windows puts it in a Job Object with one, engine.Pack.MemoryLimit). The packs are LigaX's own,
+// signed releases; the memory guard (R1.11) still watches the machine.
 type Native struct {
 	Dir string // <state>/packs
 	// Exe is this program. On a Mac each pack starts through `Exe pack-exec`, which writes the pack's pid
@@ -65,6 +69,8 @@ type Native struct {
 	Target     string
 	MaxBytes   int64
 	MaxEntries int
+	// confined: packs must start through pack-exec (a Mac); without Exe none starts.
+	confined bool
 
 	mu sync.Mutex
 }
@@ -75,7 +81,8 @@ func NewNative(stateDir string) *Native {
 	if runtime.GOOS == "darwin" {
 		exe, _ = os.Executable()
 	}
-	return &Native{Dir: filepath.Join(stateDir, "packs"), Exe: exe, Target: runtime.GOOS + "-" + runtime.GOARCH}
+	return &Native{Dir: filepath.Join(stateDir, "packs"), Exe: exe, Target: runtime.GOOS + "-" + runtime.GOARCH,
+		confined: runtime.GOOS == "darwin"}
 }
 
 // packJSON is the pack's own description of itself, at the top of its folder.
@@ -169,9 +176,48 @@ func (n *Native) Pull(ctx context.Context, ref string) error {
 	return nil
 }
 
-// Command is pack.json's command, found inside the pack's folder. Mounts are not needed: a native pack
-// sees the machine's own paths.
-func (n *Native) Command(ref, name string, _ []Mount) ([]string, error) {
+// Serving is what a serving pack (or a server's selftest) needs beyond Command, chosen by the program, never
+// by the pack or its pack.json. Port is where it answers, on 127.0.0.1 (the serve request's port); Inner is a
+// server it runs behind its own (serve-llamacpp's llama-server).
+type Serving struct {
+	Port  int
+	Inner bool
+}
+
+func (s Serving) check() error {
+	if s.Port != 0 && (s.Port < 1024 || s.Port > 65535) {
+		return fmt.Errorf("port %d is not a user port", s.Port)
+	}
+	return nil
+}
+
+// Command is pack.json's command, found inside the pack's folder. A native pack sees the machine's own
+// paths; on a Mac the mounts are the only folders of the program's own it may open (pack-exec's sandbox),
+// and it has no network.
+func (n *Native) Command(ref, name string, mounts []Mount) ([]string, error) {
+	return n.command(ref, name, mounts, Serving{})
+}
+
+// ServeCommand is Command for a pack that serves, or a server's selftest. On a Mac the pack still binds
+// nothing: pack-exec opens 127.0.0.1:Port itself, outside the sandbox, and passes it down (LIGAX_LISTEN_FD),
+// and with Inner names a Unix socket for the server behind it (LIGAX_INNER_SOCKET), the one socket the
+// sandbox lets it open. A TCP port in the sandbox could be bound on every address, and a connection taken
+// there kept after the listener is gone (engine/SPEC.md). On Windows the pack listens itself, with no
+// sandbox (R6a.7); CheckListening is the check there.
+func (n *Native) ServeCommand(ref, name string, mounts []Mount, s Serving) ([]string, error) {
+	if s.Port == 0 && !s.Inner {
+		return nil, errors.New("a serving pack needs a port or an inner server")
+	}
+	return n.command(ref, name, mounts, s)
+}
+
+func (n *Native) command(ref, name string, mounts []Mount, serving Serving) ([]string, error) {
+	if err := serving.check(); err != nil {
+		return nil, err
+	}
+	if n.confined && n.Exe == "" {
+		return nil, errors.New("this program's own path cannot be found, so the pack cannot be started in its sandbox")
+	}
 	m := packRef.FindStringSubmatch(ref)
 	if m == nil {
 		return nil, CheckPack(ref)
@@ -197,7 +243,21 @@ func (n *Native) Command(ref, name string, _ []Mount) ([]string, error) {
 	}
 	cmd := append([]string{filepath.Join(dest, man.Root, filepath.FromSlash(rel))}, pj.Command[1:]...)
 	if n.Exe != "" {
-		cmd = append([]string{n.Exe, "pack-exec", n.Dir, name, "--"}, cmd...)
+		wrap := []string{n.Exe, "pack-exec", n.Dir, name, "--read", dest}
+		for _, m := range mounts {
+			if m.Write {
+				wrap = append(wrap, "--write", m.Path)
+			} else {
+				wrap = append(wrap, "--read", m.Path)
+			}
+		}
+		if serving.Port != 0 {
+			wrap = append(wrap, "--serve", strconv.Itoa(serving.Port))
+		}
+		if serving.Inner {
+			wrap = append(wrap, "--inner")
+		}
+		cmd = append(append(wrap, "--"), cmd...)
 	}
 	return cmd, nil
 }

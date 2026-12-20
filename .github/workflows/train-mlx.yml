@@ -69,6 +69,15 @@ jobs:
           LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":6}' \
           LIGAX_PACK_ENV="[\"TRAIN_MLX_ALLOW_CPU=${TRAIN_MLX_ALLOW_CPU:-0}\"]" \
           go test ./engine/conformance -run TestPack -v -count=1 -timeout 20m
+          # Again as the program runs it on a Mac: through `ligax-node pack-exec`, inside the pack sandbox (no
+          # network, no home or state folder beyond the run's own: internal/runs/native_darwin.go).
+          go build -o "$RUNNER_TEMP/ligax-node" ./cmd/ligax-node
+          state=$(mktemp -d); mkdir -m 700 "$state/packs"; : > "$state/machine.key"
+          LIGAX_PACK="[\"$RUNNER_TEMP/ligax-node\",\"pack-exec\",\"$state/packs\",\"ligax-run-ci\",\"--read\",\"$BASE_DIR\",\"--\",\"$run/train-mlx/train-mlx\"]" \
+          LIGAX_PACK_BASE="{\"repo_id\":\"t/tiny\",\"revision\":\"0000000000000000000000000000000000000000\",\"path\":\"$BASE_DIR\",\"params_b\":0.001}" \
+          LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":6}' \
+          LIGAX_PACK_ENV="[\"TRAIN_MLX_ALLOW_CPU=${TRAIN_MLX_ALLOW_CPU:-0}\"]" \
+          go test ./engine/conformance -run TestPack -v -count=1 -timeout 20m
 
   mlx-vs-peft:
     # R6a.4 at its root: train-mlx trains, the converter writes PEFT, and mlx-lm running the original adapter must
