@@ -362,7 +362,8 @@ func TestNamesWindowsWouldChangeAreKnown(t *testing.T) {
 	}
 }
 
-// Leaving deletes the packs too, sealed trees included, so uninstall can remove the state folder.
+// Leaving deletes the unpacked packs, sealed trees included; uninstall deletes the archives too, so it can
+// remove the state folder.
 func TestForgetFilesDeletesSealedPacks(t *testing.T) {
 	state := t.TempDir()
 	n := &Native{Dir: filepath.Join(state, "packs"), Target: hereTarget}
@@ -374,9 +375,18 @@ func TestForgetFilesDeletesSealedPacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.MkdirAll(filepath.Join(state, "runs", "r-1"), 0o700)
-	ForgetFiles(state)
-	left, _ := os.ReadDir(state)
-	if len(left) != 0 {
+	// Leaving keeps the archive (the program cannot fetch it again), and only it.
+	ForgetFiles(state, false)
+	left, _ := os.ReadDir(n.Dir)
+	if len(left) != 1 || left[0].Name() != "train-x-1.zip" {
+		t.Fatalf("left %v", left)
+	}
+	if _, err := os.Stat(filepath.Join(state, "runs")); !os.IsNotExist(err) {
+		t.Fatal("runs kept")
+	}
+	// Uninstalling deletes everything.
+	ForgetFiles(state, true)
+	if left, _ := os.ReadDir(state); len(left) != 0 {
 		t.Fatalf("left %v", left)
 	}
 }

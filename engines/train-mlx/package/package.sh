@@ -46,8 +46,9 @@ find "$site/train_mlx" -name '__pycache__' -type d -prune -exec rm -r -- {} +
 cat > "$stage/train-mlx" <<'SH'
 #!/bin/sh
 # The program runs `train-mlx <verb>` (engine/SPEC.md). -I: no PYTHONPATH, no user site, no current folder.
+# -B: no bytecode written; the pack is read-only and checked file by file (-I drops PYTHONDONTWRITEBYTECODE).
 here=$(cd "$(dirname "$0")" && pwd)
-exec "$here/python/bin/python3" -I -m train_mlx "$@"
+exec "$here/python/bin/python3" -I -B -m train_mlx "$@"
 SH
 chmod 755 "$stage/train-mlx"
 cat > "$stage/pack.json" <<JSON

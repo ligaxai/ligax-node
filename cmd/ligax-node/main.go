@@ -545,7 +545,7 @@ func leave(uninstall bool) error {
 	if err := store.Forget(); err != nil {
 		return err
 	}
-	runs.ForgetFiles(store.Dir) // the service is stopped: no run is using them
+	runs.ForgetFiles(store.Dir, uninstall) // the service is stopped: no run is using them
 	fmt.Println("Left. This machine's key is deleted; LigaX shows it offline until someone removes it there.")
 	if !uninstall {
 		return nil

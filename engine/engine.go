@@ -128,6 +128,7 @@ var safeNames = []string{"PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TM
 func SafeEnv() []string {
 	// PYTHONDONTWRITEBYTECODE: a pack is read-only (a native pack's tree is checked file by file before each
 	// run, and Windows does not enforce a read-only folder, so a new __pycache__ would make it unpacked again).
+	// A pack that runs Python with -I loses all three and passes -B itself (engine/SPEC.md).
 	env := []string{"PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "PYTHONDONTWRITEBYTECODE=1"}
 	for _, n := range safeNames {
 		if v, ok := os.LookupEnv(n); ok {

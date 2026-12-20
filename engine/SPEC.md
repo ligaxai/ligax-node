@@ -41,7 +41,7 @@ links and special files, links that point up or out of their folder (and any lin
 written through a link, and a Mac's `._` metadata entries (archive with `COPYFILE_DISABLE=1`). Setuid, setgid and
 sticky bits are dropped, entry times kept, and the unpacked tree is made read-only; before every run it is checked
 file by file against what was unpacked, and unpacked again on any change, so a pack must never write inside itself
-(Python runs with `PYTHONDONTWRITEBYTECODE=1`). The pack runs as the program's own user with that user's rights and
+(a Python pack runs `python -I -B`: `-I` drops `PYTHONDONTWRITEBYTECODE`, so `-B` is what stops bytecode). The pack runs as the program's own user with that user's rights and
 network: a container's isolation does not exist there (R6a.7). On Windows it runs in a Job Object that ends with the
 program, with a memory limit; on a Mac it starts through `ligax-node pack-exec`, which records its pid so a pack left
 by a program that was killed is ended by the next one.
@@ -62,7 +62,8 @@ Rules:
    `checkpoint` of its last finished step, without waiting for the step in progress (before its first step it has
    nothing to save and reports none); then it ends with `error` `stopped`. After 30 s the program kills it.
 5. Write every line at once and in UTF-8: a Python pack runs unbuffered (`PYTHONUNBUFFERED=1`) with
-   `PYTHONIOENCODING=utf-8`, and writes no bytecode (`PYTHONDONTWRITEBYTECODE=1`), which the program sets. A pack gets only a short list of environment variables
+   `PYTHONIOENCODING=utf-8`, and writes no bytecode (`PYTHONDONTWRITEBYTECODE=1`), which the program sets; a pack
+   that runs Python with `-I` loses these, so it opens its own streams as UTF-8, line-buffered, and passes `-B`. A pack gets only a short list of environment variables
    (`PATH`, `HOME`, `USER`, locale, temp folders, `CUDA_VISIBLE_DEVICES`, `LD_LIBRARY_PATH`, and on Windows
    `SYSTEMROOT`, `WINDIR`, `COMSPEC`), never the program's own tokens.
 6. **Everything a pack starts belongs to it.** The program starts each pack in its own process group (on Windows, a Job Object

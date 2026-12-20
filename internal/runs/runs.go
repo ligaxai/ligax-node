@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -383,17 +384,26 @@ func (m *Manager) Forget() {
 		cur.halt(stopGone)
 		<-cur.doneCh
 	}
-	ForgetFiles(m.Dir)
+	ForgetFiles(m.Dir, false)
 }
 
-// ForgetFiles deletes every file LigaX put in the state folder: runs, bases and packs. A pack's unpacked
-// tree is read-only, so it is made writable first; a plain delete would fail and keep uninstall from
-// removing the folder.
-func ForgetFiles(stateDir string) {
+// ForgetFiles deletes the runs, the bases and the unpacked packs. The release archives the installer put in
+// packs/ stay, since the program cannot fetch them again, unless archives too (uninstall, which must leave
+// the folder empty). An unpacked pack is read-only, so it is made writable first.
+func ForgetFiles(stateDir string, archives bool) {
 	_ = os.RemoveAll(filepath.Join(stateDir, "runs"))
 	_ = os.RemoveAll(filepath.Join(stateDir, "bases"))
 	n := &Native{Dir: filepath.Join(stateDir, "packs")}
-	n.removeTree(n.Dir)
+	if archives {
+		n.removeTree(n.Dir)
+		return
+	}
+	entries, _ := os.ReadDir(n.Dir)
+	for _, e := range entries {
+		if !packRef.MatchString(e.Name() + "@sha256:" + strings.Repeat("0", 64)) {
+			n.removeTree(filepath.Join(n.Dir, e.Name())) // an unpacked pack, its manifest, a pid file
+		}
+	}
 }
 
 // Wait returns when the run (if any) has ended, after the program was told to stop.
