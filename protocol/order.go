@@ -378,6 +378,10 @@ func checkValues(args any, storage Storage) error {
 	return nil
 }
 
+// DecodeStrict is strictDecode for other signed documents (the release list): the same refusals, so
+// two parsers can never read one set of bytes two ways. Its errors are Refusals with code bad_order.
+func DecodeStrict(raw []byte, into any) error { return strictDecode(raw, into) }
+
 // strictDecode refuses unknown fields, missing fields, wrong types and repeated keys, at every level
 // of the struct, but not inside map-typed fields such as TrainStart.Settings.
 func strictDecode(raw []byte, into any) error {
