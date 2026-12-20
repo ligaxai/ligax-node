@@ -198,9 +198,12 @@ func (m *Manager) Refusal(a protocol.TrainStart) string {
 }
 
 func (m *Manager) refusal(a protocol.TrainStart) string {
+	if m.Standing != nil {
+		if s := m.Standing(); s != "" {
+			return s
+		}
+	}
 	switch {
-	case m.Standing != nil && m.Standing() != "":
-		return m.Standing()
 	case m.Launcher == nil || m.pack(a.Engine) == "":
 		return CodeNoEngine
 	case m.Paused != nil && m.Paused():

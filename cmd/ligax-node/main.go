@@ -434,10 +434,11 @@ func checkCmd(args []string) error {
 		}
 	}
 	problems := check.Run(context.Background(), checkEnv(dir, strings.TrimRight(*base, "/")))
-	if line := releaseCheck(dir); line != "" {
+	release := releaseCheck(dir)
+	for _, line := range release {
 		fmt.Println("- Release list:", line)
 	}
-	if len(problems) == 0 {
+	if len(problems) == 0 && len(release) == 0 {
 		fmt.Println("No problems found.")
 		return nil
 	}

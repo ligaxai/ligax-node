@@ -99,10 +99,7 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		held = p
 	}
 
-	image := m.pack(args.Engine)
-	a.mu.Lock()
-	a.ref = image
-	a.mu.Unlock()
+	image := m.takePack(a, args.Engine)
 	if puller, ok := m.Launcher.(interface {
 		Pull(context.Context, string) error
 	}); ok && strings.Contains(image, "@") {

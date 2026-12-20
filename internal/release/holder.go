@@ -34,6 +34,9 @@ const (
 const (
 	HeldFile   = "release-list.held"
 	SerialFile = "release-serial"
+	// ReasonFile is why the last list fetched or read was refused, for `ligax-node check`, which runs as its
+	// own process and cannot ask the service. Removed when a list is taken.
+	ReasonFile = "release-reason"
 )
 
 // held is HeldFile: the exact bytes of both files, base64url.
@@ -72,6 +75,28 @@ type Holder struct {
 	problem  string // why the last fetch or the held files failed; "" when fine
 	fetched  time.Time
 	attempts int
+	hinted   int64 // the highest hint already acted on: a hint is acted on once, never on every heartbeat
+}
+
+// refuse records why a list was refused, in memory and in ReasonFile. Called with mu held.
+func (h *Holder) refuse(code string) {
+	h.problem = code
+	_ = writeFile(filepath.Join(h.Dir, ReasonFile), []byte(code+"\n"))
+}
+
+// Reason is why the last list fetched or read was refused, "" when none was: from memory in the service,
+// from ReasonFile in another process (`ligax-node check`).
+func (h *Holder) Reason() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.problem != "" {
+		return h.problem
+	}
+	b, err := os.ReadFile(filepath.Join(h.Dir, ReasonFile))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // Open reads the held list back. A list that has expired since is still read (Load): it names the packs
@@ -96,19 +121,22 @@ func (h *Holder) Open() error {
 		}
 	}
 	if err != nil {
-		h.floor, h.problem = serial, "release_list_unreadable"
+		h.floor = serial
+		h.refuse("release_list_unreadable")
 		return fmt.Errorf("%s is damaged: %w", HeldFile, err)
 	}
 	l, err := Load(list, sig, h.Keys)
 	if err != nil {
 		// A held list that no longer checks out was changed on disk: take nothing from it. The next fetch
 		// replaces it.
-		h.floor, h.problem = serial, codeOf(err)
+		h.floor = serial
+		h.refuse(codeOf(err))
 		return fmt.Errorf("the held release list: %w", err)
 	}
 	if l.Serial < serial {
 		// An older list put back in place of the one taken: the serial file says so. Not used.
-		h.floor, h.problem = serial, "old_serial"
+		h.floor = serial
+		h.refuse("old_serial")
 		return fmt.Errorf("the held release list (serial %d) is older than the one taken (%d)", l.Serial, serial)
 	}
 	h.list = l
@@ -154,16 +182,15 @@ func (h *Holder) Serial() *int64 {
 	return &s
 }
 
-// Problem is the heartbeat's release_problem and `ligax-node check`'s: where this program stands first
-// (update_needed, release_list_stale), then an expired list, then why the last fetch failed. "" when fine.
+// Problem is the heartbeat's release_problem: where this program stands first (no_release_list,
+// update_needed, release_list_stale: the three it refuses work for, so Wedge places nothing), then an
+// expired list, then why the last fetch failed. "" when fine. With no list held it is always
+// no_release_list, whatever the reason (Reason says it), so it agrees with Standing.
 func (h *Holder) Problem() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := h.now()
 	if h.list == nil {
-		if h.problem != "" {
-			return h.problem
-		}
 		return "no_release_list"
 	}
 	if err := h.list.Standing(h.Version, now); err != nil {
@@ -208,7 +235,8 @@ func (h *Holder) Due(hint int64) bool {
 	if h.attempts > 0 {
 		wait = min(time.Minute<<min(h.attempts-1, 9), Every)
 	}
-	if hint > h.floor && h.attempts == 0 {
+	if hint > h.floor && hint > h.hinted {
+		h.hinted = hint
 		return true
 	}
 	return h.now().Sub(h.fetched) >= wait
@@ -233,25 +261,43 @@ func (h *Holder) Refresh(ctx context.Context) error {
 	l, err := Verify(list, sig, h.Keys, h.now())
 	if err == nil {
 		err = l.Newer(h.floor)
+		if err != nil && l.Serial == h.floor && (h.list == nil || h.list.Serial < l.Serial) {
+			// The list at the floor, while the one held is gone, damaged or older: it is the list taken
+			// before, so taking it again is no rollback.
+			err = nil
+		}
 	}
 	if err != nil {
 		h.attempts++
 		if codeOf(err) == "old_serial" && h.list != nil && l != nil && l.Serial == h.list.Serial {
-			h.attempts, h.problem = 0, "" // the list it holds, fetched again
+			// The list it holds, fetched again. The serial file is put back if it went missing.
+			if s, serr := h.readSerial(); serr != nil || s < l.Serial {
+				if werr := writeFile(filepath.Join(h.Dir, SerialFile), []byte(strconv.FormatInt(l.Serial, 10)+"\n")); werr != nil {
+					h.refuse("release_list_unwritable")
+					return werr
+				}
+			}
+			h.attempts, h.problem = 0, ""
+			_ = os.Remove(filepath.Join(h.Dir, ReasonFile))
 			return nil
 		}
-		h.problem = codeOf(err)
+		h.refuse(codeOf(err))
 		return err
 	}
 	// The list first, the serial after: a crash between leaves a held list above the serial file, and the
 	// floor is the higher of the two.
 	b, _ := json.Marshal(held{List: protocol.B64.EncodeToString(list), Sig: protocol.B64.EncodeToString(sig)})
 	if err := writeFile(filepath.Join(h.Dir, HeldFile), b); err != nil {
+		h.attempts++
+		h.refuse("release_list_unwritable")
 		return err
 	}
 	if err := writeFile(filepath.Join(h.Dir, SerialFile), []byte(strconv.FormatInt(l.Serial, 10)+"\n")); err != nil {
+		h.attempts++
+		h.refuse("release_list_unwritable")
 		return err
 	}
+	_ = os.Remove(filepath.Join(h.Dir, ReasonFile))
 	h.list, h.floor, h.problem, h.attempts = l, l.Serial, "", 0
 	if h.Took != nil {
 		h.Took(l)
@@ -269,15 +315,16 @@ func (h *Holder) get(ctx context.Context, name string, limit int64) ([]byte, err
 // Download fetches a native pack's archive that the held list names into dest: from the release address,
 // at most its listed size, checked by its listed hash, written to dest only when both hold. It is
 // runs.Native's Download. An archive the list does not name is never fetched.
-func (h *Holder) Download(ctx context.Context, archive, dest string) error {
+func (h *Holder) Download(ctx context.Context, archive, sum, dest string) error {
 	h.mu.Lock()
 	l := h.list
 	h.mu.Unlock()
 	var p *Pack
 	if l != nil {
 		for i := range l.Packs {
-			if l.Packs[i].Archive == archive && archive != "" {
+			if archive != "" && l.Packs[i].Archive == archive && l.Packs[i].SHA256 == sum {
 				p = &l.Packs[i]
+				break
 			}
 		}
 	}
@@ -302,10 +349,14 @@ func (h *Holder) Download(ctx context.Context, archive, dest string) error {
 		if err != nil {
 			return err
 		}
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		req = req.WithContext(ctx)
 		res, err := downloadClient.Do(req)
 		if err != nil {
 			return err
 		}
+		res.Body = &idleReader{ReadCloser: res.Body, cancel: cancel, timer: time.AfterFunc(idleLimit, cancel)}
 		if res.StatusCode != http.StatusOK {
 			res.Body.Close()
 			return fmt.Errorf("%s: %s", url, res.Status)
@@ -317,15 +368,15 @@ func (h *Holder) Download(ctx context.Context, archive, dest string) error {
 	if err != nil {
 		return err
 	}
-	sum := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, sum), io.LimitReader(body, p.Size+1))
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, hash), io.LimitReader(body, p.Size+1))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return err
 	}
-	if n != p.Size || hex.EncodeToString(sum.Sum(nil)) != p.SHA256 {
+	if n != p.Size || hex.EncodeToString(hash.Sum(nil)) != p.SHA256 {
 		return fmt.Errorf("%s is not the archive the release list names (size or sha256)", archive)
 	}
 	return os.Rename(part, dest)
@@ -333,9 +384,34 @@ func (h *Holder) Download(ctx context.Context, archive, dest string) error {
 
 var httpClient = &http.Client{Timeout: 30 * time.Second}
 
-// downloadClient has no overall timeout: a pack is many GB. A stalled connection is ended by the run's
-// context.
-var downloadClient = &http.Client{}
+// downloadClient has no overall timeout: a pack is many GB. It waits at most a minute for the answer's
+// headers, and idleReader ends a download that sends nothing for idleLimit.
+var downloadClient = &http.Client{Transport: &http.Transport{
+	Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: time.Minute, TLSHandshakeTimeout: 30 * time.Second,
+}}
+
+const idleLimit = 2 * time.Minute
+
+// idleReader cancels its request when no byte has come for idleLimit, so a server that holds the
+// connection open and sends nothing cannot keep a run (and the packs folder's lock) waiting.
+type idleReader struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	timer  *time.Timer
+}
+
+func (r *idleReader) Read(b []byte) (int, error) {
+	n, err := r.ReadCloser.Read(b)
+	if n > 0 {
+		r.timer.Reset(idleLimit)
+	}
+	return n, err
+}
+
+func (r *idleReader) Close() error {
+	r.timer.Stop()
+	return r.ReadCloser.Close()
+}
 
 // fetch reads one public file over HTTPS, at most limit bytes. Nothing about where it came from is
 // trusted: the signature is what is checked.

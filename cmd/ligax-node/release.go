@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/ligaxai/ligax-node/internal/host"
 	"github.com/ligaxai/ligax-node/internal/release"
 	"github.com/ligaxai/ligax-node/internal/runs"
+	"github.com/ligaxai/ligax-node/internal/state"
 )
 
 // Set by release builds (docs/release-list.md): -X main.releaseKeys=<base64url>,<base64url>
@@ -49,16 +51,25 @@ func newHolder(dir string) (*release.Holder, error) {
 // left out (its work is then refused no_engine).
 func packsFrom(l *release.List, nvidia bool, log *slog.Logger) (map[string]string, []string) {
 	target := runtime.GOOS + "-" + runtime.GOARCH
-	all := l.PacksFor(target, specs...)
+	// Kept: every pack the list names for this system, every build and every spec, so an older program this
+	// machine goes back to still finds its own (docs/release-list.md, "Packs a machine no longer needs").
+	seen := map[int]bool{}
+	var every []int
+	for _, p := range l.Packs {
+		if !seen[p.Spec] {
+			seen[p.Spec] = true
+			every = append(every, p.Spec)
+		}
+	}
 	var keep []string
-	for _, p := range all {
+	for _, p := range l.PacksFor(target, every...) {
 		if p.Image != "" && packRegistry == "" {
 			continue
 		}
 		keep = append(keep, p.Ref(packRegistry))
 	}
 	out := map[string]string{}
-	for engine, p := range release.Choose(all, nvidia) {
+	for engine, p := range release.Choose(l.PacksFor(target, specs...), nvidia) {
 		if p.Image != "" && packRegistry == "" {
 			log.Warn("release list: an image pack, but this build has no registry", "engine", engine)
 			continue
@@ -84,8 +95,12 @@ func wireRelease(ctx context.Context, h *release.Holder, mgr *runs.Manager, log 
 			}
 		}()
 	}
-	if n, ok := mgr.Launcher.(*runs.Native); ok {
-		n.Download = h.Download
+	switch l := mgr.Launcher.(type) {
+	case *runs.Native:
+		l.Download = h.Download
+	case runs.Docker:
+		l.Registry = packRegistry
+		mgr.Launcher = l
 	}
 	mgr.Standing = h.Standing
 }
@@ -114,7 +129,8 @@ var releaseFixes = map[string]string{
 	"update_needed":           "This version of ligax-node is no longer supported. Update it from the LigaX screen.",
 	"release_list_stale":      "This machine has not had LigaX's release list for a long time. Check it can reach the internet, or install ligax-node again from the LigaX screen.",
 	"release_list_expired":    "LigaX's release list on this machine has expired. Work goes on; check it can reach the internet.",
-	"no_release_list":         "This machine has not fetched LigaX's release list yet. Check it can reach the internet.",
+	"no_release_list":         "This machine holds no release list LigaX signed, so it takes no work. Check it can reach the internet.",
+	"release_list_unwritable": "The release list could not be saved in ligax-node's folder: check the disk has room.",
 	"serial_missing":          "A file ligax-node keeps was removed. Work goes on; if this stays, install ligax-node again.",
 	"unknown_key":             "The release list is signed with a key this version does not know. Update ligax-node from the LigaX screen.",
 	"bad_signature":           "The release list this machine fetched did not check out, and was not used.",
@@ -122,26 +138,35 @@ var releaseFixes = map[string]string{
 	"unknown_format":          "The release list is newer than this version reads. Update ligax-node from the LigaX screen.",
 	"not_yet_valid":           "The release list is dated in the future: check this machine's clock (NTP).",
 	"old_serial":              "The release list offered was older than the one this machine has, and was not used.",
-	"release_list_unreadable": "The release list this machine keeps cannot be read. It is fetched again.",
+	"release_list_unreadable": "The release list this machine keeps cannot be read, and was not used. It is fetched again.",
 }
 
-// releaseCheck is the line `ligax-node check` prints for the held list, "" when all is well or the build
-// uses no list.
-func releaseCheck(dir string) string {
+// releaseCheck is what `ligax-node check` prints for the release list, one line each: where the machine
+// stands, and why the last list fetched was refused (saved by the service, release.ReasonFile). None when
+// all is well or the build uses no list.
+func releaseCheck(dir string) []string {
 	h, err := newHolder(dir)
 	if err != nil {
-		return err.Error()
+		return []string{err.Error()}
 	}
 	if h == nil {
-		return ""
+		return nil
+	}
+	// Before join a machine holds no list, and that is no problem yet.
+	if _, err := (&state.Store{Dir: dir}).Machine(); err != nil {
+		return nil
 	}
 	_ = h.Open()
-	p := h.Problem()
-	if p == "" {
-		return ""
+	var out []string
+	for _, code := range []string{h.Problem(), h.Reason()} {
+		if code == "" || (len(out) > 0 && strings.HasSuffix(out[0], "("+code+")")) {
+			continue
+		}
+		if fix, ok := releaseFixes[code]; ok {
+			out = append(out, fmt.Sprintf("%s (%s)", fix, code))
+		} else {
+			out = append(out, code)
+		}
 	}
-	if fix, ok := releaseFixes[p]; ok {
-		return fmt.Sprintf("%s (%s)", fix, p)
-	}
-	return p
+	return out
 }

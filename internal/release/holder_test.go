@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -141,8 +142,13 @@ func TestAHeldListChangedOnDiskOrPutBackOlderIsNotUsed(t *testing.T) {
 	// The list taken before, signed and still valid, put back in place of the newer one.
 	os.WriteFile(filepath.Join(dir, HeldFile), old, 0o600)
 	h2, took := newHolder(t, dir, pub, a, c)
-	if err := h2.Open(); err == nil || h2.Serial() != nil || len(*took) != 0 || h2.Problem() != "old_serial" {
-		t.Fatalf("older held list used: %v", err)
+	if err := h2.Open(); err == nil || h2.Serial() != nil || len(*took) != 0 || h2.Problem() != "no_release_list" ||
+		h2.Reason() != "old_serial" || h2.Standing() != "no_release_list" {
+		t.Fatalf("older held list used: %v, problem %q reason %q", err, h2.Problem(), h2.Reason())
+	}
+	// The list taken before, fetched again, puts it right: taking the list at the floor is no rollback.
+	if err := h2.Refresh(context.Background()); err != nil || h2.Serial() == nil || *h2.Serial() != 42 || h2.Reason() != "" {
+		t.Fatalf("the same list again after an older one was put back: %v", err)
 	}
 	// And a held file changed by hand.
 	held, _ := os.ReadFile(filepath.Join(dir, HeldFile))
@@ -155,6 +161,41 @@ func TestAHeldListChangedOnDiskOrPutBackOlderIsNotUsed(t *testing.T) {
 	a.publish(t, priv, serialAt(41))
 	if err := h3.Refresh(context.Background()); codeOf(err) != "old_serial" {
 		t.Fatalf("older list after a damaged held one: %v", err)
+	}
+	// The list at the floor is taken again, so a damaged or deleted held file costs one fetch, not a week.
+	a.publish(t, priv, nil)
+	if err := h3.Refresh(context.Background()); err != nil || *h3.Serial() != 42 || h3.Standing() != "" {
+		t.Fatalf("the same list after a damaged held one: %v", err)
+	}
+	os.Remove(filepath.Join(dir, HeldFile))
+	h4, _ := newHolder(t, dir, pub, a, c)
+	h4.Open()
+	if err := h4.Refresh(context.Background()); err != nil || *h4.Serial() != 42 {
+		t.Fatalf("the same list after the held file was deleted: %v", err)
+	}
+}
+
+// With no list held the heartbeat always says no_release_list, so Wedge places nothing the machine would
+// refuse; why the list was refused is kept for `ligax-node check`, which runs as another process.
+func TestWithNoListTheHeartbeatAgreesWithTheGateAndCheckSaysWhy(t *testing.T) {
+	pub, _ := key(t)
+	_, other := key(t)
+	dir := t.TempDir()
+	a := &address{files: map[string][]byte{}}
+	c := &clock{during}
+	h, _ := newHolder(t, dir, pub, a, c)
+	h.Open()
+	a.publish(t, other, nil)
+	if err := h.Refresh(context.Background()); codeOf(err) != "unknown_key" {
+		t.Fatal(err)
+	}
+	if h.Problem() != h.Standing() || h.Problem() != "no_release_list" || h.Reason() != "unknown_key" {
+		t.Fatalf("problem %q standing %q reason %q", h.Problem(), h.Standing(), h.Reason())
+	}
+	check, _ := newHolder(t, dir, pub, a, c)
+	check.Open()
+	if check.Reason() != "unknown_key" {
+		t.Fatalf("check reads %q", check.Reason())
 	}
 }
 
@@ -176,6 +217,14 @@ func TestTheSerialFileGoneIsSaidAndTheHeldSerialIsTheFloor(t *testing.T) {
 	a.publish(t, priv, serialAt(41))
 	if err := h2.Refresh(context.Background()); codeOf(err) != "old_serial" {
 		t.Fatalf("an older list was taken with the serial file gone: %v", err)
+	}
+	// The same list fetched again puts the serial file back.
+	a.publish(t, priv, nil)
+	if err := h2.Refresh(context.Background()); err != nil || h2.Problem() != "" {
+		t.Fatalf("the same list: %v, %q", err, h2.Problem())
+	}
+	if s, err := h2.readSerial(); err != nil || s != 42 {
+		t.Fatalf("serial file not put back: %d %v", s, err)
 	}
 	a.publish(t, priv, serialAt(43))
 	if err := h2.Refresh(context.Background()); err != nil || h2.Problem() != "" {
@@ -241,15 +290,52 @@ func TestAFetchIsDueAtStartOnAHintAndEverySixHours(t *testing.T) {
 	if !h.Due(0) {
 		t.Fatal("not due after six hours")
 	}
+	h.Refresh(context.Background())
+	// A hint above what the address serves is acted on once, never on every heartbeat.
+	if !h.Due(50) {
+		t.Fatal("a new hint")
+	}
+	h.Refresh(context.Background()) // serves 42 again
+	for i := 0; i < 3; i++ {
+		if h.Due(50) {
+			t.Fatal("the same hint fetched again")
+		}
+	}
+	if a.gets != 6 {
+		t.Fatalf("%d fetches", a.gets)
+	}
 	// A failed fetch waits a minute, then longer.
 	delete(a.files, ListFile)
 	h.Refresh(context.Background())
-	if h.Due(99) {
+	if h.Due(0) || h.Due(50) {
 		t.Fatal("a failed fetch is tried again at once")
 	}
 	c.t = c.t.Add(time.Minute)
 	if !h.Due(0) {
 		t.Fatal("not tried again after a minute")
+	}
+}
+
+// A list that cannot be saved is said, and tried again soon.
+func TestAListThatCannotBeSavedIsSaid(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("unix permissions")
+	}
+	pub, priv := key(t)
+	dir := t.TempDir()
+	a := &address{files: map[string][]byte{}}
+	c := &clock{during}
+	h, _ := newHolder(t, dir, pub, a, c)
+	h.Open()
+	a.publish(t, priv, nil)
+	os.Chmod(dir, 0o500)
+	defer os.Chmod(dir, 0o700)
+	if err := h.Refresh(context.Background()); err == nil || h.Reason() != "release_list_unwritable" || h.Serial() != nil {
+		t.Fatalf("%v %q", err, h.Reason())
+	}
+	c.t = c.t.Add(time.Minute)
+	if !h.Due(0) {
+		t.Fatal("not tried again soon")
 	}
 }
 
@@ -274,21 +360,25 @@ func TestAPackArchiveIsDownloadedOnlyAsTheListNamesIt(t *testing.T) {
 	dest := filepath.Join(dir, name)
 
 	a.files[name] = append([]byte("x"), body[1:]...) // same size, other bytes
-	if err := h.Download(context.Background(), name, dest); err == nil {
+	want := hex.EncodeToString(sum[:])
+	if err := h.Download(context.Background(), name, want, dest); err == nil {
 		t.Fatal("an archive with the wrong hash was kept")
 	}
 	if _, err := os.Stat(dest); err == nil {
 		t.Fatal("a wrong archive was left in place")
 	}
 	a.files[name] = append(body, '!')
-	if err := h.Download(context.Background(), name, dest); err == nil {
+	if err := h.Download(context.Background(), name, want, dest); err == nil {
 		t.Fatal("a larger archive was kept")
 	}
-	if err := h.Download(context.Background(), "other-1.0.0-darwin-arm64-metal.tar.gz", dest); err == nil {
+	if err := h.Download(context.Background(), "other-1.0.0-darwin-arm64-metal.tar.gz", want, dest); err == nil {
 		t.Fatal("an archive the list does not name was fetched")
 	}
 	a.files[name] = body
-	if err := h.Download(context.Background(), name, dest); err != nil {
+	if err := h.Download(context.Background(), name, strings.Repeat("0", 64), dest); err == nil {
+		t.Fatal("an archive was fetched for a hash the list does not name")
+	}
+	if err := h.Download(context.Background(), name, want, dest); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(dest); string(got) != string(body) {

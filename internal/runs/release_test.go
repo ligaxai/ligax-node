@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -66,7 +67,7 @@ func TestAMissingArchiveIsDownloadedThenChecked(t *testing.T) {
 
 	n := newNative(t)
 	var asked []string
-	n.Download = func(_ context.Context, archive, dest string) error {
+	n.Download = func(_ context.Context, archive, _, dest string) error {
 		asked = append(asked, archive)
 		return os.WriteFile(dest, body, 0o600)
 	}
@@ -79,12 +80,20 @@ func TestAMissingArchiveIsDownloadedThenChecked(t *testing.T) {
 
 	// What a download leaves that is not the listed archive is refused by its hash.
 	bad := newNative(t)
-	bad.Download = func(_ context.Context, _, dest string) error { return os.WriteFile(dest, []byte("other"), 0o600) }
+	bad.Download = func(_ context.Context, _, _, dest string) error { return os.WriteFile(dest, []byte("other"), 0o600) }
 	if err := bad.Pull(context.Background(), ref); err == nil {
 		t.Fatal("a wrong download was unpacked")
 	}
+	// An archive already there that is not the one named is fetched once more, not failed on for good.
+	stale := newNative(t)
+	os.MkdirAll(stale.Dir, 0o700)
+	os.WriteFile(filepath.Join(stale.Dir, "train-x-1.tar.gz"), []byte("an older copy"), 0o600)
+	stale.Download = func(_ context.Context, _, _, dest string) error { return os.WriteFile(dest, body, 0o600) }
+	if err := stale.Pull(context.Background(), ref); err != nil {
+		t.Fatalf("a wrong archive already there: %v", err)
+	}
 	failed := newNative(t)
-	failed.Download = func(context.Context, string, string) error { return errors.New("offline") }
+	failed.Download = func(context.Context, string, string, string) error { return errors.New("offline") }
 	if err := failed.Pull(context.Background(), ref); err == nil || !strings.Contains(err.Error(), "offline") {
 		t.Fatalf("failed download: %v", err)
 	}
@@ -107,4 +116,50 @@ func TestTheReleaseListGatesWorkAndSetsThePacks(t *testing.T) {
 	if s := m.CurrentStorage(); len(s) != 1 || s[0].Name != "other" {
 		t.Fatalf("storage %v", s)
 	}
+}
+
+// Docker images under LigaX's registry path that the list no longer names are removed, an engine the list
+// dropped included; the person's own images, and anything outside that path, never are.
+func TestOnlyLigaXImagesTheListNoLongerNamesAreRemoved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a shell script stands in for docker")
+	}
+	dir := t.TempDir()
+	h := func(c string) string { return "@sha256:" + strings.Repeat(c, 64) }
+	reg := "registry.example.com/ligax"
+	images := []string{
+		reg + "/train-torch" + h("a"),                          // kept
+		reg + "/train-torch" + h("b"),                          // an older one: removed
+		reg + "/serve-old" + h("c"),                            // an engine the list dropped: removed
+		reg + "/x/nested" + h("d"),                             // not directly under the path: left
+		"registry.example.com/ligaxother/train-torch" + h("e"), // a look-alike path: left
+		"docker.io/library/postgres" + h("f"),                  // the person's own: left
+		"<none>@<none>",
+	}
+	log := filepath.Join(dir, "rm.log")
+	script := "#!/bin/sh\nif [ \"$1 $2\" = \"image ls\" ]; then\n" +
+		"printf '%s\\n' " + strings.Join(quoteAll(images), " ") + "\nexit 0\nfi\n" +
+		"if [ \"$1 $2\" = \"image rm\" ]; then echo \"$3\" >> " + log + "; exit 0; fi\nexit 1\n"
+	bin := filepath.Join(dir, "docker")
+	os.WriteFile(bin, []byte(script), 0o700)
+
+	d := Docker{Binary: bin, Registry: reg}
+	gone := d.Prune(context.Background(), map[string]bool{images[0]: true})
+	sort.Strings(gone)
+	want := []string{images[2], images[1]}
+	sort.Strings(want)
+	if strings.Join(gone, " ") != strings.Join(want, " ") {
+		t.Fatalf("removed %v", gone)
+	}
+	if got := (Docker{Binary: bin}).Prune(context.Background(), nil); got != nil {
+		t.Fatalf("no registry, yet removed %v", got)
+	}
+}
+
+func quoteAll(s []string) []string {
+	out := make([]string, len(s))
+	for i, v := range s {
+		out[i] = "'" + v + "'"
+	}
+	return out
 }

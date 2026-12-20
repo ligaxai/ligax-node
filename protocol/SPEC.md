@@ -173,7 +173,7 @@ The order itself, every field required, no others allowed:
 | `adapter.unload` | `{"name"}` |
 | `adapter.delete` | `{"name"}`: unload it if loaded, delete its files, and report `deleted` |
 | `recheck` | `{}` |
-| `update` | `{"version", "link", "sha256"}`. The download is also checked against the release signature (M8) |
+| `update` | `{"version", "link", "sha256"}`. Checked against the signed release list: the hash and archive name come from it ([`docs/release-list.md`](../docs/release-list.md), "The `update` order") |
 | `remove` | `{}`. The machine stops everything, deletes its key and LigaX's files, and stops asking |
 
 `Base` is `{"repo_id", "revision", "files": [{"name", "link", "sha256"}]}`: 1 to 64 files, each name a plain
@@ -198,8 +198,9 @@ hash differs is deleted.
 - a bucket name alone, with no object, is refused;
 - the bucket's own host form (`<bucket>.<host>`) is refused.
 
-`testdata/vectors/links.json` holds cases for both sides. The list is never taken from Wedge: release builds carry
-it (M8), and until then `join --storage host/bucket,…` writes it, for test machines only. A machine with an empty list
+`testdata/vectors/links.json` holds cases for both sides. The list is never taken from Wedge: a release build takes
+it from the signed release list ([`docs/release-list.md`](../docs/release-list.md)), and a test build from
+`join --storage host/bucket,…`. A machine with an empty list
 refuses every order with a link.
 
 Refusal codes: `bad_encoding`, `bad_signature`, `bad_order`, `bad_version`, `wrong_machine`, `old_seq`,
@@ -230,8 +231,9 @@ delete its files. Reports that could not be sent are kept and sent in order when
 
 A `train.start` is taken by the run's first report (`preparing`, with the order's `order_id`), or refused with a
 code Wedge reads as "place it elsewhere": `busy` (a run is already here), `no_engine` (no pack for that engine on
-this machine), `no_training` (the machine's own policy), `paused`, or `on_battery` (a backstop to `on_mains`: once the
-machine reports `on_mains` again, Wedge makes a new order). A refusal is decided before the order is
+this machine), `no_training` (the machine's own policy), `paused`, `on_battery` (a backstop to `on_mains`: once the
+machine reports `on_mains` again, Wedge makes a new order), or the release list's `no_release_list`, `update_needed`
+and `release_list_stale` (a backstop to the heartbeat's `release_problem`, which already says them). A refusal is decided before the order is
 written to the order log, so an order sent again after a refusal Wedge did not hear is refused again. A
 `train.stop` for the run is carried out by the run's own last report (`stopped`, or `failed` if it failed first),
 which carries the stop order's `order_id` and is sent only once the trainer has ended and its container is gone; a

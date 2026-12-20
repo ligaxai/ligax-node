@@ -26,6 +26,18 @@ func (m *Manager) pack(engine string) string {
 	return m.Packs[engine]
 }
 
+// takePack reads a run's pack and marks it in use in one step under rmu, so a Prune that runs after any
+// SetRelease sees either the pack in use or the new list's, never a gap between the two.
+func (m *Manager) takePack(a *active, engine string) string {
+	m.rmu.Lock()
+	defer m.rmu.Unlock()
+	ref := m.Packs[engine]
+	a.mu.Lock()
+	a.ref = ref
+	a.mu.Unlock()
+	return ref
+}
+
 func (m *Manager) storage() protocol.Storage {
 	m.rmu.Lock()
 	defer m.rmu.Unlock()
@@ -60,8 +72,13 @@ func (m *Manager) Prune(ctx context.Context, keep []string) []string {
 	if !ok {
 		return nil
 	}
+	// What is in use is read under rmu, after the SetRelease that led here: a run that took its pack before
+	// is seen, and one that takes it after takes the new list's (takePack).
+	m.rmu.Lock()
+	inUse := m.InUse()
+	m.rmu.Unlock()
 	set := map[string]bool{}
-	for _, k := range append(keep, m.InUse()...) {
+	for _, k := range append(keep, inUse...) {
 		set[k] = true
 	}
 	return p.Prune(ctx, set)
@@ -108,27 +125,26 @@ func (n *Native) Prune(_ context.Context, keep map[string]bool) []string {
 	return gone
 }
 
-// Prune removes the pack images this machine pulled that keep does not name. Only images in the same
-// repositories as those keep names are touched (LigaX's own registry path, built into the program), so
-// the person's own images are never removed.
+// Prune removes the pack images this machine pulled that keep does not name: every image under LigaX's
+// registry path (Registry, built into the program), so an engine the list dropped goes too. Nothing outside
+// that path is touched, so the person's own images are never removed. No Registry: nothing is removed.
 func (d Docker) Prune(ctx context.Context, keep map[string]bool) []string {
-	repos := map[string]bool{}
-	for ref := range keep {
-		if repo, _, ok := strings.Cut(ref, "@"); ok && repo != "" {
-			repos[repo] = true
-		}
+	if d.Registry == "" {
+		return nil
+	}
+	c, cancel := context.WithTimeout(ctx, 30*time.Second)
+	out, err := exec.CommandContext(c, d.bin(), "image", "ls", "--digests", "--format",
+		"{{.Repository}}@{{.Digest}}").Output()
+	cancel()
+	if err != nil {
+		return nil
 	}
 	var gone []string
-	for repo := range repos {
-		c, cancel := context.WithTimeout(ctx, 30*time.Second)
-		out, err := exec.CommandContext(c, d.bin(), "image", "ls", "--digests", "--format",
-			"{{.Repository}}@{{.Digest}}", repo).Output()
-		cancel()
-		if err != nil {
-			continue
-		}
+	{
 		for _, ref := range strings.Fields(string(out)) {
-			if keep[ref] || CheckImage(ref) != nil || !strings.HasPrefix(ref, repo+"@") {
+			repo, _, _ := strings.Cut(ref, "@")
+			if keep[ref] || CheckImage(ref) != nil || !strings.HasPrefix(repo, d.Registry+"/") ||
+				strings.Contains(strings.TrimPrefix(repo, d.Registry+"/"), "/") {
 				continue
 			}
 			c, cancel := context.WithTimeout(ctx, 2*time.Minute)

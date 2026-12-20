@@ -1,8 +1,8 @@
 // Package release reads the signed release list (docs/release-list.md): the only thing that tells a machine
 // which program builds and engine packs it may run. The list is signed with the release key, which GitHub,
 // CI and Wedge never hold, so whoever takes over one of them can stop updates but cannot choose, add or
-// downgrade the code a machine runs. Nothing here downloads; the caller fetches the two files and keeps the
-// highest serial it has taken.
+// downgrade the code a machine runs. release.go checks a list; holder.go fetches, keeps and serves it, and
+// fetches the pack archives it names.
 package release
 
 import (
@@ -338,7 +338,7 @@ func parse(raw []byte) (*List, error) {
 		}
 	}
 
-	packs := map[string]bool{}
+	packs, archives := map[string]bool{}, map[string]bool{}
 	for _, item := range w.Packs {
 		var keys map[string]json.RawMessage
 		if err := json.Unmarshal(item, &keys); err != nil {
@@ -385,6 +385,13 @@ func parse(raw []byte) (*List, error) {
 		// One entry per engine, target and spec: while supported programs speak different specs, the list
 		// carries a pack for each, so none of them is left without one.
 		packs[fmt.Sprint(p.Engine, " ", p.Target, " ", p.Spec)] = true
+		if p.Archive != "" {
+			// One object per name at the release address: two packs cannot share one.
+			if archives[p.Archive] {
+				return bad("pack archive %s twice", p.Archive)
+			}
+			archives[p.Archive] = true
+		}
 		l.Packs = append(l.Packs, p)
 	}
 
