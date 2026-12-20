@@ -72,8 +72,21 @@ def _device(r: TrainRequest) -> tuple[bool, Any]:
         # the program's guard (R1.11) is the second line, not the first (SPEC rule 8).
         total = torch.cuda.get_device_properties(0).total_memory
         torch.cuda.set_per_process_memory_fraction(min(1.0, r.memory_cap_bytes / total), 0)
-    dtype = torch.bfloat16 if cuda and torch.cuda.is_bf16_supported() else torch.float32
-    return cuda, dtype
+    return cuda, _dtype(cuda)
+
+
+def _dtype(cuda: bool) -> Any:
+    """bf16 only where the GPU has it (compute capability 8.0 and up), fp32 everywhere else.
+
+    `is_bf16_supported()` also says yes to a GPU that only emulates bf16 (Turing: RTX 20, GTX 16, T4), and TRL's
+    chunked loss then asks for a bf16 matrix product into fp32, which such a GPU cannot do: the run dies in its first
+    backward pass. Native bf16 only, so those GPUs train in fp32 (slower, more memory) rather than not at all.
+    """
+    import torch
+
+    if cuda and torch.cuda.is_bf16_supported(including_emulation=False):
+        return torch.bfloat16
+    return torch.float32
 
 
 def _eval_owed(checkpoint: str | None) -> int | None:
