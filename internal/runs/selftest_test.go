@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,6 +43,19 @@ func fakeSelftest() {
 		largest = max(largest, b.ParamsB)
 	}
 	emit(map[string]any{"t": "progress", "progress": 50})
+	// A base holding `slow-once` makes the first test wait (`started` written) until `release` is
+	// there, or until it is killed; the next test runs straight through.
+	for _, b := range req.Bases {
+		if os.Remove(filepath.Join(b.Path, "slow-once")) == nil {
+			os.WriteFile(filepath.Join(b.Path, "started"), nil, 0o600)
+			for i := 0; i < 1000; i++ {
+				if _, err := os.Stat(filepath.Join(b.Path, "release")); err == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	}
 	// Claims more than it was given: the program must cap it at the largest base.
 	emit(map[string]any{"t": "result", "proved": []string{"train"}, "train_up_to_b": largest + 10,
 		"run_up_to_b": nil, "first_word_ms": nil})
@@ -201,7 +215,7 @@ func TestAMachineThatAllowsNoTrainingRunsNoTrainersSelfTest(t *testing.T) {
 func TestAResultProvedOnOtherHardwareIsNotSentAndNoTestRunsOnBattery(t *testing.T) {
 	r := newRig(t, "ok")
 	hw := "GPU A|128"
-	r.m.Hardware = func(context.Context) string { return hw }
+	r.m.Hardware = func(context.Context) (string, bool) { return hw, true }
 	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
 	if code := r.m.Prepare(context.Background(), p); code != "" {
 		t.Fatalf("prepare refused: %s", code)
@@ -224,24 +238,52 @@ func TestAResultProvedOnOtherHardwareIsNotSentAndNoTestRunsOnBattery(t *testing.
 
 func TestARecheckDuringASelfTestIsNotAnsweredByIt(t *testing.T) {
 	r := newRig(t, "ok")
-	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
-	r.m.init()
-	r.m.mu.Lock()
-	began := r.m.rechecks
-	r.m.mu.Unlock()
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "slow-once": []byte("x")})
 	if code := r.m.Prepare(context.Background(), p); code != "" {
 		t.Fatalf("prepare refused: %s", code)
 	}
-	r.m.Recheck(context.Background()) // while the base is fetched or the test runs
+	dir := r.m.baseDir("t/small", "r1")
+	until(t, r.m, "the self-test to start", func() bool { return !gone(filepath.Join(dir, "started")) })
+	r.m.Recheck(context.Background()) // while the test runs: it began before the recheck
+	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	r.m.Wait()
-	r.m.mu.Lock()
-	n := r.m.rechecks
-	r.m.mu.Unlock()
-	if n != began+1 {
-		t.Fatalf("rechecks %d", n)
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("the test that began before the recheck answered it: %+v", s)
 	}
 	r.m.Due(context.Background())
 	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+func TestASelfTestTheMemoryGuardEndsIsNotSavedAndRunsAgain(t *testing.T) {
+	r := newRig(t, "ok")
+	var low atomic.Bool
+	r.m.Memory = func() (uint64, uint64, bool) {
+		if low.Load() {
+			return 100 << 30, 2 << 30, true
+		}
+		return 100 << 30, 80 << 30, true
+	}
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "slow-once": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	dir := r.m.baseDir("t/small", "r1")
+	until(t, r.m, "the self-test to start", func() bool { return !gone(filepath.Join(dir, "started")) })
+	low.Store(true) // the owner opens a large program while the test trains
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a test the owner's memory use ended was kept as a verdict: %+v", s)
+	}
+	r.m.Due(context.Background()) // still too little free: not started
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a test started with too little memory free: %+v", s)
+	}
+	low.Store(false)
+	r.m.Due(context.Background())
+	until(t, r.m, "the self-test again", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
 	r.m.Wait()
 }
 

@@ -88,7 +88,7 @@ type Manager struct {
 
 	// Hardware names the machine's GPUs and memory (main: host.System and Memory), read at most every
 	// hwEvery: a self-test proved on other hardware is not sent. Nil: not part of the key (tests).
-	Hardware func(ctx context.Context) string
+	Hardware func(ctx context.Context) (string, bool)
 	hwMu     sync.Mutex
 	hw       string
 	hwAt     time.Time

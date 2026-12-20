@@ -207,8 +207,8 @@ func (m *Manager) Recheck(ctx context.Context) {
 	m.init()
 	m.mu.Lock()
 	m.rechecks++ // a self-test going now began before it: its result is not saved
-	m.mu.Unlock()
 	_ = os.Remove(m.selftestPath())
+	m.mu.Unlock()
 	m.Due(ctx)
 }
 
@@ -250,13 +250,14 @@ func (m *Manager) Due(ctx context.Context) {
 				defer release()
 			}
 		}
-		res := m.selftest(cctx)
+		res, cut := m.selftest(cctx)
+		// Cut short (the program stopping, the machine leaving, the guard, too little memory free to
+		// cap it), or a recheck came while it ran: not saved, so it is owed again. The check and the
+		// write hold the lock Recheck takes, so a recheck cannot land between them.
 		m.mu.Lock()
-		stale := m.rechecks != began
-		m.mu.Unlock()
-		// Cut short (the program stopping, the machine leaving, the guard), or a recheck came while it
-		// ran: not saved, so it is owed again.
-		if cctx.Err() != nil || stale {
+		defer m.mu.Unlock()
+		if cut || cctx.Err() != nil || m.rechecks != began {
+			m.Log.Info("self-test cut short: owed again")
 			return
 		}
 		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Result: res}); err != nil {
@@ -283,8 +284,9 @@ func (m *Manager) testPacks() []string {
 }
 
 // selftest runs each pack's self-test on every held base, and joins what they proved: a machine has
-// passed when any pack proved something. It fails, with the first pack's reason, when none did.
-func (m *Manager) selftest(ctx context.Context) SelfTest {
+// passed when any pack proved something. It fails, with the first pack's reason, when none did. cut is
+// true when a pack was stopped for what the machine was doing, not what it can do: nothing is decided.
+func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut bool) {
 	out := SelfTest{State: "failed", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}}
 	bases := m.held()
 	var reqBases []map[string]any
@@ -304,8 +306,8 @@ func (m *Manager) selftest(ctx context.Context) SelfTest {
 	var failed *engine.Event
 	for _, eng := range m.testPacks() {
 		res, ev := m.selftestPack(ctx, eng, m.Packs[eng], reqBases, mounts)
-		if ctx.Err() != nil {
-			return out
+		if ctx.Err() != nil || ev == errCutShort {
+			return out, true
 		}
 		if ev != nil {
 			if failed == nil {
@@ -327,7 +329,7 @@ func (m *Manager) selftest(ctx context.Context) SelfTest {
 	}
 	if len(out.Proved) > 0 {
 		out.State = "passed"
-		return out
+		return out, false
 	}
 	reason, detail := "other", "No engine on this machine passed its self-test."
 	if failed != nil {
@@ -342,8 +344,12 @@ func (m *Manager) selftest(ctx context.Context) SelfTest {
 		detail = string(r[:200])
 	}
 	out.Reason, out.Detail = &reason, &detail
-	return out
+	return out, false
 }
+
+// errCutShort is a pack's test ended by the memory guard, or never started for want of free memory: the
+// owner was using the machine. It says nothing about what the machine can do, so it is never saved.
+var errCutShort = &engine.Event{T: "error", Code: "selftest_failed", Reason: "low_memory"}
 
 // selftestPack runs one pack's self-test. It returns the result, or the failing event (one is made up
 // when the pack could not start or broke the SPEC).
@@ -380,6 +386,10 @@ func (m *Manager) selftestPack(
 	limit := m.memoryCap()
 	if limit > 0 {
 		req["memory_cap_bytes"] = limit
+	} else if m.Memory != nil {
+		if _, _, ok := m.Memory(); ok {
+			return engine.SelftestResult{}, errCutShort // as a run: never uncapped (work.go)
+		}
 	}
 	run, err := engine.Pack{Command: cmd, MemoryLimit: uint64(max(limit, 0))}.Start(ctx, "selftest", req)
 	if err != nil {
@@ -387,8 +397,8 @@ func (m *Manager) selftestPack(
 		return fail("This machine could not start the " + eng + " engine.")
 	}
 	run.Discard() // progress is not shown: the machine reads `running` until it ends
-	// The memory guard watches it as it watches a run (R1.11): over the line, the test is ended and
-	// counts as failed for low memory, never as a pass.
+	// The memory guard watches it as it watches a run (R1.11): over the line, the test is ended. It is
+	// never a pass, and never a failure either: the owner needed the memory, and the test is owed again.
 	var tripped atomic.Bool
 	if g := m.testGuard(func() { tripped.Store(true); run.Kill() }); g != nil {
 		gctx, gstop := context.WithCancel(ctx)
@@ -398,8 +408,7 @@ func (m *Manager) selftestPack(
 	}
 	end := run.Final()
 	if tripped.Load() {
-		return engine.SelftestResult{}, &engine.Event{T: "error", Code: "selftest_failed", Reason: "low_memory",
-			Detail: "The self-test used more memory than this machine keeps free for others."}
+		return engine.SelftestResult{}, errCutShort
 	}
 	if end.T != "result" {
 		if end.Code == "selftest_failed" || end.Code == "no_gpu" {
@@ -449,7 +458,12 @@ func (m *Manager) hardware(ctx context.Context) string {
 	m.hwMu.Lock()
 	defer m.hwMu.Unlock()
 	if m.hwAt.IsZero() || time.Since(m.hwAt) > hwEvery {
-		m.hw, m.hwAt = m.Hardware(ctx), time.Now()
+		// A failed read (nvidia-smi timing out) keeps the last good one: it would otherwise hide the
+		// result and start a second test until the tool answered again.
+		if hw, ok := m.Hardware(ctx); ok || m.hwAt.IsZero() {
+			m.hw = hw
+		}
+		m.hwAt = time.Now()
 	}
 	return m.hw
 }

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -306,12 +307,22 @@ func run() error {
 		KeepAwake: host.KeepAwake,
 		OnMains:   host.OnMains,
 		Version:   version,
-		Hardware: func(ctx context.Context) string {
+		Hardware: func(ctx context.Context) (string, bool) {
+			gpus, ok := host.ReadGPUs(ctx)
+			var names []string
+			for _, g := range gpus {
+				mem := uint64(0)
+				if g.MemoryTotal != nil {
+					mem = *g.MemoryTotal >> 10 // whole GB (nvidia-smi says MiB)
+				}
+				names = append(names, fmt.Sprintf("%s:%d", g.Name, mem))
+			}
+			sort.Strings(names) // a second GPU changed or added changes the key, whatever its slot
 			total := uint64(0)
 			if t, _, ok := host.Meminfo(); ok {
 				total = t >> 30 // whole GB: free memory moves, the total does not
 			}
-			return fmt.Sprintf("%s|%d", host.System(ctx).GPU, total)
+			return fmt.Sprintf("%s|%d", strings.Join(names, ","), total), ok
 		},
 	}
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,

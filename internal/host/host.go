@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -49,14 +50,24 @@ const nvidiaQuery = "name,utilization.gpu,memory.total,memory.free,temperature.g
 
 // GPUs asks nvidia-smi; none (nil) when it is missing or fails. It never changes the driver (R1.8).
 func GPUs(ctx context.Context) []GPU {
+	gpus, _ := ReadGPUs(ctx)
+	return gpus
+}
+
+// ReadGPUs is GPUs, and whether the read worked: a machine with no nvidia-smi has read its (no) GPUs,
+// one whose nvidia-smi failed or timed out has not, and its last good read stands.
+func ReadGPUs(ctx context.Context) ([]GPU, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "nvidia-smi",
 		"--query-gpu="+nvidiaQuery, "--format=csv,noheader,nounits").Output()
-	if err != nil {
-		return nil
+	if errors.Is(err, exec.ErrNotFound) {
+		return nil, true
 	}
-	return parseNvidia(out)
+	if err != nil {
+		return nil, false
+	}
+	return parseNvidia(out), true
 }
 
 func parseNvidia(out []byte) []GPU {
