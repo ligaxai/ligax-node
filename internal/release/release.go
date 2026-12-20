@@ -435,7 +435,7 @@ func (l *List) Build(version, target string) (Program, bool) {
 }
 
 // PacksFor are the packs built for a machine's GOOS-GOARCH that speak a spec this program speaks. Which
-// build of an engine a machine uses (cpu, cuda12, metal) is the machine's choice, from its own hardware. Where
+// build of an engine a machine uses (cpu, cuda13, metal) is the machine's choice, from its own hardware. Where
 // one engine has packs for two specs, both are returned: the caller takes the highest it speaks.
 func (l *List) PacksFor(target string, specs ...int) []Pack {
 	var out []Pack

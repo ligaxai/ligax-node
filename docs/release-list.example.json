@@ -98,7 +98,7 @@
     {
       "engine": "train-torch",
       "version": "0.5.1",
-      "target": "linux-amd64-cuda12",
+      "target": "linux-amd64-cuda13",
       "spec": 1,
       "image": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
     },

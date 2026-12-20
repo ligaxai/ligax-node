@@ -99,9 +99,12 @@ entry per version and target.
 ```
 
 ```json
-{"engine": "train-torch", "version": "0.5.1", "target": "linux-amd64-cuda12", "spec": 1,
+{"engine": "train-torch", "version": "0.5.1", "target": "linux-amd64-cuda13", "spec": 1,
  "image": "sha256:<64 hex>"}
 ```
+
+A `cuda…` build names the CUDA major version the pack is built with (`train-torch` ships CUDA 13.2), not the
+oldest a machine may have: a CUDA 13 pack needs NVIDIA driver 580 or newer, which `ligax-node check` names.
 
 `spec` is the `engine/SPEC.md` version the pack speaks; a program uses only packs whose spec it speaks. A native
 pack (a Mac, Windows) has `archive`, `sha256` and `size`, and its name follows `native.go`'s rule. A container pack
