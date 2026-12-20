@@ -36,6 +36,10 @@ func fakeSelftest() {
 	}
 	largest := 0.0
 	for _, b := range req.Bases {
+		if _, err := os.Stat(filepath.Join(b.Path, "low-memory")); err == nil {
+			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "low_memory", "detail": "even the smallest base did not train"})
+			os.Exit(1)
+		}
 		if _, err := os.Stat(filepath.Join(b.Path, "no-gpu")); err == nil {
 			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "no_gpu", "detail": "no NVIDIA GPU is visible"})
 			os.Exit(1)
@@ -257,7 +261,14 @@ func TestARecheckDuringASelfTestIsNotAnsweredByIt(t *testing.T) {
 	r.m.Wait()
 }
 
+func againAtOnce(t *testing.T) {
+	was := cutAgainAfter
+	cutAgainAfter = 0
+	t.Cleanup(func() { cutAgainAfter = was })
+}
+
 func TestASelfTestTheMemoryGuardEndsIsNotSavedAndRunsAgain(t *testing.T) {
+	againAtOnce(t)
 	r := newRig(t, "ok")
 	var low atomic.Bool
 	r.m.Memory = func() (uint64, uint64, bool) {
@@ -357,5 +368,44 @@ func TestNoPackIsPrunedWhileABaseIsFetchedOrTested(t *testing.T) {
 	r.m.mu.Unlock()
 	if got := r.m.Prune(context.Background(), nil); len(got) != 1 || pl.pruned != 1 {
 		t.Fatalf("not pruned once free: %v", got)
+	}
+}
+
+func TestLowMemoryUnderACapIsTheMomentNotTheMachineAndIsTriedAgainLater(t *testing.T) {
+	r := newRig(t, "ok")
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "low-memory": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("low memory under a cap was kept as a verdict on the machine: %+v", s)
+	}
+	// Not straight away: each try trains on the owner's machine.
+	r.m.Due(context.Background())
+	r.m.mu.Lock()
+	chore := r.m.chore
+	r.m.mu.Unlock()
+	if chore != "" {
+		t.Fatal("tried again at once after a cut-short test")
+	}
+	// Free again: a recheck, or the back-off running out, tests again.
+	os.Remove(filepath.Join(r.m.baseDir("t/small", "r1"), "low-memory"))
+	r.m.Recheck(context.Background())
+	until(t, r.m, "the self-test again", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+func TestLowMemoryWithNoCapIsTheMachinesLimit(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Memory = nil // memory cannot be read: no cap was given, so the pack saw the whole machine
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "low-memory": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "failed" })
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s.Reason == nil || *s.Reason != "low_memory" {
+		t.Fatalf("%+v", s)
 	}
 }

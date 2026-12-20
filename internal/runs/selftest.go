@@ -207,6 +207,7 @@ func (m *Manager) Recheck(ctx context.Context) {
 	m.init()
 	m.mu.Lock()
 	m.rechecks++ // a self-test going now began before it: its result is not saved
+	m.cutAt = time.Time{}
 	_ = os.Remove(m.selftestPath())
 	m.mu.Unlock()
 	m.Due(ctx)
@@ -243,6 +244,10 @@ func (m *Manager) Due(ctx context.Context) {
 	if m.gone || m.cur != nil || m.chore != "" || ctx.Err() != nil {
 		return
 	}
+	// Cut short for want of memory lately: the owner is using it. Not every heartbeat: each try trains.
+	if !m.cutAt.IsZero() && time.Since(m.cutAt) < cutAgainAfter {
+		return
+	}
 	began := m.rechecks
 	cctx := m.startChore(ctx, "selftest")
 	go func() {
@@ -260,9 +265,13 @@ func (m *Manager) Due(ctx context.Context) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if cut || cctx.Err() != nil || m.rechecks != began {
+			if cut {
+				m.cutAt = time.Now()
+			}
 			m.Log.Info("self-test cut short: owed again")
 			return
 		}
+		m.cutAt = time.Time{}
 		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Result: res}); err != nil {
 			m.Log.Error("self-test not saved", "error", err.Error())
 		}
@@ -350,9 +359,13 @@ func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut bool) {
 	return out, false
 }
 
-// errCutShort is a pack's test ended by the memory guard, or never started for want of free memory: the
-// owner was using the machine. It says nothing about what the machine can do, so it is never saved.
+// errCutShort is a pack's test ended by the memory guard, never started for want of free memory, or failed
+// for low memory under a cap set from what was free then: the owner was using the machine. It says nothing
+// about what the machine can do, so it is never saved, and the test is tried again after cutAgainAfter.
 var errCutShort = &engine.Event{T: "error", Code: "selftest_failed", Reason: "low_memory"}
+
+// cutAgainAfter is how long after a self-test cut short the next is tried (a var for tests).
+var cutAgainAfter = 15 * time.Minute
 
 // selftestPack runs one pack's self-test. It returns the result, or the failing event (one is made up
 // when the pack could not start or broke the SPEC).
@@ -417,6 +430,12 @@ func (m *Manager) selftestPack(
 		if end.Code == "selftest_failed" || end.Code == "no_gpu" {
 			if end.Code == "no_gpu" {
 				end.Reason = "no_gpu"
+			}
+			// Under a cap from what was free then, low memory is the moment, not the machine: a live pass
+			// on a shared box passed the smallest base, then failed it two minutes later with others'
+			// programs holding the memory. Only uncapped (memory unreadable) is it the machine's limit.
+			if end.Reason == "low_memory" && limit > 0 {
+				return engine.SelftestResult{}, errCutShort
 			}
 			return engine.SelftestResult{}, &end
 		}
