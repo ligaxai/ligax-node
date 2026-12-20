@@ -33,6 +33,10 @@ const MaxKeys = 2
 const (
 	MaxLife = 45 * 24 * time.Hour
 	Skew    = 5 * time.Minute
+	// MaxStale is how long after its list expired a machine still takes new work. Long enough that a late
+	// signer is no outage; short enough that a machine that can no longer take any list (its key was rotated
+	// away while it was off, or its fetch is blocked) does not run dropped code for good.
+	MaxStale = 45 * 24 * time.Hour
 )
 
 // domain comes before the list's bytes in what is signed, so a signature made for anything else (an
@@ -239,9 +243,14 @@ func Verify(list, sig []byte, keys []ed25519.PublicKey, now time.Time) (*List, e
 // Expired says whether the list's validity has ended, with the clock allowance.
 func (l *List) Expired(now time.Time) bool { return !now.Add(-Skew).Before(l.ExpiresAt) }
 
-// Standing is whether a program version may take new work under this list: only a supported one. The
-// program checks this itself, so a Wedge that never sends `update` cannot keep it on a dropped version.
-func (l *List) Standing(running string) error {
+// Standing is whether a program version may take new work under this list: only a supported one, and only
+// while the list is not long past its expiry. The program checks this itself, so a Wedge that never sends
+// `update` cannot keep it on a dropped version.
+func (l *List) Standing(running string, now time.Time) error {
+	if now.After(l.ExpiresAt.Add(MaxStale)) {
+		return problem("release_list_stale", "the list this machine holds expired %s; it needs a fresh one",
+			l.ExpiresAt.Format(time.RFC3339))
+	}
 	if !l.IsSupported(running) {
 		return problem("update_needed", "%s is no longer supported; the current version is %s", running, l.Current())
 	}
@@ -419,8 +428,8 @@ func (l *List) Build(version, target string) (Program, bool) {
 }
 
 // PacksFor are the packs built for a machine's GOOS-GOARCH that speak a spec this program speaks. Which
-// build of an engine a machine uses (cpu, cuda12, metal) is the machine's choice, from its own hardware; where
-// one engine has packs for two specs, the program takes the highest it speaks.
+// build of an engine a machine uses (cpu, cuda12, metal) is the machine's choice, from its own hardware. Where
+// one engine has packs for two specs, both are returned: the caller takes the highest it speaks.
 func (l *List) PacksFor(target string, specs ...int) []Pack {
 	var out []Pack
 	for _, p := range l.Packs {
@@ -493,7 +502,10 @@ func (l *List) CheckUpdate(running, target string, u protocol.Update, now time.T
 	if !ok {
 		return Program{}, problem("not_in_release_list", "no %s build of %s", target, u.Version)
 	}
-	if Compare(u.Version, running) <= 0 {
+	// Never back to an older version, with one exception: a running version the list no longer supports (it
+	// was pulled) may move to any supported one, or a pulled current version would leave its machines idle
+	// until a newer one is built. Wedge cannot make the running version unsupported; only a signed list can.
+	if Compare(u.Version, running) <= 0 && l.IsSupported(running) {
 		return Program{}, problem("downgrade", "%s is not newer than %s", u.Version, running)
 	}
 	if !l.IsSupported(u.Version) {

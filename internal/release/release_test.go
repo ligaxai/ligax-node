@@ -194,8 +194,46 @@ func TestAProgramNoLongerSupportedTakesNoWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.Standing("1.2.5") != nil || code(l.Standing("1.1.0")) != "update_needed" || code(l.Standing("dev")) != "update_needed" {
+	if l.Standing("1.2.5", during) != nil || code(l.Standing("1.1.0", during)) != "update_needed" ||
+		code(l.Standing("dev", during)) != "update_needed" {
 		t.Fatal("standing")
+	}
+	// Past its expiry a held list still lets work run, for a while: then the machine needs a fresh list.
+	if l.Standing("1.4.0", l.ExpiresAt.Add(MaxStale-time.Hour)) != nil ||
+		code(l.Standing("1.4.0", l.ExpiresAt.Add(MaxStale+time.Hour))) != "release_list_stale" {
+		t.Fatal("stale")
+	}
+}
+
+// A pulled version leaves both lists; its machines may then move down to a supported one, and only then.
+func TestAMachineOnAPulledVersionMayMoveBack(t *testing.T) {
+	pub, priv := key(t)
+	m := example(t)
+	var kept []any
+	for _, p := range m["programs"].([]any) {
+		if p.(map[string]any)["version"] != "1.4.0" {
+			kept = append(kept, p)
+		}
+	}
+	m["programs"], m["supported"] = kept, []any{"1.3.2", "1.2.5"}
+	raw := marshal(t, m)
+	l, err := Verify(raw, Sign(raw, priv), []ed25519.PublicKey{pub}, during)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := l.Build("1.3.2", "darwin-arm64")
+	back := protocol.Update{Version: "1.3.2", Link: "https://storage.example.com/example-runs/" + b.Archive, SHA256: b.SHA256}
+	if code(l.Standing("1.4.0", during)) != "update_needed" {
+		t.Fatal("a pulled version still takes work")
+	}
+	if _, err := l.CheckUpdate("1.4.0", "darwin-arm64", back, during); err != nil {
+		t.Fatalf("back from a pulled version: %v", err)
+	}
+	// A supported version is never moved back.
+	b2, _ := l.Build("1.2.5", "darwin-arm64")
+	down := protocol.Update{Version: "1.2.5", Link: "https://storage.example.com/example-runs/" + b2.Archive, SHA256: b2.SHA256}
+	if _, err := l.CheckUpdate("1.3.2", "darwin-arm64", down, during); code(err) != "downgrade" {
+		t.Fatalf("down from a supported version: %v", err)
 	}
 }
 

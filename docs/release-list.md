@@ -31,8 +31,10 @@ only the signer can use. The order key cannot sign a list, and Wedge's answers c
 **Rotation.** 1) Release a program that carries the old key and the new one. 2) From then on the signer signs every
 list with **both** keys, so a machine that carries only the old key keeps taking lists. 3) Once every supported
 version carries both keys (R6.3: three releases), sign with the new key only, and drop the old key from the next
-release. A machine still on a build with only the old key after step 3 is more than three releases behind, so it
-is already out of `supported` and takes no work; it is put right by installing again from LigaX's screen.
+release. A machine still on a build with only the old key after step 3 can take no list again. If it was off while
+its version left `supported`, the list it holds still names that version, so it keeps working only until that
+list is `MaxStale` (45 days) past its expiry; then it stops with `release_list_stale`. It is put right by
+installing again from LigaX's screen.
 
 **A leaked key.** Whoever holds a leaked key can sign a list naming any code, with a serial above every real one,
 and every machine whose build trusts that key would take it. Nothing in the list can undo that. What limits it: the
@@ -122,7 +124,9 @@ checks the signature itself.
 - and at least once every 6 hours.
 
 It keeps the last list it took, with its signature, in the state folder, and the highest serial it has taken in a file
-of its own. At every start it checks the held list's signatures and rules again, but not its dates (`release.Load`):
+of its own. The floor for the next list is the higher of that file and the held list's serial; a held list with the
+serial file missing is reported in `ligax-node check` and the heartbeat, never read as serial 0. At every start it
+checks the held list's signatures and rules again, but not its dates (`release.Load`):
 a list that has expired since still names the packs the machine runs. From the list it takes:
 - the packs for its own target, which replace today's `join --packs` (kept for test machines, refused once a list
   has been taken);
@@ -137,8 +141,8 @@ finishes). It checks this itself, so a Wedge that never sends `update` cannot ke
 **An expired list.** When the list a machine holds expires, it keeps running the packs it has, through restarts too,
 because stopping every customer's work when the signer is late would turn a missed signing into an outage. It installs
 nothing new (no update, no new pack) until it holds a fresh list. `ligax-node check` and the heartbeat say
-`release_list_expired`, so Wedge shows it. A machine whose list expired more than 45 days ago may still be on a
-version since dropped: `supported` is read from the list it holds, so it keeps working until a fresh list arrives.
+`release_list_expired`, so Wedge shows it. That lasts 45 days past the expiry (`MaxStale`); after that the machine
+takes no new work (`release_list_stale`), because it may by then run a version long dropped.
 
 **Wedge** reads the same two files from the same address, checks them with the same public keys, and keeps the
 highest serial. It uses the list for:
@@ -157,7 +161,7 @@ name from the list, never from the order. It refuses the order with:
 | Code | When |
 |---|---|
 | `not_in_release_list` | the version has no build for this target, or is not supported |
-| `downgrade` | the version is not newer than the running one |
+| `downgrade` | the version is not newer than the running one, while the running one is supported. A running version the list no longer supports (it was pulled) may move to any supported one, lower too, or pulling the current version would leave its machines idle until a newer one is built |
 | `release_list_expired` | the list the machine holds has expired |
 | `mismatch` | the last part of the order's `link` path is not the list's archive name (the query, where a signed storage link keeps its signature, is not read), or its `sha256` differs |
 
