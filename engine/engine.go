@@ -113,6 +113,10 @@ type Pack struct {
 	// Watch, when set, sees every line the pack wrote to standard output and every piece of its
 	// standard error, as they come (conformance checks all of it for training and chat text).
 	Watch func(stream string, b []byte)
+	// MemoryLimit, when set, is the most memory the pack and everything it starts may commit together. Windows
+	// enforces it on the pack's Job Object (an allocation past it fails); elsewhere it is ignored: Docker caps a
+	// container itself, and a Mac has no such limit, so there the memory guard is the only protection.
+	MemoryLimit uint64
 }
 
 // safeNames are the only variables a pack inherits when Pack.Env is nil.
@@ -214,7 +218,7 @@ func (p Pack) Start(ctx context.Context, verb string, req any) (*Run, error) {
 	}
 	outW.Close() // only the pack holds the write ends now
 	errW.Close()
-	if err := started(cmd); err != nil {
+	if err := started(cmd, p.MemoryLimit); err != nil {
 		_ = cmd.Wait()
 		release(cmd)
 		outR.Close()
@@ -285,6 +289,16 @@ func (r *Run) Stop() {
 			}
 		}()
 	})
+}
+
+// Kill ends the pack and everything it started at once, without the grace a stop gives: for a run whose
+// machine needs the memory back now. Nothing happens once the pack has exited (its pid may be reused).
+func (r *Run) Kill() {
+	select {
+	case <-r.exited:
+	default:
+		killGroup(r.cmd)
+	}
 }
 
 func (r *Run) push(e Event) {

@@ -19,7 +19,8 @@ func killGroup(cmd *exec.Cmd) {
 	_ = cmd.Process.Kill()
 }
 
-// started and release matter on Windows only (its Job Object); a process group needs neither.
-func started(*exec.Cmd) error { return nil }
+// started and release matter on Windows only (its Job Object); a process group needs neither, and the
+// memory limit is not enforced here (Pack.MemoryLimit).
+func started(*exec.Cmd, uint64) error { return nil }
 
 func release(*exec.Cmd) {}

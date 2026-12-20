@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -43,7 +44,7 @@ func endsChildren(t *testing.T, kill bool) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if err := started(cmd); err != nil {
+	if err := started(cmd, 0); err != nil {
 		t.Fatal(err)
 	}
 	var pid int
@@ -71,5 +72,32 @@ func endsChildren(t *testing.T, kill bool) {
 	}
 	if ev, _ := windows.WaitForSingleObject(child, 10_000); ev != windows.WAIT_OBJECT_0 {
 		t.Fatal("the pack's child outlived the stop")
+	}
+}
+
+// A memory limit is set on the job, so the pack and its children share it.
+func TestTheJobCarriesTheMemoryLimit(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestJobHelper$")
+	cmd.Env = append(os.Environ(), "LIGAX_JOB_HELPER=child")
+	ownGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	const limit = 3 << 30
+	if err := started(cmd, limit); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { killGroup(cmd); _ = cmd.Wait(); release(cmd) }()
+	v, _ := jobs.Load(cmd)
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	if err := windows.QueryInformationJobObject(v.(*job).h, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if info.BasicLimitInformation.LimitFlags&windows.JOB_OBJECT_LIMIT_JOB_MEMORY == 0 || info.JobMemoryLimit != limit {
+		t.Fatalf("flags %#x, limit %d", info.BasicLimitInformation.LimitFlags, info.JobMemoryLimit)
+	}
+	if info.BasicLimitInformation.LimitFlags&windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0 {
+		t.Fatal("kill-on-close was lost")
 	}
 }
