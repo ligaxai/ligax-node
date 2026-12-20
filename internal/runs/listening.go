@@ -3,6 +3,7 @@ package runs
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 )
 
@@ -16,13 +17,17 @@ type listener struct {
 
 // CheckListening checks that a serving pack answers on the loopback only: on port there is a listener, and
 // every listener there is on 127.0.0.1 (IPv4 loopback only: not every address, not ::1) and held by root, the
-// pack's own process (engine.Run.Pid), or a process it started. It looks by port, not by the pack's
+// pack's own process (engine.Run.Pid), a process it started, or this program (on Windows the program opens
+// the port and hands it down, and the system may name the process that opened it). It looks by port, not by the pack's
 // processes, so a child that left the pack's process group is still seen; a listener whose parent chain does
 // not reach root (another program that took the port first, or a child whose parent has exited) fails it.
-// On Windows, where a pack binds its own port with no sandbox (R6a.7), this is the check. On a Mac the pack
-// can bind nothing and pack-exec opened the port on 127.0.0.1 (ServeCommand), so it is a second look. Not
+// On a Mac and on Windows the pack binds nothing and the port was opened on 127.0.0.1 for it (ServeCommand,
+// OpenServePort), so it is a second look; on Windows, with no sandbox (R6a.7), it is what sees a port a pack
+// opened anyway. Not
 // used on Linux, where a pack serves from a container whose port is published on 127.0.0.1 only.
-func CheckListening(root, port int) error {
+func CheckListening(root, port int) error { return checkListening(root, os.Getpid(), port) }
+
+func checkListening(root, self, port int) error {
 	if port < 1024 || port > 65535 {
 		return fmt.Errorf("port %d is not a user port", port)
 	}
@@ -30,11 +35,11 @@ func CheckListening(root, port int) error {
 	if err != nil {
 		return fmt.Errorf("the pack's port cannot be read: %w", err)
 	}
-	return judge(root, port, ls, parentOf)
+	return judge(root, self, port, ls, parentOf)
 }
 
 // judge is CheckListening's rule, apart from how listeners and parents are read.
-func judge(root, port int, ls []listener, parent func(int) (int, bool)) error {
+func judge(root, self, port int, ls []listener, parent func(int) (int, bool)) error {
 	seen := false
 	for _, l := range ls {
 		if l.port != port {
@@ -43,7 +48,7 @@ func judge(root, port int, ls []listener, parent func(int) (int, bool)) error {
 		if l.addr != "127.0.0.1" {
 			return fmt.Errorf("port %d is open on %s, not only on 127.0.0.1", l.port, l.addr)
 		}
-		if !descends(l.pid, root, parent) {
+		if l.pid != self && !descends(l.pid, root, parent) {
 			return fmt.Errorf("port %d is held by process %d, which is not the pack's", l.port, l.pid)
 		}
 		seen = true

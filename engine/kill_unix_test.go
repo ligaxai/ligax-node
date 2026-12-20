@@ -4,7 +4,9 @@ package engine
 
 import (
 	"context"
+	"os"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -111,5 +113,22 @@ func TestKillEndsAChildThatLeftTheGroup(t *testing.T) {
 	if syscall.Kill(child, 0) == nil {
 		syscall.Kill(child, syscall.SIGKILL)
 		t.Fatal("a child that left the group outlived Kill")
+	}
+}
+
+// A listener is handed down only on Windows: set anywhere else, Start refuses rather than start a pack
+// that would bind its own port, and still closes it.
+func TestAListenerIsRefusedOffWindows(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	_, err = Pack{Command: []string{"/bin/sh", "-c", "read -r _"}, Listener: w}.Start(context.Background(), "serve", map[string]any{"v": 1})
+	if err == nil || !strings.Contains(err.Error(), "only on Windows") {
+		t.Fatalf("started: %v", err)
+	}
+	if _, err := w.Write([]byte("x")); err == nil {
+		t.Fatal("the listener was left open")
 	}
 }

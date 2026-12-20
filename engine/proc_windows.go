@@ -4,7 +4,9 @@ package engine
 
 import (
 	"errors"
+	"os"
 	"os/exec"
+	"strconv"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -138,4 +140,15 @@ func release(cmd *exec.Cmd) {
 		}
 		j.mu.Unlock()
 	}
+}
+
+// passListener lets the pack inherit the program's socket, and only it beyond its standard streams (Go
+// starts it with PROC_THREAD_ATTRIBUTE_HANDLE_LIST), and names it by its handle's number.
+func passListener(cmd *exec.Cmd, f *os.File) (string, error) {
+	h := windows.Handle(f.Fd())
+	if err := windows.SetHandleInformation(h, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
+		return "", errors.New("the socket for the pack cannot be handed down: " + err.Error())
+	}
+	cmd.SysProcAttr.AdditionalInheritedHandles = append(cmd.SysProcAttr.AdditionalInheritedHandles, syscall.Handle(h))
+	return strconv.FormatUint(uint64(h), 10), nil
 }

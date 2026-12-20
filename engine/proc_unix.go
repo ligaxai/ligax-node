@@ -3,6 +3,8 @@
 package engine
 
 import (
+	"errors"
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -37,4 +39,9 @@ func release(cmd *exec.Cmd) {
 	if cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
+}
+
+// passListener refuses: only Windows hands a pack its socket this way (Pack.Listener).
+func passListener(*exec.Cmd, *os.File) (string, error) {
+	return "", errors.New("a listener is handed to a pack only on Windows: a Mac's goes through pack-exec")
 }
