@@ -21,6 +21,9 @@ func System(ctx context.Context) protocol.System {
 		if v.MajorVersion == 10 && v.BuildNumber >= 22000 { // Windows 11 kept the 10.0 version number
 			name = "Windows 11"
 		}
+		if v.ProductType != 1 { // VER_NT_WORKSTATION; a server's build numbers overlap the desktop's
+			name = "Windows Server"
+		}
 		s.OSName = fmt.Sprintf("%s (build %d)", name, v.BuildNumber)
 	}
 	if gpus := GPUs(ctx); len(gpus) > 0 {

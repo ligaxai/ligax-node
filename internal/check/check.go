@@ -53,8 +53,9 @@ func Run(ctx context.Context, e Env) []Problem {
 	add := func(level, text, fix string) { ps = append(ps, Problem{level, text, fix}) }
 
 	if e.GOOS == "darwin" {
-		// A Mac runs every pack in sandbox-exec's sandbox, and none without it (SECURITY.md).
-		if _, err := e.LookPath("sandbox-exec"); err != nil {
+		// A Mac runs every pack in /usr/bin/sandbox-exec's sandbox, and none without it (SECURITY.md;
+		// the runner uses that path, never one found on PATH).
+		if !e.Exists("/usr/bin/sandbox-exec") {
 			add(Note, "This Mac has no sandbox-exec, so it can join but runs no training or model.",
 				"Use a Mac with macOS's own /usr/bin/sandbox-exec in place.")
 		}

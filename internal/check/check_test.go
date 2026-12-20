@@ -26,6 +26,7 @@ func TestEveryProblemSaysItsFix(t *testing.T) {
 	e := env(t)
 	e.GOOS = "darwin"
 	e.LookPath = func(string) (string, error) { return "", errors.New("no") }
+	e.Exists = func(string) bool { return false }
 	e.Memory = 8 << 30
 	low := uint64(5 << 30)
 	e.DiskFree = &low

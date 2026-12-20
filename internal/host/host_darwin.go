@@ -30,8 +30,9 @@ func System(ctx context.Context) protocol.System {
 }
 
 // Meminfo is the Mac's memory: the total, and what a new program can take, from the system's own "memory
-// free percentage" (kern.memorystatus_level, what memory_pressure reports). That counts memory macOS can
-// reclaim (inactive and cached pages), which free pages alone would not.
+// free percentage" (kern.memorystatus_level, what memory_pressure reports), the figure macOS itself judges
+// memory pressure by. It is more than the free pages and less than free plus everything reclaimable, since
+// macOS keeps much of the memory programs gave back compressed.
 func Meminfo() (total, available uint64, ok bool) {
 	total, err := unix.SysctlUint64("hw.memsize")
 	if err != nil || total == 0 {
