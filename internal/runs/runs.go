@@ -76,6 +76,9 @@ type Manager struct {
 	OnMains func() *bool
 	// PowerEvery overrides powerEvery (tests only).
 	PowerEvery time.Duration
+	// Version is the program's own version: a self-test proved with another one is not sent (selftest.go).
+	Version string
+
 	// Standing is the release list's gate (release.Holder.Standing): "" when this program may take new work,
 	// else the code a train.start is refused with (update_needed, release_list_stale, no_release_list).
 	// Nil: no list is used (a test machine with `join --packs`).
@@ -83,11 +86,24 @@ type Manager struct {
 
 	rmu sync.Mutex // guards Packs and Storage once SetRelease may run
 
-	mu     sync.Mutex
-	cur    *active
-	box    *outbox
-	wake   chan struct{}
-	onceOK sync.Once
+	mu    sync.Mutex
+	cur   *active
+	chore string         // "prepare" or "selftest" while one goes: no run starts meanwhile, and no second chore
+	wg    sync.WaitGroup // the chore's goroutine
+	// stopChore ends the chore (the machine is leaving); gone: it left, so no chore starts again.
+	stopChore context.CancelFunc
+	gone      bool
+	rechecks  int // recheck orders taken: a self-test that began before the last one is not saved
+
+	// Hardware names the machine's GPUs and memory (main: host.System and Memory), read at most every
+	// hwEvery: a self-test proved on other hardware is not sent. Nil: not part of the key (tests).
+	Hardware func(ctx context.Context) (string, bool)
+	hwMu     sync.Mutex
+	hw       string
+	hwAt     time.Time
+	box      *outbox
+	wake     chan struct{}
+	onceOK   sync.Once
 }
 
 // active is the run being carried out.
@@ -169,7 +185,7 @@ func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainSta
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cur != nil {
+	if m.cur != nil || m.chore != "" {
 		return CodeBusy
 	}
 	rec := record{OrderID: orderID, Args: a}
@@ -191,7 +207,7 @@ func (m *Manager) Refusal(a protocol.TrainStart) string {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cur != nil {
+	if m.cur != nil || m.chore != "" {
 		return CodeBusy
 	}
 	return ""
@@ -398,6 +414,16 @@ func (m *Manager) Forget() {
 		cur.halt(stopGone)
 		<-cur.doneCh
 	}
+	// A base being fetched or a self-test: ended and waited for, so no file is open while it is deleted
+	// (Windows cannot delete one) and no part file is left behind.
+	m.mu.Lock()
+	m.gone = true
+	stop := m.stopChore
+	m.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	m.wg.Wait()
 	ForgetFiles(m.Dir, false)
 }
 
@@ -428,6 +454,7 @@ func (m *Manager) Wait() {
 	if cur != nil {
 		<-cur.doneCh
 	}
+	m.wg.Wait() // a base being fetched or a self-test: both end with the program's context
 }
 
 func (m *Manager) poke() {

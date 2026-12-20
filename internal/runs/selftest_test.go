@@ -1,0 +1,361 @@
+package runs
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ligaxai/ligax-node/protocol"
+)
+
+// fakeSelftest speaks SPEC's selftest verb: it proves train up to the largest base it was given, or fails
+// with no_gpu when that base's folder holds a file named no-gpu.
+func fakeSelftest() {
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	var req struct {
+		Bases []struct {
+			Path    string  `json:"path"`
+			ParamsB float64 `json:"params_b"`
+		} `json:"bases"`
+		Tokens int `json:"agent_message_tokens"`
+	}
+	emit := func(v map[string]any) {
+		v["v"] = 1
+		b, _ := json.Marshal(v)
+		os.Stdout.Write(append(b, '\n'))
+	}
+	if json.Unmarshal([]byte(line), &req) != nil || len(req.Bases) == 0 || req.Tokens == 0 {
+		emit(map[string]any{"t": "error", "code": "bad_request", "message": "no request"})
+		os.Exit(1)
+	}
+	largest := 0.0
+	for _, b := range req.Bases {
+		if _, err := os.Stat(filepath.Join(b.Path, "no-gpu")); err == nil {
+			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "no_gpu", "detail": "no NVIDIA GPU is visible"})
+			os.Exit(1)
+		}
+		largest = max(largest, b.ParamsB)
+	}
+	emit(map[string]any{"t": "progress", "progress": 50})
+	// A base holding `slow-once` makes the first test wait (`started` written) until `release` is
+	// there, or until it is killed; the next test runs straight through.
+	for _, b := range req.Bases {
+		if os.Remove(filepath.Join(b.Path, "slow-once")) == nil {
+			os.WriteFile(filepath.Join(b.Path, "started"), nil, 0o600)
+			for i := 0; i < 1000; i++ {
+				if _, err := os.Stat(filepath.Join(b.Path, "release")); err == nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+	}
+	// Claims more than it was given: the program must cap it at the largest base.
+	emit(map[string]any{"t": "result", "proved": []string{"train"}, "train_up_to_b": largest + 10,
+		"run_up_to_b": nil, "first_word_ms": nil})
+}
+
+// safetensors is a weights file holding only a header: n×1000 elements of one tensor.
+func safetensors(n int) []byte {
+	head, _ := json.Marshal(map[string]any{
+		"__metadata__": map[string]string{"format": "pt"},
+		"w":            map[string]any{"dtype": "BF16", "shape": []int{n, 1000}, "data_offsets": []int{0, 0}},
+	})
+	out := make([]byte, 8, 8+len(head))
+	binary.LittleEndian.PutUint64(out, uint64(len(head)))
+	return append(out, head...)
+}
+
+func (r *rig) prepare(t *testing.T, repo string, files map[string][]byte) protocol.Prepare {
+	t.Helper()
+	p := protocol.Prepare{Base: protocol.BaseFiles{RepoID: repo, Revision: "r1"}}
+	for name, body := range files {
+		link, sum := r.st.put("/ligax-test/bases/"+repo+"/"+name, body)
+		p.Base.Files = append(p.Base.Files, protocol.File{Name: name, Link: link, SHA256: sum})
+	}
+	return p
+}
+
+func selftestOf(t *testing.T, m *Manager) *SelfTest {
+	t.Helper()
+	var s *SelfTest
+	if err := json.Unmarshal(m.SelfTestReport(), &s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestABasePreparedIsSelfTestedAndThePassIsReportedCappedAtItsSize(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Version = "1.0.0"
+	ctx := context.Background()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("no base yet, so no self-test: got %+v", s)
+	}
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_700_000), "config.json": []byte(`{}`)})
+	if code := r.m.Prepare(ctx, p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+	s := selftestOf(t, r.m)
+	if len(s.Proved) != 1 || s.Proved[0] != "train" || s.TrainUpToB == nil || *s.TrainUpToB != 1.7 || s.RunUpToB != nil {
+		t.Fatalf("got %+v (train_up_to_b %v)", s, s.TrainUpToB)
+	}
+	var bases []heldBase
+	if err := json.Unmarshal(r.m.Bases(), &bases); err != nil || len(bases) != 1 || bases[0].ParamsB != 1.7 {
+		t.Fatalf("bases %s", r.m.Bases())
+	}
+	// Proved with this program: another version sends nothing until it has proved it again.
+	r.m.Version = "1.1.0"
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a result proved by another version was sent: %+v", s)
+	}
+	r.m.Due(ctx)
+	until(t, r.m, "the self-test again", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+func TestAFailedSelfTestSaysWhyByName(t *testing.T) {
+	r := newRig(t, "ok")
+	p := r.prepare(t, "t/nogpu", map[string][]byte{"model.safetensors": safetensors(1_000_000), "no-gpu": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "failed" })
+	r.m.Wait()
+	s := selftestOf(t, r.m)
+	if s.Reason == nil || *s.Reason != "no_gpu" || s.Detail == nil || len(s.Proved) != 0 || s.TrainUpToB != nil {
+		t.Fatalf("got %+v", s)
+	}
+}
+
+func TestABaseWhoseFileIsWrongIsNotHeldAndNotTested(t *testing.T) {
+	r := newRig(t, "ok")
+	p := r.prepare(t, "t/bad", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	p.Base.Files[0].SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Wait()
+	if string(r.m.Bases()) != "[]" || selftestOf(t, r.m) != nil {
+		t.Fatalf("bases %s self-test %s", r.m.Bases(), r.m.SelfTestReport())
+	}
+}
+
+func TestNoRunStartsWhileABaseIsFetchedAndNoBaseWhileARunGoes(t *testing.T) {
+	r := newRig(t, "wait")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if code := r.m.Start(ctx, "o-1", r.order); code != "" {
+		t.Fatalf("start refused: %s", code)
+	}
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(ctx, p); code != CodeBusy {
+		t.Fatalf("a base while a run goes: got %q", code)
+	}
+	r.m.Stop("o-2", r.order.JobID, r.order.Attempt)
+	until(t, r.m, "the run to stop", func() bool { return len(r.m.Running()) == 0 })
+	r.m.Wait()
+}
+
+func TestParamsAreCountedFromTheHeadersAndAJunkFileIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	one, two, other := filepath.Join(dir, "model-00001.safetensors"), filepath.Join(dir, "model-00002.safetensors"),
+		filepath.Join(dir, "consolidated.safetensors")
+	os.WriteFile(one, safetensors(2_000_000), 0o600)
+	os.WriteFile(two, safetensors(2_000_000), 0o600)
+	os.WriteFile(other, safetensors(9_000_000), 0o600) // in the folder, not named by the order: not counted
+	if got, err := countParams([]string{one, two}); err != nil || got != 4 {
+		t.Fatalf("got %v %v", got, err)
+	}
+	if got, _ := countParams([]string{filepath.Join(dir, "tiny.safetensors")}); got != 0 {
+		t.Fatal("a missing file was given a size")
+	}
+	tiny := filepath.Join(dir, "tiny.safetensors")
+	os.WriteFile(tiny, safetensors(1_000), 0o600)
+	if got, err := countParams([]string{tiny}); err != nil || got != 0.1 {
+		t.Fatalf("a very small base: got %v %v", got, err)
+	}
+	junk := filepath.Join(dir, "junk.safetensors")
+	os.WriteFile(junk, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}, 0o600)
+	if _, err := countParams([]string{junk}); err == nil {
+		t.Fatal("a header size out of range was read")
+	}
+	if _, err := countParams(nil); err == nil {
+		t.Fatal("no weights were given a size")
+	}
+}
+
+func TestAMachineThatAllowsNoTrainingRunsNoTrainersSelfTest(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{NoTraining: true} }
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the base", func() bool { return string(r.m.Bases()) != "[]" })
+	r.m.Wait()
+	if started, _ := r.l.counts(); started != 0 || selftestOf(t, r.m) != nil {
+		t.Fatalf("a trainer ran on a machine that allows no training: %d", started)
+	}
+	// The policy changes: the test is owed now, and runs.
+	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{} }
+	r.m.Due(context.Background())
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+func TestAResultProvedOnOtherHardwareIsNotSentAndNoTestRunsOnBattery(t *testing.T) {
+	r := newRig(t, "ok")
+	hw := "GPU A|128"
+	r.m.Hardware = func(context.Context) (string, bool) { return hw, true }
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+	hw = "|128" // the GPU is gone
+	r.m.hwAt = time.Time{}
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a result proved with a GPU that is gone was sent: %+v", s)
+	}
+	unplugged := false
+	r.m.OnMains = func() *bool { return &unplugged }
+	r.m.Due(context.Background())
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a self-test ran on battery: %+v", s)
+	}
+}
+
+func TestARecheckDuringASelfTestIsNotAnsweredByIt(t *testing.T) {
+	r := newRig(t, "ok")
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "slow-once": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	dir := r.m.baseDir("t/small", "r1")
+	until(t, r.m, "the self-test to start", func() bool { return !gone(filepath.Join(dir, "started")) })
+	r.m.Recheck(context.Background()) // while the test runs: it began before the recheck
+	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("the test that began before the recheck answered it: %+v", s)
+	}
+	r.m.Due(context.Background())
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+func TestASelfTestTheMemoryGuardEndsIsNotSavedAndRunsAgain(t *testing.T) {
+	r := newRig(t, "ok")
+	var low atomic.Bool
+	r.m.Memory = func() (uint64, uint64, bool) {
+		if low.Load() {
+			return 100 << 30, 2 << 30, true
+		}
+		return 100 << 30, 80 << 30, true
+	}
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "slow-once": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	dir := r.m.baseDir("t/small", "r1")
+	until(t, r.m, "the self-test to start", func() bool { return !gone(filepath.Join(dir, "started")) })
+	low.Store(true) // the owner opens a large program while the test trains
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a test the owner's memory use ended was kept as a verdict: %+v", s)
+	}
+	r.m.Due(context.Background()) // still too little free: not started
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a test started with too little memory free: %+v", s)
+	}
+	low.Store(false)
+	r.m.Due(context.Background())
+	until(t, r.m, "the self-test again", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+func TestLeavingEndsABaseFetchAndLeavesNoFiles(t *testing.T) {
+	r := newRig(t, "ok")
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Forget()
+	if !gone(filepath.Join(r.m.Dir, "bases")) {
+		t.Fatal("bases left behind")
+	}
+	if code := r.m.Prepare(context.Background(), p); code == "" {
+		t.Fatal("a base was taken after the machine left")
+	}
+}
+
+func TestAFailedHardwareReadKeepsTheLastGoodOneAndNoneYetStartsNoTest(t *testing.T) {
+	r := newRig(t, "ok")
+	reads := []struct {
+		hw string
+		ok bool
+	}{{"", false}, {"gpu:24|64", true}, {"", false}}
+	n := 0
+	r.m.Hardware = func(context.Context) (string, bool) { x := reads[min(n, len(reads)-1)]; n++; return x.hw, x.ok }
+	if hw, known := r.m.hardware(context.Background()); known || hw != "" {
+		t.Fatalf("a failed first read was taken as known: %q", hw)
+	}
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	r.m.Due(context.Background()) // nothing held yet; Prepare below calls Due after the fetch
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+	r.m.hwMu.Lock()
+	r.m.hwAt = time.Now().Add(-2 * hwEvery) // due to be read again: the read fails
+	r.m.hwMu.Unlock()
+	if hw, known := r.m.hardware(context.Background()); !known || hw != "gpu:24|64" {
+		t.Fatalf("the last good read was not kept: %q %v", hw, known)
+	}
+	if s := selftestOf(t, r.m); s == nil || s.State != "passed" {
+		t.Fatalf("a failed read hid the result: %+v", s)
+	}
+}
+
+type pruneLauncher struct {
+	*fakeLauncher
+	pruned int
+}
+
+func (p *pruneLauncher) Prune(context.Context, map[string]bool) []string {
+	p.pruned++
+	return []string{"x"}
+}
+
+func TestNoPackIsPrunedWhileABaseIsFetchedOrTested(t *testing.T) {
+	r := newRig(t, "ok")
+	pl := &pruneLauncher{fakeLauncher: r.l}
+	r.m.Launcher = pl
+	r.m.init()
+	r.m.mu.Lock()
+	r.m.chore = "selftest"
+	r.m.mu.Unlock()
+	if got := r.m.Prune(context.Background(), nil); got != nil || pl.pruned != 0 {
+		t.Fatalf("pruned during a chore: %v", got)
+	}
+	r.m.mu.Lock()
+	r.m.chore = ""
+	r.m.mu.Unlock()
+	if got := r.m.Prune(context.Background(), nil); len(got) != 1 || pl.pruned != 1 {
+		t.Fatalf("not pruned once free: %v", got)
+	}
+}

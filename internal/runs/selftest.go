@@ -1,0 +1,610 @@
+package runs
+
+// The self-test (M4d, R1.4): what this machine can do, proved by doing it on the bases Wedge sent with
+// `prepare` orders, never guessed from the GPU's name. Wedge places work on a machine only once its
+// self-test has passed, and only bases as large as the largest it trained.
+//
+// It runs when what it proved may have changed: after a base arrives, when the program or a pack is not
+// the one the stored result was proved with (after joining, after an update), and on a `recheck`. Never
+// while a run is carried out, and a run is never started while it goes: one thing at a time.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ligaxai/ligax-node/engine"
+	"github.com/ligaxai/ligax-node/internal/guard"
+	"github.com/ligaxai/ligax-node/protocol"
+)
+
+// agentMessageTokens is the message a server's self-test answers, as long as an agent's turn usually is.
+const agentMessageTokens = 3000
+
+// selftestTimeout bounds one pack's self-test: it trains a few steps and answers one question.
+const selftestTimeout = 30 * time.Minute
+
+// SelfTest is the machine's last self-test, as the heartbeat sends it (wedge-machines-v1 `self_test`).
+type SelfTest struct {
+	State       string   `json:"state"` // running, passed, failed
+	At          string   `json:"at"`
+	Proved      []string `json:"proved"`
+	Reason      *string  `json:"reason"`
+	Detail      *string  `json:"detail"`
+	TrainUpToB  *float64 `json:"train_up_to_b"`
+	RunUpToB    *float64 `json:"run_up_to_b"`
+	FirstWordMS *int     `json:"first_word_ms"`
+}
+
+// heldBase is a base whose every file arrived and checked out.
+type heldBase struct {
+	RepoID   string  `json:"repo_id"`
+	Revision string  `json:"revision"`
+	ParamsB  float64 `json:"params_b"`
+}
+
+// savedTest is the stored result and what it was proved with.
+type savedTest struct {
+	Key    string   `json:"key"`
+	Result SelfTest `json:"result"`
+}
+
+func (m *Manager) basesPath() string    { return filepath.Join(m.Dir, "bases", "held.json") }
+func (m *Manager) selftestPath() string { return filepath.Join(m.Dir, "runs", "selftest.json") }
+
+// Prepare takes a `prepare` order: it fetches the base, checks every file's hash, and then runs the
+// self-test again. It returns a refusal code, or "" when it was taken; the heartbeat's `bases` says when
+// the base has arrived, so a fetch that failed is simply sent again by Wedge.
+func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
+	m.init()
+	if m.Launcher == nil || len(m.packs()) == 0 {
+		return CodeNoEngine
+	}
+	if m.Paused != nil && m.Paused() {
+		return CodePaused
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gone {
+		return CodeBusy
+	}
+	if m.cur != nil || m.chore != "" {
+		return CodeBusy
+	}
+	cctx := m.startChore(ctx, "prepare")
+	go func() {
+		defer m.wg.Done()
+		ok := m.fetchBase(cctx, p.Base)
+		m.endChore()
+		if ok {
+			m.Due(ctx)
+		}
+	}()
+	return ""
+}
+
+// startChore marks a chore as going and gives it a context Forget can end. Called with m.mu held.
+func (m *Manager) startChore(ctx context.Context, what string) context.Context {
+	cctx, cancel := context.WithCancel(ctx)
+	m.chore, m.stopChore = what, cancel
+	m.wg.Add(1)
+	return cctx
+}
+
+func (m *Manager) endChore() {
+	m.mu.Lock()
+	if m.stopChore != nil {
+		m.stopChore()
+	}
+	m.chore, m.stopChore = "", nil
+	m.mu.Unlock()
+}
+
+func (m *Manager) fetchBase(ctx context.Context, b protocol.BaseFiles) bool {
+	dir := m.baseDir(b.RepoID, b.Revision)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		m.Log.Error("base folder", "error", err.Error())
+		return false
+	}
+	f := &fetcher{HTTP: m.HTTP, Free: m.Free, Sleep: m.Sleep}
+	for _, file := range b.Files {
+		if err := f.fetch(ctx, file.Link, file.SHA256, filepath.Join(dir, file.Name)); err != nil {
+			m.Log.Warn("base not fetched", "repo", b.RepoID, "error", scrub(err))
+			return false
+		}
+	}
+	var weights []string
+	for _, file := range b.Files {
+		if strings.HasSuffix(file.Name, ".safetensors") {
+			weights = append(weights, filepath.Join(dir, file.Name))
+		}
+	}
+	params, err := countParams(weights)
+	if err != nil || params <= 0 {
+		// A base whose size cannot be read proves nothing: the self-test would claim a size it guessed.
+		m.Log.Warn("base not used: its size cannot be read", "repo", b.RepoID)
+		return false
+	}
+	held := m.held()
+	kept := held[:0]
+	for _, h := range held {
+		if h.RepoID != b.RepoID || h.Revision != b.Revision {
+			kept = append(kept, h)
+		}
+	}
+	kept = append(kept, heldBase{RepoID: b.RepoID, Revision: b.Revision, ParamsB: params})
+	if err := writeJSON(m.basesPath(), kept); err != nil {
+		m.Log.Error("bases list not written", "error", err.Error())
+		return false
+	}
+	m.Log.Info("base ready", "repo", b.RepoID, "params_b", params)
+	return true
+}
+
+// held lists the bases that arrived whole, whose folder is still there.
+func (m *Manager) held() []heldBase {
+	var list []heldBase
+	if b, err := os.ReadFile(m.basesPath()); err == nil && json.Unmarshal(b, &list) == nil {
+		out := list[:0]
+		for _, h := range list {
+			if _, err := os.Stat(m.baseDir(h.RepoID, h.Revision)); err == nil {
+				out = append(out, h)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// Bases is the heartbeat's `bases`: what this machine holds, so Wedge sends no base twice.
+func (m *Manager) Bases() json.RawMessage {
+	m.init()
+	list := m.held()
+	if list == nil {
+		list = []heldBase{}
+	}
+	b, _ := json.Marshal(list)
+	return b
+}
+
+// SelfTestReport is the heartbeat's `self_test`: running while it goes, else the stored result for what
+// the machine has now. A result proved with another program, pack or base set is not sent: it would
+// claim what the machine as it is now has not shown.
+func (m *Manager) SelfTestReport() json.RawMessage {
+	m.init()
+	m.mu.Lock()
+	chore := m.chore
+	m.mu.Unlock()
+	// While a base is fetched the machine is checking too: a run handed to it now would be refused
+	// as busy, and the result it held may be about to change.
+	if chore != "" {
+		b, _ := json.Marshal(SelfTest{State: "running", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}})
+		return b
+	}
+	if s, ok := m.saved(); ok && s.Key == m.testKey(context.Background()) {
+		b, _ := json.Marshal(s.Result)
+		return b
+	}
+	return json.RawMessage("null")
+}
+
+// Recheck forgets the stored result, so the self-test runs again at the next chance (a `recheck` order).
+func (m *Manager) Recheck(ctx context.Context) {
+	m.init()
+	m.mu.Lock()
+	m.rechecks++ // a self-test going now began before it: its result is not saved
+	_ = os.Remove(m.selftestPath())
+	m.mu.Unlock()
+	m.Due(ctx)
+}
+
+// Due starts the self-test when it is owed and the machine is free: bases are held, and no result was
+// proved with what the machine has now. The agent calls it every heartbeat; it returns at once.
+//
+// It trains for real on the owner's machine, so it takes no more than a run may: never on battery, never
+// when too little memory is free for a run, capped and watched by the memory guard, and the machine is
+// kept awake while it goes.
+func (m *Manager) Due(ctx context.Context) {
+	m.init()
+	if m.Launcher == nil || len(m.testPacks()) == 0 || len(m.held()) == 0 {
+		return
+	}
+	if m.Paused != nil && m.Paused() || m.onBattery() {
+		return
+	}
+	if m.Memory != nil {
+		if _, _, ok := m.Memory(); ok && m.memoryCap() == 0 {
+			return // too little free for a run: tried again at a later heartbeat
+		}
+	}
+	if _, known := m.hardware(ctx); !known {
+		return // tried again at a later heartbeat
+	}
+	key := m.testKey(ctx)
+	if s, ok := m.saved(); ok && s.Key == key {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gone || m.cur != nil || m.chore != "" || ctx.Err() != nil {
+		return
+	}
+	began := m.rechecks
+	cctx := m.startChore(ctx, "selftest")
+	go func() {
+		defer m.wg.Done()
+		defer m.endChore()
+		if m.KeepAwake != nil {
+			if release, err := m.KeepAwake("LigaX is testing this machine"); err == nil {
+				defer release()
+			}
+		}
+		res, cut := m.selftest(cctx)
+		// Cut short (the program stopping, the machine leaving, the guard, too little memory free to
+		// cap it), or a recheck came while it ran: not saved, so it is owed again. The check and the
+		// write hold the lock Recheck takes, so a recheck cannot land between them.
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if cut || cctx.Err() != nil || m.rechecks != began {
+			m.Log.Info("self-test cut short: owed again")
+			return
+		}
+		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Result: res}); err != nil {
+			m.Log.Error("self-test not saved", "error", err.Error())
+		}
+		m.Log.Info("self-test", "state", res.State, "proved", strings.Join(res.Proved, ","))
+	}()
+}
+
+// testPacks are the packs whose self-test may run here: trainers, unless the machine's own policy allows
+// no training (R1.7). Servers prove `run` once serving is carried out (M5); until then none is tested.
+func (m *Manager) testPacks() []string {
+	var out []string
+	var l *protocol.Limits
+	if m.Limits != nil {
+		l = m.Limits()
+	}
+	for _, eng := range sortedKeys(m.packs()) {
+		if strings.HasPrefix(eng, "train-") && (l == nil || !l.NoTraining) {
+			out = append(out, eng)
+		}
+	}
+	return out
+}
+
+// selftest runs each pack's self-test on every held base, and joins what they proved: a machine has
+// passed when any pack proved something. It fails, with the first pack's reason, when none did. cut is
+// true when a pack was stopped for what the machine was doing, not what it can do: nothing is decided.
+func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut bool) {
+	out := SelfTest{State: "failed", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}}
+	bases := m.held()
+	var reqBases []map[string]any
+	mounts := []Mount{}
+	for _, b := range bases {
+		dir := m.baseDir(b.RepoID, b.Revision)
+		reqBases = append(reqBases, map[string]any{
+			"repo_id": b.RepoID, "revision": b.Revision, "path": dir, "params_b": b.ParamsB,
+		})
+		mounts = append(mounts, Mount{Path: dir})
+	}
+	largest := 0.0
+	for _, b := range bases {
+		largest = math.Max(largest, b.ParamsB)
+	}
+	proved := map[string]bool{}
+	var failed *engine.Event
+	for _, eng := range m.testPacks() {
+		res, ev := m.selftestPack(ctx, eng, m.pack(eng), reqBases, mounts)
+		if ctx.Err() != nil || ev == errCutShort {
+			return out, true
+		}
+		if ev != nil {
+			if failed == nil {
+				failed = ev
+			}
+			continue
+		}
+		// A trainer proves train, and only with the size it trained (SPEC): anything else it claims
+		// is dropped, never taken as shown. Never more than the largest base it was given.
+		if slices.Contains(res.Proved, "train") && res.TrainUpToB != nil && *res.TrainUpToB > 0 {
+			proved["train"] = true
+			out.TrainUpToB = maxSize(out.TrainUpToB, res.TrainUpToB, largest)
+		}
+	}
+	for _, p := range []string{"run", "train"} {
+		if proved[p] {
+			out.Proved = append(out.Proved, p)
+		}
+	}
+	if len(out.Proved) > 0 {
+		out.State = "passed"
+		return out, false
+	}
+	reason, detail := "other", "No engine on this machine passed its self-test."
+	if failed != nil {
+		if engine.SelftestReasons[failed.Reason] {
+			reason = failed.Reason
+		}
+		if failed.Detail != "" {
+			detail = failed.Detail
+		}
+	}
+	if r := []rune(detail); len(r) > 200 {
+		detail = string(r[:200])
+	}
+	out.Reason, out.Detail = &reason, &detail
+	return out, false
+}
+
+// errCutShort is a pack's test ended by the memory guard, or never started for want of free memory: the
+// owner was using the machine. It says nothing about what the machine can do, so it is never saved.
+var errCutShort = &engine.Event{T: "error", Code: "selftest_failed", Reason: "low_memory"}
+
+// selftestPack runs one pack's self-test. It returns the result, or the failing event (one is made up
+// when the pack could not start or broke the SPEC).
+func (m *Manager) selftestPack(
+	ctx context.Context, eng, image string, bases []map[string]any, mounts []Mount,
+) (engine.SelftestResult, *engine.Event) {
+	fail := func(detail string) (engine.SelftestResult, *engine.Event) {
+		return engine.SelftestResult{}, &engine.Event{T: "error", Code: "selftest_failed", Reason: "other", Detail: detail}
+	}
+	ctx, cancel := context.WithTimeout(ctx, selftestTimeout)
+	defer cancel()
+	if puller, ok := m.Launcher.(interface {
+		Pull(context.Context, string) error
+	}); ok && strings.Contains(image, "@") {
+		if err := puller.Pull(ctx, image); err != nil {
+			m.Log.Warn("self-test: pack image", "engine", eng, "error", err.Error())
+			return fail("This machine could not get the " + eng + " engine.")
+		}
+	}
+	name := "ligax-selftest-" + eng
+	m.Launcher.Remove(name)
+	defer m.Launcher.Remove(name)
+	cmd, err := m.Launcher.Command(image, name, mounts)
+	if err == nil {
+		if p, ok := m.Launcher.(interface{ Prepare([]Mount) error }); ok {
+			err = p.Prepare(mounts)
+		}
+	}
+	if err != nil {
+		m.Log.Error("self-test: pack command", "engine", eng, "error", err.Error())
+		return fail("This machine could not start the " + eng + " engine.")
+	}
+	req := map[string]any{"v": 1, "bases": bases, "agent_message_tokens": agentMessageTokens}
+	limit := m.memoryCap()
+	if limit > 0 {
+		req["memory_cap_bytes"] = limit
+	} else if m.Memory != nil {
+		if _, _, ok := m.Memory(); ok {
+			return engine.SelftestResult{}, errCutShort // as a run: never uncapped (work.go)
+		}
+	}
+	run, err := engine.Pack{Command: cmd, MemoryLimit: uint64(max(limit, 0))}.Start(ctx, "selftest", req)
+	if err != nil {
+		m.Log.Error("self-test: pack start", "engine", eng, "error", err.Error())
+		return fail("This machine could not start the " + eng + " engine.")
+	}
+	run.Discard() // progress is not shown: the machine reads `running` until it ends
+	// The memory guard watches it as it watches a run (R1.11): over the line, the test is ended. It is
+	// never a pass, and never a failure either: the owner needed the memory, and the test is owed again.
+	var tripped atomic.Bool
+	if g := m.testGuard(func() { tripped.Store(true); run.Kill() }); g != nil {
+		gctx, gstop := context.WithCancel(ctx)
+		g.Guard()
+		go g.Run(gctx)
+		defer func() { g.Release(); gstop() }()
+	}
+	end := run.Final()
+	if tripped.Load() {
+		return engine.SelftestResult{}, errCutShort
+	}
+	if end.T != "result" {
+		if end.Code == "selftest_failed" || end.Code == "no_gpu" {
+			if end.Code == "no_gpu" {
+				end.Reason = "no_gpu"
+			}
+			return engine.SelftestResult{}, &end
+		}
+		return fail("The " + eng + " engine's self-test ended without a result.")
+	}
+	var res engine.SelftestResult
+	if end.Decode(&res) != nil {
+		return fail("The " + eng + " engine's self-test result could not be read.")
+	}
+	return res, nil
+}
+
+// testGuard is the memory guard for a self-test; nil where memory cannot be read.
+func (m *Manager) testGuard(stop func()) *guard.Guard {
+	if m.Memory == nil {
+		return nil
+	}
+	if _, _, ok := m.Memory(); !ok {
+		return nil
+	}
+	var once sync.Once
+	return &guard.Guard{
+		ReservePct: m.ReservePct,
+		Read: func() (uint64, uint64, bool) {
+			total, avail, ok := m.Memory()
+			return avail, total, ok
+		},
+		Stop: func(reason string) {
+			m.Log.Warn("memory guard: self-test ended", "reason", reason)
+			once.Do(stop)
+		},
+	}
+}
+
+// hwEvery is how often the hardware is read again for the key: a GPU removed shows within this.
+const hwEvery = 10 * time.Minute
+
+// hardware is the machine's hardware for the key, and whether it is known. A failed read (nvidia-smi
+// timing out, as a first call often does while the driver wakes) keeps the last good one; with none
+// yet, it is not known and is read again next time, so no test is keyed on a guess.
+func (m *Manager) hardware(ctx context.Context) (string, bool) {
+	if m.Hardware == nil {
+		return "", true
+	}
+	m.hwMu.Lock()
+	defer m.hwMu.Unlock()
+	if m.hwAt.IsZero() || time.Since(m.hwAt) > hwEvery {
+		if hw, ok := m.Hardware(ctx); ok {
+			m.hw, m.hwAt = hw, time.Now()
+		} else if !m.hwAt.IsZero() {
+			m.hwAt = time.Now() // the last good one stands until the next try
+		}
+	}
+	return m.hw, !m.hwAt.IsZero()
+}
+
+// testKey names what a result was proved with: this program, each pack, each base, the hardware and the
+// machine's own policy. Any of them changed, the stored result is not sent and the test runs again.
+func (m *Manager) testKey(ctx context.Context) string {
+	h := sha256.New()
+	hw, _ := m.hardware(ctx)
+	fmt.Fprintf(h, "v2\x00%s\x00hw\x00%s\x00", m.Version, hw)
+	packs := m.packs()
+	for _, eng := range sortedKeys(packs) {
+		fmt.Fprintf(h, "pack\x00%s\x00%s\x00", eng, packs[eng])
+	}
+	bases := m.held()
+	sort.Slice(bases, func(i, j int) bool {
+		return bases[i].RepoID+"@"+bases[i].Revision < bases[j].RepoID+"@"+bases[j].Revision
+	})
+	for _, b := range bases {
+		fmt.Fprintf(h, "base\x00%s\x00%s\x00", b.RepoID, b.Revision)
+	}
+	if m.Limits != nil {
+		if l := m.Limits(); l != nil {
+			// A smaller cap may train less; a policy that now allows training needs a test that trained.
+			fmt.Fprintf(h, "policy\x00%d\x00%t\x00%t\x00", l.MemoryCap, l.NoTraining, l.NoChat)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (m *Manager) saved() (savedTest, bool) {
+	var s savedTest
+	b, err := os.ReadFile(m.selftestPath())
+	if err != nil || json.Unmarshal(b, &s) != nil || s.Key == "" {
+		return s, false
+	}
+	return s, true
+}
+
+// countParams adds up the elements of every tensor in the base's safetensors files (the ones its order
+// named, nothing else in the folder), from their headers alone. That is the base's size as the files
+// say it, not as its name suggests.
+func countParams(names []string) (float64, error) {
+	if len(names) == 0 {
+		return 0, errors.New("no safetensors files")
+	}
+	var total float64
+	for _, name := range names {
+		n, err := tensorElements(name)
+		if err != nil {
+			return 0, err
+		}
+		total += n
+	}
+	b := math.Round(total/1e8) / 10 // billions, to one decimal
+	if b == 0 && total > 0 {
+		b = 0.1 // a very small base is still a base
+	}
+	return b, nil
+}
+
+// maxHeader bounds a safetensors header: a large model's is a few MB.
+const maxHeader = 100 << 20
+
+func tensorElements(path string) (float64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	var n uint64
+	if err := binary.Read(f, binary.LittleEndian, &n); err != nil {
+		return 0, err
+	}
+	if n == 0 || n > maxHeader {
+		return 0, errors.New("safetensors header size out of range")
+	}
+	head := make([]byte, n)
+	if _, err := io.ReadFull(f, head); err != nil {
+		return 0, err
+	}
+	var tensors map[string]json.RawMessage
+	if err := json.Unmarshal(head, &tensors); err != nil {
+		return 0, err
+	}
+	var total float64
+	for name, raw := range tensors {
+		if name == "__metadata__" {
+			continue
+		}
+		var t struct {
+			Shape []int64 `json:"shape"`
+		}
+		if err := json.Unmarshal(raw, &t); err != nil {
+			return 0, err
+		}
+		e := 1.0
+		for _, d := range t.Shape {
+			if d < 0 {
+				return 0, errors.New("negative tensor dimension")
+			}
+			e *= float64(d)
+		}
+		total += e
+	}
+	return total, nil
+}
+
+func maxSize(cur, got *float64, ceiling float64) *float64 {
+	if got == nil || *got <= 0 || math.IsNaN(*got) {
+		return cur
+	}
+	v := math.Min(*got, ceiling)
+	if cur == nil || v > *cur {
+		return &v
+	}
+	return cur
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func writeJSON(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}

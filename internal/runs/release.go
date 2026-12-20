@@ -20,6 +20,17 @@ func (m *Manager) SetRelease(packs map[string]string, storage protocol.Storage) 
 	m.Packs, m.Storage = packs, storage
 }
 
+// packs is the packs now, copied under rmu: a self-test reads them over minutes while a list may change them.
+func (m *Manager) packs() map[string]string {
+	m.rmu.Lock()
+	defer m.rmu.Unlock()
+	out := make(map[string]string, len(m.Packs))
+	for k, v := range m.Packs {
+		out[k] = v
+	}
+	return out
+}
+
 func (m *Manager) pack(engine string) string {
 	m.rmu.Lock()
 	defer m.rmu.Unlock()
@@ -75,6 +86,15 @@ func (m *Manager) Prune(ctx context.Context, keep []string) []string {
 	// What is in use is read under rmu, after the SetRelease that led here: a run that took its pack before
 	// is seen, and one that takes it after takes the new list's (takePack).
 	m.rmu.Lock()
+	// A base fetch or a self-test may be using a pack that is not a run's: nothing is removed while one
+	// goes. The next list, or the next start, cleans up.
+	m.mu.Lock()
+	chore := m.chore
+	m.mu.Unlock()
+	if chore != "" {
+		m.rmu.Unlock()
+		return nil
+	}
 	inUse := m.InUse()
 	m.rmu.Unlock()
 	set := map[string]bool{}
