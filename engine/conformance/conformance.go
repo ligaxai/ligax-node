@@ -461,6 +461,12 @@ func (c *checker) stopAndResume(ctx context.Context, d engine.Describe, dataset 
 		c.fail("stop", "no training step to stop after")
 		return
 	}
+	// Killed once its grace ran out: it ignored the stop, which is this rule, not a crash. Read before
+	// the general rules, or a slow machine reports the same fault as a crash (`stop: final event`).
+	if f.final.T == engine.EvError && f.final.Code == engine.CodeCrashed && ended.Sub(stoppedAt) >= c.o.StopWithin {
+		c.fail("stop", "did not stop within %s: it had to be killed", c.o.StopWithin)
+		return
+	}
 	if !c.rules("stop", f) {
 		return
 	}
