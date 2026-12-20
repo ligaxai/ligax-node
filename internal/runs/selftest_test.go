@@ -381,6 +381,12 @@ func TestLowMemoryUnderACapIsTheMomentNotTheMachineAndIsTriedAgainLater(t *testi
 	if s := selftestOf(t, r.m); s != nil {
 		t.Fatalf("low memory under a cap was kept as a verdict on the machine: %+v", s)
 	}
+	r.m.mu.Lock()
+	cut := !r.m.cutAt.IsZero()
+	r.m.mu.Unlock()
+	if !cut {
+		t.Fatal("the test was not cut short")
+	}
 	// Not straight away: each try trains on the owner's machine.
 	r.m.Due(context.Background())
 	r.m.mu.Lock()
@@ -389,11 +395,38 @@ func TestLowMemoryUnderACapIsTheMomentNotTheMachineAndIsTriedAgainLater(t *testi
 	if chore != "" {
 		t.Fatal("tried again at once after a cut-short test")
 	}
-	// Free again: a recheck, or the back-off running out, tests again.
+	// Once the back-off has run out it tries again (still short here), and a recheck tries at once.
+	was := cutAgainAfter
+	cutAgainAfter = 50 * time.Millisecond
+	t.Cleanup(func() { cutAgainAfter = was })
+	time.Sleep(60 * time.Millisecond)
+	r.m.Due(context.Background())
+	r.m.mu.Lock()
+	chore = r.m.chore
+	r.m.mu.Unlock()
+	if chore == "" {
+		t.Fatal("not tried again once the back-off ran out")
+	}
+	r.m.Wait()
+	cutAgainAfter = was
 	os.Remove(filepath.Join(r.m.baseDir("t/small", "r1"), "low-memory"))
 	r.m.Recheck(context.Background())
 	until(t, r.m, "the self-test again", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
 	r.m.Wait()
+}
+
+func TestLowMemoryWithAllItsMemoryFreeIsTheMachinesLimit(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Memory = func() (uint64, uint64, bool) { return 100 << 30, 100 << 30, true } // nothing else running
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "low-memory": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "failed" })
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s.Reason == nil || *s.Reason != "low_memory" {
+		t.Fatalf("a machine too small to train was not told so: %+v", s)
+	}
 }
 
 func TestLowMemoryWithNoCapIsTheMachinesLimit(t *testing.T) {

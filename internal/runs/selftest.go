@@ -265,7 +265,7 @@ func (m *Manager) Due(ctx context.Context) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if cut || cctx.Err() != nil || m.rechecks != began {
-			if cut {
+			if cut && m.rechecks == began { // a recheck that came meanwhile is not made to wait
 				m.cutAt = time.Now()
 			}
 			m.Log.Info("self-test cut short: owed again")
@@ -434,7 +434,9 @@ func (m *Manager) selftestPack(
 			// Under a cap from what was free then, low memory is the moment, not the machine: a live pass
 			// on a shared box passed the smallest base, then failed it two minutes later with others'
 			// programs holding the memory. Only uncapped (memory unreadable) is it the machine's limit.
-			if end.Reason == "low_memory" && limit > 0 {
+			// With about the cap an idle machine gets, though, nothing else was in the way: the machine is too
+			// small, which is saved, or it would train and fail every cutAgainAfter for good.
+			if end.Reason == "low_memory" && limit > 0 && float64(limit) < 0.9*float64(m.idleCap()) {
 				return engine.SelftestResult{}, errCutShort
 			}
 			return engine.SelftestResult{}, &end

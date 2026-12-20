@@ -614,6 +614,22 @@ func (m *Manager) memoryCap() int64 {
 	if !ok || total == 0 {
 		return 0
 	}
+	return m.capFor(total, avail)
+}
+
+// idleCap is the cap this machine would give with nothing else running: all its memory free.
+func (m *Manager) idleCap() int64 {
+	if m.Memory == nil {
+		return 0
+	}
+	total, _, ok := m.Memory()
+	if !ok || total == 0 {
+		return 0
+	}
+	return m.capFor(total, total)
+}
+
+func (m *Manager) capFor(total, avail uint64) int64 {
 	pct := m.ReservePct
 	if pct <= 0 || pct >= 100 {
 		pct = guard.DefaultReservePct
