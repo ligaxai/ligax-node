@@ -56,6 +56,12 @@ func fakeSelftest() {
 			}
 		}
 	}
+	for _, b := range req.Bases {
+		if _, err := os.Stat(filepath.Join(b.Path, "low-memory")); err == nil {
+			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "low_memory", "detail": "even the smallest base did not train"})
+			os.Exit(1)
+		}
+	}
 	// Claims more than it was given: the program must cap it at the largest base.
 	emit(map[string]any{"t": "result", "proved": []string{"train"}, "train_up_to_b": largest + 10,
 		"run_up_to_b": nil, "first_word_ms": nil})
@@ -257,7 +263,14 @@ func TestARecheckDuringASelfTestIsNotAnsweredByIt(t *testing.T) {
 	r.m.Wait()
 }
 
+func againAtOnce(t *testing.T) {
+	was := cutAgainAfter
+	cutAgainAfter = 0
+	t.Cleanup(func() { cutAgainAfter = was })
+}
+
 func TestASelfTestTheMemoryGuardEndsIsNotSavedAndRunsAgain(t *testing.T) {
+	againAtOnce(t)
 	r := newRig(t, "ok")
 	var low atomic.Bool
 	r.m.Memory = func() (uint64, uint64, bool) {
@@ -357,5 +370,178 @@ func TestNoPackIsPrunedWhileABaseIsFetchedOrTested(t *testing.T) {
 	r.m.mu.Unlock()
 	if got := r.m.Prune(context.Background(), nil); len(got) != 1 || pl.pruned != 1 {
 		t.Fatalf("not pruned once free: %v", got)
+	}
+}
+
+func TestLowMemoryUnderACapIsTheMomentNotTheMachineAndIsTriedAgainLater(t *testing.T) {
+	r := newRig(t, "ok")
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "low-memory": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("low memory under a cap was kept as a verdict on the machine: %+v", s)
+	}
+	r.m.mu.Lock()
+	cut := !r.m.cutAt.IsZero()
+	r.m.mu.Unlock()
+	if !cut {
+		t.Fatal("the test was not cut short")
+	}
+	// Not straight away: each try trains on the owner's machine.
+	r.m.Due(context.Background())
+	r.m.mu.Lock()
+	chore := r.m.chore
+	r.m.mu.Unlock()
+	if chore != "" {
+		t.Fatal("tried again at once after a cut-short test")
+	}
+	// Once the back-off has run out it tries again (still short here), and a recheck tries at once.
+	was := cutAgainAfter
+	cutAgainAfter = 50 * time.Millisecond
+	t.Cleanup(func() { cutAgainAfter = was })
+	time.Sleep(60 * time.Millisecond)
+	r.m.Due(context.Background())
+	r.m.mu.Lock()
+	chore = r.m.chore
+	r.m.mu.Unlock()
+	if chore == "" {
+		t.Fatal("not tried again once the back-off ran out")
+	}
+	r.m.Wait()
+	cutAgainAfter = was
+	os.Remove(filepath.Join(r.m.baseDir("t/small", "r1"), "low-memory"))
+	r.m.Recheck(context.Background())
+	until(t, r.m, "the self-test again", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+func TestLowMemoryWithAllItsMemoryFreeIsTheMachinesLimit(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Memory = func() (uint64, uint64, bool) { return 100 << 30, 100 << 30, true } // nothing else running
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "low-memory": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "failed" })
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s.Reason == nil || *s.Reason != "low_memory" {
+		t.Fatalf("a machine too small to train was not told so: %+v", s)
+	}
+}
+
+func TestLowMemoryWithNoCapIsTheMachinesLimit(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Memory = nil // memory cannot be read: no cap was given, so the pack saw the whole machine
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "low-memory": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "failed" })
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s.Reason == nil || *s.Reason != "low_memory" {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestCutShortAgainAndAgainIsSavedAsTheMachinesLowMemory(t *testing.T) {
+	againAtOnce(t)
+	r := newRig(t, "ok") // 80 of 100 GB free: under an idle cap, so each try is cut short
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "low-memory": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Wait()
+	for i := 1; i < cutsForVerdict; i++ {
+		if s := selftestOf(t, r.m); s != nil {
+			t.Fatalf("saved after %d cut short: %+v", i, s)
+		}
+		r.m.Due(context.Background())
+		r.m.Wait()
+	}
+	s := selftestOf(t, r.m)
+	if s == nil || s.State != "failed" || s.Reason == nil || *s.Reason != "low_memory" {
+		t.Fatalf("not told it is too small after %d tries: %+v", cutsForVerdict, s)
+	}
+	// A recheck starts over: owed again, and counted from nothing.
+	r.m.Recheck(context.Background())
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("the first try after a recheck was saved: %+v", s)
+	}
+}
+
+func TestARecheckDuringATestThatIsCutShortIsNotMadeToWait(t *testing.T) {
+	r := newRig(t, "ok")
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "low-memory": []byte("x"), "slow-once": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	dir := r.m.baseDir("t/small", "r1")
+	until(t, r.m, "the self-test to start", func() bool { return !gone(filepath.Join(dir, "started")) })
+	r.m.Recheck(context.Background())
+	os.WriteFile(filepath.Join(dir, "release"), nil, 0o600)
+	r.m.Wait()
+	r.m.mu.Lock()
+	waiting := !r.m.cutAt.IsZero()
+	r.m.mu.Unlock()
+	if waiting {
+		t.Fatal("a recheck was made to wait for the back-off")
+	}
+	r.m.Due(context.Background())
+	r.m.mu.Lock()
+	chore := r.m.chore
+	r.m.mu.Unlock()
+	if chore == "" {
+		t.Fatal("the recheck's test did not start at once")
+	}
+	r.m.Wait()
+}
+
+func TestGuardStopsInARowNeverMakeAVerdict(t *testing.T) {
+	againAtOnce(t)
+	r := newRig(t, "ok")
+	var low atomic.Bool
+	r.m.Memory = func() (uint64, uint64, bool) {
+		if low.Load() {
+			return 100 << 30, 2 << 30, true
+		}
+		return 100 << 30, 80 << 30, true
+	}
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Wait()
+	dir := r.m.baseDir("t/small", "r1")
+	os.Remove(filepath.Join(r.m.Dir, "runs", "selftest.json"))
+	for i := 0; i < cutsForVerdict+1; i++ {
+		os.WriteFile(filepath.Join(dir, "slow-once"), nil, 0o600)
+		os.Remove(filepath.Join(dir, "started"))
+		low.Store(false)
+		r.m.Due(context.Background())
+		until(t, r.m, "the self-test to start", func() bool { return !gone(filepath.Join(dir, "started")) })
+		low.Store(true) // the owner takes the memory: the guard stops it
+		r.m.Wait()
+	}
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("guard stops made a verdict: %+v", s)
+	}
+}
+
+func TestALowMemoryVerdictIsTriedAgainAfterADay(t *testing.T) {
+	old := SelfTest{State: "failed", At: time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339), Proved: []string{}}
+	if lowMemoryStale(old) {
+		t.Fatal("a failure with no reason went stale")
+	}
+	reason := "low_memory"
+	old.Reason = &reason
+	if !lowMemoryStale(old) {
+		t.Fatal("a day-old low-memory verdict stood")
+	}
+	old.At = time.Now().UTC().Format(time.RFC3339)
+	if lowMemoryStale(old) {
+		t.Fatal("a fresh low-memory verdict went stale")
 	}
 }

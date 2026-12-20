@@ -93,7 +93,10 @@ type Manager struct {
 	// stopChore ends the chore (the machine is leaving); gone: it left, so no chore starts again.
 	stopChore context.CancelFunc
 	gone      bool
-	rechecks  int // recheck orders taken: a self-test that began before the last one is not saved
+	rechecks  int       // recheck orders taken: a self-test that began before the last one is not saved
+	cutAt     time.Time // when the last self-test was cut short: the next waits cutAgainAfter
+	cuts      int       // self-tests cut short in a row with cutKey: after cutsForVerdict, low memory is saved
+	cutKey    string
 
 	// Hardware names the machine's GPUs and memory (main: host.System and Memory), read at most every
 	// hwEvery: a self-test proved on other hardware is not sent. Nil: not part of the key (tests).
@@ -613,6 +616,22 @@ func (m *Manager) memoryCap() int64 {
 	if !ok || total == 0 {
 		return 0
 	}
+	return m.capFor(total, avail)
+}
+
+// idleCap is the cap this machine would give with nothing else running: all its memory free.
+func (m *Manager) idleCap() int64 {
+	if m.Memory == nil {
+		return 0
+	}
+	total, _, ok := m.Memory()
+	if !ok || total == 0 {
+		return 0
+	}
+	return m.capFor(total, total)
+}
+
+func (m *Manager) capFor(total, avail uint64) int64 {
 	pct := m.ReservePct
 	if pct <= 0 || pct >= 100 {
 		pct = guard.DefaultReservePct
