@@ -60,6 +60,17 @@ func Needs(e Env) Need {
 // ErrNoRecipe is a distribution with no install steps here; the person follows the makers' guides.
 var ErrNoRecipe = errors.New("no install steps for this Linux distribution")
 
+// ErrUserName is a user name too unusual to put in a root script (a directory account such as
+// "j.smith@corp"); the steps are offered without adding it to the docker group, which the person does.
+var ErrUserName = errors.New("user name not put in the install steps")
+
+// OtherDocker says whether the docker on the PATH is one the steps cannot configure: Docker from a snap
+// (its unit is snap.docker.dockerd and it does not read /etc/docker/daemon.json) or podman's docker
+// command. real is the docker path with links followed; version is `docker --version`.
+func OtherDocker(real, version string) bool {
+	return strings.HasPrefix(real, "/snap/") || strings.Contains(strings.ToLower(version), "podman")
+}
+
 // Guides are where to read the steps by hand.
 const Guides = "https://docs.docker.com/engine/install/ and " +
 	"https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html"
@@ -91,7 +102,7 @@ func Script(n Need, osr map[string]string, user string) (string, error) {
 		return "", nil
 	}
 	if user != "" && user != "root" && !userName.MatchString(user) {
-		return "", fmt.Errorf("unexpected user name %q", user)
+		return "", ErrUserName
 	}
 	family, dist, suite := family(osr)
 	if family == "" {
@@ -134,7 +145,9 @@ func Script(n Need, osr map[string]string, user string) (string, error) {
 	case "dnf":
 		if n.Docker {
 			if dist == "fedora" {
-				w("dnf config-manager addrepo --from-repofile https://download.docker.com/linux/fedora/docker-ce.repo")
+				// A minimal image may not carry the config-manager plugin; Docker's guide installs it first.
+				w("dnf -y install dnf-plugins-core",
+					"dnf config-manager addrepo --from-repofile https://download.docker.com/linux/fedora/docker-ce.repo")
 			} else {
 				w("dnf -y install dnf-plugins-core",
 					"dnf config-manager --add-repo https://download.docker.com/linux/rhel/docker-ce.repo")
@@ -178,8 +191,10 @@ func family(osr map[string]string) (fam, dist, suite string) {
 	return "", "", ""
 }
 
-// Question is what the person is asked before anything is installed, with what it will do.
-func Question(n Need, running int) string {
+// Question is what the person is asked before anything is installed, with what it will do. running is
+// how many containers run now, -1 when Docker cannot say (most often: this user may not use it yet);
+// asRoot leaves out sudo; group says whether the user joins the docker group.
+func Question(n Need, running int, asRoot, group bool) string {
 	var what []string
 	if n.Docker {
 		what = append(what, "Docker Engine")
@@ -188,12 +203,22 @@ func Question(n Need, running int) string {
 		what = append(what, "NVIDIA's Container Toolkit")
 	}
 	q := "Install " + strings.Join(what, " and ") + " now, from their makers' package repositories? " +
-		"It runs the commands above as root (sudo asks for the password)."
-	if n.Docker {
+		"It runs the commands above as root"
+	if asRoot {
+		q += "."
+	} else {
+		q += " (sudo asks for the password)."
+	}
+	if group {
 		q += " The user running this program joins the docker group, which can control this machine like root."
 	}
-	if n.Toolkit && running > 0 {
-		q += fmt.Sprintf(" Docker restarts: the %d container(s) running now stop and start again if they are set to.", running)
+	// The toolkit's last step restarts Docker, which stops every container: said whenever it applies, also
+	// when the count is unknown, never left out because Docker would not answer.
+	switch {
+	case n.Toolkit && running > 0:
+		q += fmt.Sprintf(" Docker restarts: the %d container(s) running now stop and start again only if they are set to.", running)
+	case n.Toolkit && running < 0:
+		q += " Docker restarts: any container running now stops and starts again only if it is set to."
 	}
 	return q + " The GPU driver is not touched. [y/N] "
 }

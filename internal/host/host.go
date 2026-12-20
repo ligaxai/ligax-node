@@ -48,7 +48,6 @@ type GPU struct {
 
 const nvidiaQuery = "name,utilization.gpu,memory.total,memory.free,temperature.gpu,power.draw"
 
-// GPUs asks nvidia-smi; none (nil) when it is missing or fails. It never changes the driver (R1.8).
 // DriverVersion is the NVIDIA driver nvidia-smi reports, "" when there is none or it does not answer.
 func DriverVersion(ctx context.Context) string {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -61,6 +60,7 @@ func DriverVersion(ctx context.Context) string {
 	return strings.TrimSpace(first)
 }
 
+// GPUs asks nvidia-smi; none (nil) when it is missing or fails. It never changes the driver (R1.8).
 func GPUs(ctx context.Context) []GPU {
 	gpus, _ := ReadGPUs(ctx)
 	return gpus

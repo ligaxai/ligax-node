@@ -456,7 +456,6 @@ func checkCmd(args []string) error {
 	}
 	env := checkEnv(dir, strings.TrimRight(*base, "/"))
 	problems := check.Run(context.Background(), env)
-	defer offerInstall(check.Needs(env))
 	release := releaseCheck(dir)
 	for _, line := range release {
 		fmt.Println("- Release list:", line)
@@ -468,6 +467,7 @@ func checkCmd(args []string) error {
 	for _, p := range problems {
 		fmt.Println("-", p)
 	}
+	offerInstall(check.Needs(env))
 	if check.Stops(problems) {
 		return errors.New("this machine cannot join until the problems above are fixed")
 	}
@@ -478,6 +478,10 @@ func checkCmd(args []string) error {
 // root only on a yes typed at a terminal. Not at a terminal, it only prints them.
 func offerInstall(n check.Need) {
 	if !n.Any() {
+		return
+	}
+	if !n.Docker && otherDocker() {
+		fmt.Println("\nThis machine's docker is a snap or podman, which these steps cannot set up for NVIDIA's toolkit. Follow", check.Guides)
 		return
 	}
 	f, err := os.Open("/etc/os-release")
@@ -492,10 +496,17 @@ func offerInstall(n check.Need) {
 		who = u.Username
 	}
 	script, err := check.Script(n, osr, who)
+	if errors.Is(err, check.ErrUserName) {
+		// Offer the rest; adding an unusual directory name to the group is left to the person, by hand.
+		fmt.Printf("\nAfterwards add this user to the docker group yourself: sudo usermod -aG docker '%s'\n", strings.ReplaceAll(who, "'", `'\''`))
+		who = ""
+		script, err = check.Script(n, osr, who)
+	}
 	if err != nil {
 		fmt.Println("\nThis program has no install steps for this Linux. Follow", check.Guides)
 		return
 	}
+	group := n.Docker && who != "" && who != "root"
 	fmt.Println("\nThese commands would install them (as root):")
 	for _, l := range strings.Split(strings.TrimRight(script, "\n"), "\n") {
 		fmt.Println("    " + l)
@@ -504,16 +515,13 @@ func offerInstall(n check.Need) {
 		fmt.Println("Run `ligax-node check` in a terminal to be asked, or run them yourself.")
 		return
 	}
-	running := 0
-	if out, err := exec.Command("docker", "ps", "-q").Output(); err == nil {
-		running = len(strings.Fields(string(out)))
-	}
-	if !check.Ask(os.Stdin, os.Stdout, check.Question(n, running)) {
+	asRoot := os.Geteuid() == 0
+	if !check.Ask(os.Stdin, os.Stdout, check.Question(n, runningContainers(n), asRoot, group)) {
 		fmt.Println("Nothing was installed.")
 		return
 	}
 	cmd := exec.Command("sh", "-c", script)
-	if os.Geteuid() != 0 {
+	if !asRoot {
 		cmd = exec.Command("sudo", "sh", "-c", script)
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -521,7 +529,42 @@ func offerInstall(n check.Need) {
 		fmt.Println("The install did not finish:", err.Error()+". Nothing else was changed by this program; the output above says where it stopped.")
 		return
 	}
-	fmt.Println("Installed. Log out and in again so the docker group applies, then run `ligax-node check` again.")
+	if group {
+		fmt.Println("Installed. Log out and in again so the docker group applies, then run `ligax-node check` again.")
+	} else {
+		fmt.Println("Installed. Run `ligax-node check` again.")
+	}
+}
+
+// runningContainers is how many containers run now, 0 when Docker is not installed, -1 when it does not
+// answer within a few seconds or this user may not ask it: the question then still says Docker restarts.
+func runningContainers(n check.Need) int {
+	if n.Docker {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-q").Output()
+	if err != nil {
+		return -1
+	}
+	return len(strings.Fields(string(out)))
+}
+
+// otherDocker says whether the installed docker is a snap or podman's (check.OtherDocker).
+func otherDocker() bool {
+	p, err := exec.LookPath("docker")
+	if err != nil {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		real = p
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, "docker", "--version").Output()
+	return check.OtherDocker(real, string(out))
 }
 
 func status() error {

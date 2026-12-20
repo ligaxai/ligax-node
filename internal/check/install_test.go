@@ -108,7 +108,7 @@ func TestAnUnknownOrOddSystemGetsNoSteps(t *testing.T) {
 			t.Errorf("%q: got %v", release, err)
 		}
 	}
-	if _, err := Script(Need{Docker: true}, osr("ID=ubuntu\nUBUNTU_CODENAME=noble\n"), "x; rm -rf /"); err == nil {
+	if _, err := Script(Need{Docker: true}, osr("ID=ubuntu\nUBUNTU_CODENAME=noble\n"), "x; rm -rf /"); !errors.Is(err, ErrUserName) {
 		t.Error("an odd user name went into the script")
 	}
 }
@@ -120,10 +120,46 @@ func TestNothingIsInstalledWithoutAYes(t *testing.T) {
 			t.Errorf("%q: got %v", in, got)
 		}
 	}
-	q := Question(Need{Docker: true, Toolkit: true}, 3)
-	for _, want := range []string{"root", "docker group", "3 container(s)", "GPU driver is not touched", "[y/N]"} {
+	q := Question(Need{Docker: true, Toolkit: true}, 3, false, true)
+	for _, want := range []string{"root", "sudo", "docker group", "3 container(s)", "GPU driver is not touched", "[y/N]"} {
 		if !strings.Contains(q, want) {
 			t.Errorf("the question does not say %q: %s", want, q)
+		}
+	}
+	if q := Question(Need{Docker: true}, 0, true, false); strings.Contains(q, "sudo") || strings.Contains(q, "docker group") || strings.Contains(q, "restarts") {
+		t.Errorf("as root, with no group change and no toolkit: %s", q)
+	}
+}
+
+func TestTheQuestionSaysDockerRestartsEvenWhenItCannotCountContainers(t *testing.T) {
+	// The usual first run: Docker is there, this user may not use it yet, so `docker ps` fails.
+	q := Question(Need{Toolkit: true}, -1, false, false)
+	if !strings.Contains(q, "Docker restarts") {
+		t.Fatalf("the restart is not said: %s", q)
+	}
+	if q := Question(Need{Toolkit: true}, 0, false, false); strings.Contains(q, "restarts") {
+		t.Errorf("no containers run, yet a restart warning: %s", q)
+	}
+}
+
+func TestAnUnusualUserNameIsLeftOutNotTakenForAnUnknownSystem(t *testing.T) {
+	_, err := Script(Need{Docker: true}, osr("ID=ubuntu\nUBUNTU_CODENAME=noble\n"), "j.smith@corp.example.com")
+	if !errors.Is(err, ErrUserName) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestADockerTheStepsCannotSetUpIsNamed(t *testing.T) {
+	for _, c := range []struct {
+		real, version string
+		want          bool
+	}{
+		{"/snap/docker/2915/bin/docker", "Docker version 28.1.1", true},
+		{"/usr/bin/podman", "podman version 5.4.0", true},
+		{"/usr/bin/docker", "Docker version 29.1.0, build abc", false},
+	} {
+		if got := OtherDocker(c.real, c.version); got != c.want {
+			t.Errorf("%s %q: got %v", c.real, c.version, got)
 		}
 	}
 }
