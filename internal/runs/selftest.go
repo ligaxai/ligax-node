@@ -61,6 +61,22 @@ type heldBase struct {
 type savedTest struct {
 	Key    string   `json:"key"`
 	Result SelfTest `json:"result"`
+	// Partial: a larger base was cut short for want of memory after a smaller one passed. The pass stands
+	// (the machine trains what it proved), and the larger bases alone are tried again after lowMemoryFor.
+	Partial bool `json:"partial,omitempty"`
+}
+
+// retryDue says whether a saved result is owed a new test though nothing changed: a low-memory verdict, or
+// a pass a larger base was cut short of, a day after it was last tried.
+func (s savedTest) retryDue() bool {
+	if lowMemoryStale(s.Result) {
+		return true
+	}
+	if !s.Partial {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339, s.Result.At)
+	return err == nil && time.Since(at) > lowMemoryFor
 }
 
 func (m *Manager) basesPath() string    { return filepath.Join(m.Dir, "bases", "held.json") }
@@ -236,8 +252,17 @@ func (m *Manager) Due(ctx context.Context) {
 		return // tried again at a later heartbeat
 	}
 	key := m.testKey(ctx)
-	if s, ok := m.saved(); ok && s.Key == key && !lowMemoryStale(s.Result) {
-		return
+	// A day-later try for a larger base starts above what was proved: the smaller base is not trained
+	// again, and a try cut short keeps the pass (it is the floor): the pass is kept across the retry, though
+	// the machine reports `running`, with no size, while the larger base is tried.
+	var floor *float64
+	if s, ok := m.saved(); ok && s.Key == key {
+		if !s.retryDue() {
+			return
+		}
+		if s.Partial && s.Result.State == "passed" {
+			floor = s.Result.TrainUpToB
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -258,21 +283,21 @@ func (m *Manager) Due(ctx context.Context) {
 				defer release()
 			}
 		}
-		res, cut, short := m.selftest(cctx)
-		// Cut short (the program stopping, the machine leaving, the guard, too little memory free to
-		// cap it), or a recheck came while it ran: not saved, so it is owed again. The check and the
-		// write hold the lock Recheck takes, so a recheck cannot land between them.
+		res, cut, partial := m.selftest(cctx, floor)
+		// Cut short (the guard, too little memory free to cap it) before anything passed: not saved,
+		// and owed again, until cutsForVerdict in a row save low memory. The program stopping, the
+		// machine leaving or a recheck while it ran: never saved. The check and the write hold the lock
+		// Recheck takes, so a recheck cannot land between them.
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if cut && cctx.Err() == nil && m.rechecks == began {
 			// Cut short again and again with the same machine and bases: it is not the moment, it is the
-			// machine (a desktop never has more free). Saved, so it is not trained on every cutAgainAfter.
-			if m.cutKey != key || !short {
-				m.cuts, m.cutKey = 0, key // only too little free in a row counts; a guard stop starts over
+			// machine (a desktop never has more free, or the test itself takes the memory the guard keeps).
+			// Saved, so it is not trained on every cutAgainAfter; the verdict is tried again after a day.
+			if m.cutKey != key {
+				m.cuts, m.cutKey = 0, key
 			}
-			if short {
-				m.cuts++
-			}
+			m.cuts++
 			if m.cuts < cutsForVerdict {
 				m.cutAt = time.Now() // a recheck that came meanwhile is not made to wait
 				m.Log.Info("self-test cut short: owed again", "times", m.cuts)
@@ -285,7 +310,10 @@ func (m *Manager) Due(ctx context.Context) {
 			return
 		}
 		m.cutAt, m.cuts, m.cutKey = time.Time{}, 0, ""
-		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Result: res}); err != nil {
+		if partial {
+			m.Log.Info("self-test: a larger base was cut short; the smaller pass stands", "train_up_to_b", *res.TrainUpToB)
+		}
+		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Result: res, Partial: partial}); err != nil {
 			m.Log.Error("self-test not saved", "error", err.Error())
 		}
 		m.Log.Info("self-test", "state", res.State, "proved", strings.Join(res.Proved, ","))
@@ -308,43 +336,61 @@ func (m *Manager) testPacks() []string {
 	return out
 }
 
-// selftest runs each pack's self-test on every held base, and joins what they proved: a machine has
-// passed when any pack proved something. It fails, with the first pack's reason, when none did. cut is
-// true when a pack was stopped for what the machine was doing, not what it can do: nothing is decided.
-func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut, short bool) {
+// selftest runs each pack's self-test, one held base at a time from the smallest, and joins what they
+// proved: a machine has passed when any pack proved something. It fails, with the first pack's reason,
+// when none did. One base at a time, because the largest may not fit in what the machine has free while a
+// smaller one does: tested together, the guard ending the run threw away what the smaller had proved, and
+// a machine that trains 2B never got a reading (a 32 GB Mac with a 4B base, live).
+//
+// cut is true when a pack was stopped for what the machine was doing before it proved anything: nothing is
+// decided. partial is true when a larger base was cut short after a smaller one passed: the pass stands.
+// floor, when set, is the size an earlier test proved: only larger bases are tried, and it stands as passed.
+func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut, partial bool) {
 	out := SelfTest{State: "failed", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}}
 	bases := m.held()
-	var reqBases []map[string]any
-	mounts := []Mount{}
-	for _, b := range bases {
-		dir := m.baseDir(b.RepoID, b.Revision)
-		reqBases = append(reqBases, map[string]any{
-			"repo_id": b.RepoID, "revision": b.Revision, "path": dir, "params_b": b.ParamsB,
-		})
-		mounts = append(mounts, Mount{Path: dir})
-	}
-	largest := 0.0
-	for _, b := range bases {
-		largest = math.Max(largest, b.ParamsB)
-	}
+	sort.SliceStable(bases, func(i, j int) bool { return bases[i].ParamsB < bases[j].ParamsB })
 	proved := map[string]bool{}
 	var failed *engine.Event
 	for _, eng := range m.testPacks() {
-		res, ev := m.selftestPack(ctx, eng, m.pack(eng), reqBases, mounts)
-		if ctx.Err() != nil || ev == errCutShort || ev == errTooLittleFree {
-			return out, true, ev == errTooLittleFree
+		var best *float64
+		if floor != nil && strings.HasPrefix(eng, "train-") {
+			v := *floor
+			best = &v
 		}
-		if ev != nil {
-			if failed == nil {
-				failed = ev
+		for _, b := range bases {
+			if best != nil && b.ParamsB <= *best {
+				continue // proved already
 			}
-			continue
+			dir := m.baseDir(b.RepoID, b.Revision)
+			req := []map[string]any{{"repo_id": b.RepoID, "revision": b.Revision, "path": dir, "params_b": b.ParamsB}}
+			res, ev := m.selftestPack(ctx, eng, m.pack(eng), req, []Mount{{Path: dir}})
+			if ctx.Err() != nil {
+				return out, true, false
+			}
+			if ev == errCutShort || ev == errTooLittleFree {
+				if best == nil {
+					return out, true, false
+				}
+				partial = true
+				break
+			}
+			if ev != nil {
+				// A larger base failing for good (too big for this GPU) leaves what a smaller one proved.
+				if best == nil && failed == nil {
+					failed = ev
+				}
+				break
+			}
+			// A trainer proves train, and only with the size it trained (SPEC): anything else it claims
+			// is dropped, never taken as shown. Never more than the base it was given.
+			if !slices.Contains(res.Proved, "train") || res.TrainUpToB == nil || *res.TrainUpToB <= 0 {
+				break
+			}
+			best = maxSize(best, res.TrainUpToB, b.ParamsB)
 		}
-		// A trainer proves train, and only with the size it trained (SPEC): anything else it claims
-		// is dropped, never taken as shown. Never more than the largest base it was given.
-		if slices.Contains(res.Proved, "train") && res.TrainUpToB != nil && *res.TrainUpToB > 0 {
+		if best != nil {
 			proved["train"] = true
-			out.TrainUpToB = maxSize(out.TrainUpToB, res.TrainUpToB, largest)
+			out.TrainUpToB = maxSize(out.TrainUpToB, best, math.Inf(1))
 		}
 	}
 	for _, p := range []string{"run", "train"} {
@@ -354,7 +400,7 @@ func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut, short bool) {
 	}
 	if len(out.Proved) > 0 {
 		out.State = "passed"
-		return out, false, false
+		return out, false, partial
 	}
 	reason, detail := "other", "No engine on this machine passed its self-test."
 	if failed != nil {
@@ -372,13 +418,15 @@ func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut, short bool) {
 	return out, false, false
 }
 
-// errCutShort is a pack's test ended by the memory guard, never started for want of free memory, or failed
-// for low memory under a cap set from what was free then: the owner was using the machine. It says nothing
-// about what the machine can do, so it is never saved, and the test is tried again after cutAgainAfter.
+// errCutShort is a pack's test ended by the memory guard, or never started for want of free memory. Like
+// errTooLittleFree it is not a verdict by itself: the test is tried again after cutAgainAfter, and only
+// cutsForVerdict in a row save low memory (after a smaller base passed, the pass is saved as partial).
 var errCutShort = &engine.Event{T: "error", Code: "selftest_failed", Reason: "low_memory"}
 
 // errTooLittleFree is low memory reported by the pack itself under a cap from what was free: cut short like
-// errCutShort, and the only cut that counts toward cutsForVerdict (a guard stop says nothing of its size).
+// errCutShort. Both count toward cutsForVerdict: the verdict lasts lowMemoryFor, so a machine whose test
+// the guard always stops (others always use the memory, or the test itself takes what the guard keeps)
+// costs a try a day, not a training run every cutAgainAfter for ever.
 var errTooLittleFree = &engine.Event{T: "error", Code: "selftest_failed", Reason: "low_memory"}
 
 // cutAgainAfter is how long after a self-test cut short the next is tried (a var for tests).
