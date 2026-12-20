@@ -51,10 +51,13 @@ func serverBinary() (string, error) {
 	return "", &Problem{Code: "failed", Message: "llama-server is missing from the pack"}
 }
 
-// llama is one running llama-server, on a private port of 127.0.0.1.
+// llama is one running llama-server, on a private port of 127.0.0.1, or on a Unix socket when the program
+// gives one (innerSocket).
 type llama struct {
-	cmd  *exec.Cmd
-	port int
+	cmd    *exec.Cmd
+	port   int
+	sock   string
+	client *http.Client
 	// key is this run's own API key: llama-server answers chats, tokenizing and its admin routes only
 	// with it (its health and model list stay open, and say nothing of a chat), so no other process on
 	// the machine can skip the proxy and its one route by calling llama-server directly.
@@ -106,22 +109,33 @@ func freePort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
-// startLlama starts llama-server for a base and adapters, on port inner when the program named one (else a
-// free one), and waits until it answers /health.
-func startLlama(ctx context.Context, base string, adapters []string, inner int) (*llama, error) {
+// innerSocket is where llama-server listens when `ligax-node pack-exec` says (a Mac): a Unix socket, the one
+// its sandbox lets the pack open, because a TCP port there could be bound on every address (engine/SPEC.md).
+func innerSocket() string { return os.Getenv("LIGAX_INNER_SOCKET") }
+
+// startLlama starts llama-server for a base and adapters, on innerSocket or else a free port of 127.0.0.1,
+// and waits until it answers /health.
+func startLlama(ctx context.Context, base string, adapters []string) (*llama, error) {
 	bin, err := serverBinary()
 	if err != nil {
 		return nil, err
 	}
-	port := inner
-	if port == 0 {
-		if port, err = freePort(); err != nil {
-			return nil, err
-		}
+	host, port, sock := "127.0.0.1", 0, innerSocket()
+	client := http.DefaultClient
+	if sock != "" {
+		// llama-server listens on a Unix socket when its host ends in .sock; a socket left by an earlier
+		// start (the selftest starts one per base) would stop it binding.
+		_ = os.Remove(sock)
+		host = sock
+		client = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		}}}
+	} else if port, err = freePort(); err != nil {
+		return nil, err
 	}
 	args := []string{
 		"--model", base,
-		"--host", "127.0.0.1", "--port", strconv.Itoa(port),
+		"--host", host, "--port", strconv.Itoa(port),
 		// Chat templates from the model, which is what makes tool calls work.
 		"--jinja",
 		// Every layer on the GPU when there is one; a build without a GPU ignores it.
@@ -150,7 +164,7 @@ func startLlama(ctx context.Context, base string, adapters []string, inner int) 
 	args = append(args, "--api-key-file", keyFile, "--no-slots")
 	cmd := exec.Command(bin, args...)
 	cmd.Env = os.Environ() // already the program's SafeEnv
-	l := &llama{cmd: cmd, port: port, key: key, exited: make(chan struct{}), out: &startLog{open: true}}
+	l := &llama{cmd: cmd, port: port, sock: sock, client: client, key: key, exited: make(chan struct{}), out: &startLog{open: true}}
 	cmd.Stdout, cmd.Stderr = l.out, l.out
 	ownGroup(cmd)
 	if err := cmd.Start(); err != nil {
@@ -180,7 +194,12 @@ func startLlama(ctx context.Context, base string, adapters []string, inner int) 
 	}
 }
 
-func (l *llama) url(path string) string { return fmt.Sprintf("http://127.0.0.1:%d%s", l.port, path) }
+func (l *llama) url(path string) string {
+	if l.sock != "" {
+		return "http://llama-server" + path // the client dials the socket; the host is only a name
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d%s", l.port, path)
+}
 
 // post is a request to llama-server with this run's key.
 func (l *llama) post(ctx context.Context, path string, body []byte) *http.Request {
@@ -212,7 +231,7 @@ func newKey() (key, file string, cleanup func(), err error) {
 
 func (l *llama) healthy(ctx context.Context) bool {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, l.url("/health"), nil)
-	res, err := http.DefaultClient.Do(req)
+	res, err := l.client.Do(req)
 	if err != nil {
 		return false
 	}
@@ -241,7 +260,7 @@ func (l *llama) stop() {
 func (l *llama) tokens(ctx context.Context, text string) (int, error) {
 	body, _ := json.Marshal(map[string]any{"content": text})
 	req := l.post(ctx, "/tokenize", body)
-	res, err := http.DefaultClient.Do(req)
+	res, err := l.client.Do(req)
 	if err != nil {
 		return 0, err
 	}

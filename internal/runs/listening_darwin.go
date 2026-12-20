@@ -16,19 +16,13 @@ import (
 // lsofWait is how long lsof may take; slower is a failure, never a pass.
 const lsofWait = time.Second
 
-// listeners asks lsof for the TCP sockets listening on the ports, of every process this user can see (a
+// listeners asks lsof for the TCP sockets listening on port, of every process this user can see (a
 // pack runs as the same user). lsof's machine-readable output (-F) is a p line per process, then an n line
 // per socket: n127.0.0.1:9412, n*:9412, n[::1]:9412.
-func listeners(ports Ports) ([]listener, error) {
-	var list []string
-	for _, p := range []int{ports.Front, ports.Inner} {
-		if p != 0 {
-			list = append(list, strconv.Itoa(p))
-		}
-	}
+func listeners(port int) ([]listener, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), lsofWait)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-iTCP:"+strings.Join(list, ","), "-sTCP:LISTEN", "-Fpn")
+	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-nP", "-iTCP:"+strconv.Itoa(port), "-sTCP:LISTEN", "-Fpn")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // On a Mac a pack is confined: no network, nothing of the machine's key or the home folder, writing only
@@ -81,43 +82,46 @@ func TestAMacPackIsNotStartedWhenTheProgramCannotBeFound(t *testing.T) {
 	}
 }
 
-// A serving pack may listen on its two ports and reach its inner one, nothing else: no other port, no other
-// program, still no outside network. That it listens on 127.0.0.1 only is CheckListening's to hold.
-func TestAMacServingPackIsConfinedToItsTwoPorts(t *testing.T) {
+// A serving pack binds nothing: it answers on the 127.0.0.1 socket pack-exec opened for it and runs its
+// server on the one Unix socket it was given; no TCP bind on any address, no other socket, no other program.
+func TestAMacServingPackBindsNothing(t *testing.T) {
 	packs := stateWithPacks(t)
 	other := listenOn(t, "127.0.0.1:0")
-	free := func() int {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
-		return ln.Addr().(*net.TCPAddr).Port
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	front, inner, spare := free(), free(), free()
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
 	it := strconv.Itoa
-	cmd := exec.Command(os.Args[0], "pack-exec", packs, "ligax-run-1", "--serve", it(front), "--inner", it(inner),
-		"--", os.Args[0], "serving-probe", it(front), it(inner), it(spare), "127.0.0.1:"+it(other))
+	got := make(chan string, 1)
+	go func() {
+		for i := 0; i < 200; i++ {
+			if c, err := net.Dial("tcp", "127.0.0.1:"+it(port)); err == nil {
+				b := make([]byte, 2)
+				n, _ := c.Read(b)
+				c.Close()
+				got <- string(b[:n])
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		got <- ""
+	}()
+	cmd := exec.Command(os.Args[0], "pack-exec", packs, "ligax-run-1", "--serve", it(port), "--inner",
+		"--", os.Args[0], "serving-probe", it(port), "127.0.0.1:"+it(other))
 	b, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v: %s", err, b)
 	}
-	for _, want := range []string{"listen-front=ok", "listen-inner=ok", "listen-other=denied", "connect-inner=ok",
-		"connect-front=denied", "connect-other=denied"} {
+	for _, want := range []string{"bind-every-address=denied", "bind-ipv6=denied", "bind-loopback=denied",
+		"bind-inner=ok", "bind-other-socket=denied", "connect-inner=ok", "connect-other=denied", "passed=ok",
+		"accepted=ok"} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("want %s in:\n%s", want, b)
 		}
 	}
-	// And without --serve and --inner, the same pack listens nowhere.
-	cmd = exec.Command(os.Args[0], "pack-exec", packs, "ligax-run-1",
-		"--", os.Args[0], "serving-probe", it(front), it(inner), it(spare), "127.0.0.1:"+it(other))
-	b, err = cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%v: %s", err, b)
-	}
-	for _, want := range []string{"listen-front=denied", "listen-inner=denied", "connect-inner=denied"} {
-		if !strings.Contains(string(b), want) {
-			t.Errorf("trainer: want %s in:\n%s", want, b)
-		}
+	if g := <-got; g != "hi" {
+		t.Errorf("the client got %q through the passed socket", g)
 	}
 }

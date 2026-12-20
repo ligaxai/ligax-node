@@ -14,33 +14,30 @@ type listener struct {
 	pid  int
 }
 
-// CheckListening checks that a serving pack listens on the loopback only: on each of ports' non-zero ports
-// there is a listener, every listener there is on 127.0.0.1 (IPv4 loopback only: not every address, not
-// ::1), and every one is held by root, the pack's own process (engine.Run.Pid), or a process it started.
-// It looks by port, not by the pack's processes, so a child that left the pack's process group is still
-// seen; a listener whose parent chain does not reach root (another program that took the port first, or a
-// child whose parent has exited) fails it. On a Mac this is what holds the pack to 127.0.0.1: the sandbox
-// pins the ports but cannot pin the address (native_darwin.go). Not used on Linux, where a pack serves from
-// a container whose port is published on 127.0.0.1 only.
-func CheckListening(root int, ports Ports) error {
-	if err := ports.check(); err != nil {
-		return err
+// CheckListening checks that a serving pack answers on the loopback only: on port there is a listener, and
+// every listener there is on 127.0.0.1 (IPv4 loopback only: not every address, not ::1) and held by root, the
+// pack's own process (engine.Run.Pid), or a process it started. It looks by port, not by the pack's
+// processes, so a child that left the pack's process group is still seen; a listener whose parent chain does
+// not reach root (another program that took the port first, or a child whose parent has exited) fails it.
+// On Windows, where a pack binds its own port with no sandbox (R6a.7), this is the check. On a Mac the pack
+// can bind nothing and pack-exec opened the port on 127.0.0.1 (ServeCommand), so it is a second look. Not
+// used on Linux, where a pack serves from a container whose port is published on 127.0.0.1 only.
+func CheckListening(root, port int) error {
+	if port < 1024 || port > 65535 {
+		return fmt.Errorf("port %d is not a user port", port)
 	}
-	if ports.Front == 0 && ports.Inner == 0 {
-		return fmt.Errorf("no port to check")
-	}
-	ls, err := listeners(ports)
+	ls, err := listeners(port)
 	if err != nil {
-		return fmt.Errorf("the pack's ports cannot be read: %w", err)
+		return fmt.Errorf("the pack's port cannot be read: %w", err)
 	}
-	return judge(root, ports, ls, parentOf)
+	return judge(root, port, ls, parentOf)
 }
 
 // judge is CheckListening's rule, apart from how listeners and parents are read.
-func judge(root int, ports Ports, ls []listener, parent func(int) (int, bool)) error {
-	seen := map[int]bool{}
+func judge(root, port int, ls []listener, parent func(int) (int, bool)) error {
+	seen := false
 	for _, l := range ls {
-		if l.port != ports.Front && l.port != ports.Inner {
+		if l.port != port {
 			continue
 		}
 		if l.addr != "127.0.0.1" {
@@ -49,12 +46,10 @@ func judge(root int, ports Ports, ls []listener, parent func(int) (int, bool)) e
 		if !descends(l.pid, root, parent) {
 			return fmt.Errorf("port %d is held by process %d, which is not the pack's", l.port, l.pid)
 		}
-		seen[l.port] = true
+		seen = true
 	}
-	for _, p := range []int{ports.Front, ports.Inner} {
-		if p != 0 && !seen[p] {
-			return fmt.Errorf("nothing listens on port %d", p)
-		}
+	if !seen {
+		return fmt.Errorf("nothing listens on port %d", port)
 	}
 	return nil
 }
@@ -77,7 +72,9 @@ func descends(pid, root int, parent func(int) (int, bool)) bool {
 // WatchListening runs CheckListening every interval until ctx ends, and calls bad once with the first
 // failure, then returns: the caller ends the pack (engine.Run.Kill). It does not check at once; the caller
 // checks before it trusts the pack (a model is ready only once CheckListening passes) and then starts this.
-func WatchListening(ctx context.Context, root int, ports Ports, every time.Duration, bad func(error)) {
+// Cancel ctx before stopping the pack: a server closes its port as it starts to let answers finish, which the
+// watch would take for a failure, and its kill would cut those answers off.
+func WatchListening(ctx context.Context, root, port int, every time.Duration, bad func(error)) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -85,7 +82,7 @@ func WatchListening(ctx context.Context, root int, ports Ports, every time.Durat
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := CheckListening(root, ports); err != nil {
+			if err := CheckListening(root, port); err != nil {
 				if ctx.Err() == nil {
 					bad(err)
 				}

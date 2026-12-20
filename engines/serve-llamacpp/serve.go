@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -40,11 +41,11 @@ func serve(ctx context.Context, req Request) error {
 		adapters = append(adapters, f)
 	}
 	// Listen first: a port that is taken is the program's to know before anything loads.
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", req.Port))
-	if err != nil {
-		return &Problem{Code: "failed", Message: fmt.Sprintf("port %d is taken", req.Port)}
+	ln, p := listen(req.Port)
+	if p != nil {
+		return p
 	}
-	l, err := startLlama(ctx, base, adapters, req.InnerPort)
+	l, err := startLlama(ctx, base, adapters)
 	if err != nil {
 		ln.Close()
 		return err
@@ -108,7 +109,7 @@ func proxy(l *llama, rt Router, port int) http.Handler {
 		if a := r.Header.Get("Accept"); a != "" {
 			up.Header.Set("Accept", a)
 		}
-		res, err := http.DefaultClient.Do(up)
+		res, err := l.client.Do(up)
 		if err != nil {
 			apiError(w, http.StatusBadGateway, "unavailable", "the model server did not answer")
 			return
@@ -149,4 +150,34 @@ func apiError(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	fmt.Fprintf(w, `{"error":{"code":%q,"message":%q}}`, code, message)
+}
+
+// listen is the pack's own socket on 127.0.0.1:port. On a Mac `ligax-node pack-exec` has already opened it,
+// at LIGAX_LISTEN_FD, because the pack's sandbox lets it bind nothing (engine/SPEC.md): it is used only if it
+// is that very address.
+func listen(port int) (net.Listener, *Problem) {
+	want := fmt.Sprintf("127.0.0.1:%d", port)
+	fd := os.Getenv("LIGAX_LISTEN_FD")
+	if fd == "" {
+		ln, err := net.Listen("tcp", want)
+		if err != nil {
+			return nil, &Problem{Code: "failed", Message: fmt.Sprintf("port %d is taken", port)}
+		}
+		return ln, nil
+	}
+	n, err := strconv.Atoi(fd)
+	if err != nil || n < 3 {
+		return nil, &Problem{Code: "failed", Message: "LIGAX_LISTEN_FD is not a socket"}
+	}
+	f := os.NewFile(uintptr(n), "listen")
+	ln, err := net.FileListener(f) // a copy, closed on exec; the original is closed so no child holds it
+	f.Close()
+	if err != nil {
+		return nil, &Problem{Code: "failed", Message: "LIGAX_LISTEN_FD is not a socket"}
+	}
+	if ln.Addr().String() != want {
+		ln.Close()
+		return nil, &Problem{Code: "failed", Message: "the socket the program opened is not " + want}
+	}
+	return ln, nil
 }

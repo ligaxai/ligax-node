@@ -64,8 +64,6 @@ func TestRefusals(t *testing.T) {
 		"no base file":  {map[string]any{"port": 9412, "base": map[string]any{"path": filepath.Join(t.TempDir(), "x.gguf")}}, "base_missing"},
 		"base not gguf": {map[string]any{"port": 9412, "base": map[string]any{"path": hf}}, "base_missing"},
 		"low port":      {map[string]any{"port": 80, "base": map[string]any{"path": base}}, "bad_request"},
-		"inner low":     {map[string]any{"port": 9412, "inner_port": 80, "base": map[string]any{"path": base}}, "bad_request"},
-		"inner = port":  {map[string]any{"port": 9412, "inner_port": 9412, "base": map[string]any{"path": base}}, "bad_request"},
 		"peft adapter": {map[string]any{"port": 9412, "base": map[string]any{"path": base},
 			"adapters": []any{map[string]any{"name": "a", "format": "peft-safetensors", "dir": ad}}}, "bad_request"},
 		"twice": {map[string]any{"port": 9412, "base": map[string]any{"path": base},

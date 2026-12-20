@@ -11,12 +11,18 @@ import (
 // (vLLM workers, data loaders), not only the first.
 func ownGroup(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
 
+// killGroup ends the pack, its group, and on a Mac every process descended from it that left the group
+// (setsid): those are found before anything is killed, while the pack is still their ancestor.
 func killGroup(cmd *exec.Cmd) {
 	if cmd.Process == nil {
 		return
 	}
+	others := descendants(cmd.Process.Pid)
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	_ = cmd.Process.Kill()
+	for _, pid := range others {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
 }
 
 // started matters on Windows only (its Job Object); a process group needs nothing at the start, and the

@@ -15,7 +15,7 @@ const tcpTableOwnerPIDListener = 3 // TCP_TABLE_OWNER_PID_LISTENER
 
 // listeners reads the system's table of listening TCP sockets, IPv4 and IPv6, with the process holding each.
 // A pack runs in a Job Object it cannot leave, but the check is by port all the same (CheckListening).
-func listeners(ports Ports) ([]listener, error) {
+func listeners(port int) ([]listener, error) {
 	var ls []listener
 	for _, t := range []struct {
 		af      uint32
@@ -46,7 +46,7 @@ func listeners(ports Ports) ([]listener, error) {
 				l = listener{addr: net.IP(r[0:16]).String(), port: int(r[20])<<8 | int(r[21]),
 					pid: int(binary.LittleEndian.Uint32(r[52:56]))}
 			}
-			if l.port == ports.Front || l.port == ports.Inner {
+			if l.port == port {
 				ls = append(ls, l)
 			}
 		}

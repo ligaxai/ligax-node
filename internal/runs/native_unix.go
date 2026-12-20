@@ -38,7 +38,7 @@ func killRecorded(pidFile string) {
 	_ = syscall.Kill(pid, syscall.SIGKILL)
 }
 
-// PackExec is the hidden `ligax-node pack-exec <packs folder> <run name> [--read P]… [--write P]… [--serve PORT] [--inner PORT] --
+// PackExec is the hidden `ligax-node pack-exec <packs folder> <run name> [--read P]… [--write P]… [--serve PORT] [--inner] --
 // <command…>` a Mac's packs start through (Native.Exe). It writes its own pid and start time to
 // <packs folder>/run-<name>.pid, then becomes the pack, confined on a Mac to the folders named (confine):
 // the same process, so the engine's process group, stop line and kill reach the pack as before. It writes
@@ -46,13 +46,13 @@ func killRecorded(pidFile string) {
 // written, or that could not be confined, never runs.
 func PackExec(args []string) error {
 	usage := errors.New("usage: ligax-node pack-exec <packs folder> <run name> [--read P]… [--write P]… " +
-		"[--serve PORT] [--inner PORT] -- <command…>")
+		"[--serve PORT] [--inner] -- <command…>")
 	if len(args) < 4 {
 		return usage
 	}
 	dir, name := args[0], args[1]
 	var reads, writes, cmd []string
-	var ports Ports
+	var serving Serving
 	for i := 2; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "--":
@@ -65,17 +65,16 @@ func PackExec(args []string) error {
 			}
 			i++
 			continue
-		case (a == "--serve" || a == "--inner") && i+1 < len(args):
+		case a == "--serve" && i+1 < len(args):
 			n, err := strconv.Atoi(args[i+1])
 			if err != nil || n == 0 {
 				return usage
 			}
-			if a == "--serve" {
-				ports.Front = n
-			} else {
-				ports.Inner = n
-			}
+			serving.Port = n
 			i++
+			continue
+		case a == "--inner":
+			serving.Inner = true
 			continue
 		default:
 			return usage
@@ -94,10 +93,31 @@ func PackExec(args []string) error {
 	if !filepath.IsAbs(cmd[0]) {
 		return errors.New("a pack's command must be a full path")
 	}
-	if err := ports.check(); err != nil {
+	if err := serving.check(); err != nil {
 		return err
 	}
-	run, err := confine(dir, reads, writes, ports, cmd)
+	env := os.Environ()
+	var err error
+	var front int // the socket pack-exec opens for the pack: the pack binds nothing itself
+	if serving.Port != 0 {
+		if front, err = listenLoopback(serving.Port); err != nil {
+			return err
+		}
+		env = append(env, "LIGAX_LISTEN_FD="+strconv.Itoa(front))
+	}
+	var sock string
+	if serving.Inner {
+		// In the temp folder, which the pack may write, under a short name: a Unix socket's path has a
+		// limit of about 100 bytes. Named for this process, so two packs never share one.
+		tmp, err := filepath.EvalSymlinks(os.TempDir())
+		if err != nil {
+			return err
+		}
+		sock = filepath.Join(tmp, "ligax-"+strconv.Itoa(os.Getpid())+".sock")
+		_ = os.Remove(sock)
+		env = append(env, "LIGAX_INNER_SOCKET="+sock)
+	}
+	run, err := confine(dir, reads, writes, serving, sock, cmd)
 	if err != nil {
 		return err
 	}
@@ -128,7 +148,7 @@ func PackExec(args []string) error {
 		wd = writes[0]
 	}
 	if err = os.Chdir(wd); err == nil {
-		err = syscall.Exec(run[0], run, os.Environ())
+		err = syscall.Exec(run[0], run, env)
 	}
 	_ = os.Remove(p)
 	return err
@@ -152,4 +172,25 @@ func packsFolder(dir string) error {
 		return bad
 	}
 	return nil
+}
+
+// listenLoopback opens 127.0.0.1:port to pass to a serving pack: a plain socket, kept open across exec, and
+// never handed to this program's own network poller, which owns other descriptors of this process. It is the
+// only listening socket a pack on a Mac gets (ServeCommand).
+func listenLoopback(port int) (int, error) {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return 0, err
+	}
+	// As Go's own listeners: a port just let go by an earlier server is still taken until its last
+	// connections time out.
+	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+	if err = syscall.Bind(fd, &syscall.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); err == nil {
+		err = syscall.Listen(fd, syscall.SOMAXCONN)
+	}
+	if err != nil {
+		syscall.Close(fd)
+		return 0, fmt.Errorf("port %d cannot be opened on 127.0.0.1: %w", port, err)
+	}
+	return fd, nil
 }

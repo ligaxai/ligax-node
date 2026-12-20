@@ -284,20 +284,64 @@ func TestRefusesBrowsers(t *testing.T) {
 	}
 }
 
-// With inner_port, llama-server listens there, so a Mac sandbox can allow exactly the pack's two ports.
-func TestTheInnerPortIsTheOneTheProgramNamed(t *testing.T) {
-	port, inner := freeTestPort(t), freeTestPort(t)
-	for inner == port {
-		inner = freeTestPort(t)
+// As pack-exec starts it on a Mac: llama-server on the Unix socket it names, and the pack answering on the
+// 127.0.0.1 socket it opened and passed down (engine/SPEC.md, "serve"); a passed socket on another address
+// is refused, never served.
+func TestAPackServesOnTheSocketsPackExecGives(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "lx") // short: a Unix socket's path has a small limit
+	if err != nil {
+		t.Fatal(err)
 	}
-	run, _ := running(t, "", map[string]any{"v": 1, "port": port, "inner_port": inner, "memory_cap_bytes": 1 << 30,
-		"base": map[string]any{"repo_id": "Qwen/Qwen3-1.7B", "path": baseFile(t)}})
-	defer run.Stop()
+	defer os.RemoveAll(sockDir)
+	sock := filepath.Join(sockDir, "inner.sock")
+	start := func(addr string) (*exec.Cmd, *bufio.Reader, int) {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, _ := ln.(*net.TCPListener).File()
+		ln.Close()
+		defer f.Close()
+		port := portOf(t, f)
+		cmd := exec.Command(packBin, "serve")
+		cmd.Env = append(engine.SafeEnv(), "SERVE_LLAMACPP_SERVER="+llamaBin, "LIGAX_LISTEN_FD=3", "LIGAX_INNER_SOCKET="+sock)
+		cmd.ExtraFiles = []*os.File{f}
+		in, _ := cmd.StdinPipe()
+		out, _ := cmd.StdoutPipe()
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		req, _ := json.Marshal(map[string]any{"v": 1, "port": port, "memory_cap_bytes": 1 << 30,
+			"base": map[string]any{"repo_id": "Qwen/Qwen3-1.7B", "path": baseFile(t)}})
+		in.Write(append(req, '\n'))
+		t.Cleanup(func() { in.Close(); cmd.Process.Kill(); cmd.Wait() })
+		return cmd, bufio.NewReader(out), port
+	}
+	_, out, port := start("127.0.0.1:0")
+	line, _ := out.ReadString('\n')
+	if !strings.Contains(line, `"ready"`) {
+		t.Fatalf("not ready: %s", line)
+	}
 	if code, got := chat(t, port, "Qwen/Qwen3-1.7B"); code != 200 || got != "base says hi" {
 		t.Fatalf("%d %q", code, got)
 	}
-	if ln, err := net.Listen("tcp", "127.0.0.1:"+itoa(inner)); err == nil {
-		ln.Close()
-		t.Fatal("nothing listens on the inner port")
+	if fi, err := os.Stat(sock); err != nil || fi.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("llama-server is not on the Unix socket: %v", err)
 	}
+	// A socket open on every address is not the one the request names: refused.
+	_, out, _ = start("0.0.0.0:0")
+	line, _ = out.ReadString('\n')
+	if !strings.Contains(line, `"error"`) || !strings.Contains(line, "is not 127.0.0.1") {
+		t.Fatalf("a socket on every address was used: %s", line)
+	}
+}
+
+func portOf(t *testing.T, f *os.File) int {
+	t.Helper()
+	ln, err := net.FileListener(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
 }

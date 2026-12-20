@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"time"
 )
 
 // sandboxProbe tries what a pack might try and prints one line per try: name=ok or name=denied.
@@ -93,8 +95,8 @@ kr = lib.bootstrap_look_up(ctypes.c_uint.in_dll(lib, "bootstrap_port"), b"com.ap
 print("ok" if kr == 0 else "denied")`},
 }
 
-// servingProbe tries what a serving pack might, inside its sandbox. Args: its front port, its inner port,
-// another free port, an address of another program to connect to.
+// servingProbe tries what a serving pack might, inside its sandbox, with what pack-exec passed it
+// (LIGAX_LISTEN_FD, LIGAX_INNER_SOCKET). Args: its port, an address of another program to connect to.
 func servingProbe(a []string) {
 	try := func(name string, err error) {
 		if err != nil {
@@ -103,37 +105,43 @@ func servingProbe(a []string) {
 			fmt.Println(name + "=ok")
 		}
 	}
-	listen := func(addr string) error {
-		l, err := net.Listen("tcp", addr)
-		if err == nil {
-			go func() {
-				for {
-					c, err := l.Accept()
-					if err != nil {
-						return
-					}
-					c.Close()
-				}
-			}()
+	listen := func(network, addr string) error {
+		l, err := net.Listen(network, addr)
+		if err == nil && network == "tcp" {
+			l.Close()
 		}
 		return err
 	}
-	try("listen-front", listen("127.0.0.1:"+a[0]))
-	try("listen-inner", listen("127.0.0.1:"+a[1]))
-	try("listen-other", listen("127.0.0.1:"+a[2]))
-	c, err := net.Dial("tcp", "127.0.0.1:"+a[1])
+	try("bind-every-address", listen("tcp", "0.0.0.0:"+a[0]))
+	try("bind-ipv6", listen("tcp", "[::]:"+a[0]))
+	try("bind-loopback", listen("tcp", "127.0.0.1:0"))
+	sock := os.Getenv("LIGAX_INNER_SOCKET")
+	try("bind-inner", listen("unix", sock))
+	try("bind-other-socket", listen("unix", sock+".other"))
+	c, err := net.Dial("unix", sock)
 	if err == nil {
 		c.Close()
 	}
 	try("connect-inner", err)
-	c, err = net.Dial("tcp", "127.0.0.1:"+a[0])
-	if err == nil {
-		c.Close()
-	}
-	try("connect-front", err)
-	c, err = net.Dial("tcp", a[3])
+	c, err = net.Dial("tcp", a[1])
 	if err == nil {
 		c.Close()
 	}
 	try("connect-other", err)
+	// The socket pack-exec opened: 127.0.0.1:<port>, and it takes a connection.
+	fd, _ := strconv.Atoi(os.Getenv("LIGAX_LISTEN_FD"))
+	ln, err := net.FileListener(os.NewFile(uintptr(fd), "listen"))
+	if err == nil && ln.Addr().String() != "127.0.0.1:"+a[0] {
+		err = fmt.Errorf("passed %s", ln.Addr())
+	}
+	try("passed", err)
+	if err == nil {
+		ln.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+		c, err = ln.Accept()
+		if err == nil {
+			c.Write([]byte("hi"))
+			c.Close()
+		}
+		try("accepted", err)
+	}
 }
