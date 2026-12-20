@@ -2,8 +2,11 @@
 //
 // Chats reach a machine only this way: the machine opens a WebSocket to each relay Wedge names and
 // keeps it, so nothing on the customer's network has to accept a connection. A relay hands a chat
-// down a socket; the answer goes back, part by part, on the newest socket to the same relay
-// instance the chat came from, so a socket renewed mid-answer loses nothing.
+// down a socket; the answer goes back, part by part, on that same socket, which is kept open until
+// the answer ends. The relay reads each socket on its own, so parts sent on two open sockets could
+// reach the caller out of order. Only when the socket closes do the remaining parts move to the
+// newest socket to the same relay instance; and the machine closes a socket itself, cleanly, before
+// the relay's host would cut it, so nothing sent before the move is lost.
 //
 // What this package will not do:
 //   - connect anywhere but a relay on the list built into the program (`Allowed`), whatever Wedge says;
@@ -37,8 +40,17 @@ const (
 	CloseRemoved = 4001
 	// MaxChats is how many chats this machine answers at once; one more is refused as `busy`.
 	MaxChats = 16
-	// A chat request is at most this big: a long conversation, never a file.
-	maxFrame = 1 << 20
+	// The relay limits a chat's body; this is only the socket's own guard, with room for the JSON
+	// around a body near the relay's limit (an escaped `<` is six bytes).
+	maxFrame = 8 << 20
+	// A socket is closed by the machine at this age even with an answer on it, once a newer socket
+	// to the same instance exists: the relay's host cuts any request at 60 minutes without a word, and
+	// parts written just before that cut would be lost.
+	retireAfter = 50 * time.Minute
+	// A socket that lived less than this before the relay asked for another, or before it closed, was
+	// likely opened on an instance being replaced: the next try waits, with backoff, instead of
+	// spinning through handshakes.
+	settled = 30 * time.Second
 	// How long an answer's part waits for a socket to its relay instance before the chat is given up.
 	partPatience = 30 * time.Second
 	helloWait    = 10 * time.Second
@@ -224,7 +236,7 @@ func HostList(hosts []string) func(u *url.URL) bool {
 		}
 	}
 	return func(u *url.URL) bool {
-		return u.Scheme == "wss" && u.Port() == "" && set[strings.ToLower(u.Hostname())]
+		return u.Scheme == "wss" && (u.Port() == "" || u.Port() == "443") && set[strings.ToLower(u.Hostname())]
 	}
 }
 
@@ -232,7 +244,8 @@ func HostList(hosts []string) func(u *url.URL) bool {
 type sock struct {
 	ws       *websocket.Conn
 	instance string
-	users    int        // chats answering on it; counted under link.mu
+	users    int // chats answering on it; counted under link.mu
+	opened   time.Time
 	mu       sync.Mutex // one writer at a time
 }
 
@@ -319,6 +332,7 @@ func (l *link) run() {
 	backoff := firstBackoff
 	for {
 		wait := renew
+		var openedAt time.Time
 		if err := l.dial(); err != nil {
 			if l.ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return
@@ -328,7 +342,7 @@ func (l *link) run() {
 			}
 			wait, backoff = jitter(backoff), min(backoff*2, maxBackoff)
 		} else {
-			backoff = firstBackoff
+			openedAt = time.Now()
 		}
 		t := time.NewTimer(wait)
 		select {
@@ -336,8 +350,29 @@ func (l *link) run() {
 			t.Stop()
 			return
 		case <-t.C:
+			if !openedAt.IsZero() {
+				backoff = firstBackoff // a socket that lived a whole renewal settled
+			}
+			continue
 		case <-l.wake:
 			t.Stop()
+		}
+		if openedAt.IsZero() || time.Since(openedAt) >= settled {
+			if !openedAt.IsZero() {
+				backoff = firstBackoff
+			}
+			continue
+		}
+		// Asked for another socket soon after this one opened: a draining instance does that to every
+		// new socket until traffic moves, and every machine hears it at once. Wait, with backoff.
+		pause := jitter(backoff)
+		backoff = min(backoff*2, maxBackoff)
+		p := time.NewTimer(pause)
+		select {
+		case <-l.ctx.Done():
+			p.Stop()
+			return
+		case <-p.C:
 		}
 	}
 }
@@ -376,7 +411,7 @@ func (l *link) dial() error {
 		_ = ws.Close(websocket.StatusPolicyViolation, "no hello")
 		return errors.New("the relay sent no hello")
 	}
-	s := &sock{ws: ws, instance: hello.Msg}
+	s := &sock{ws: ws, instance: hello.Msg, opened: time.Now()}
 	l.mu.Lock()
 	if l.stopped || l.ctx.Err() != nil {
 		l.mu.Unlock()
@@ -398,7 +433,7 @@ func (l *link) tidy() {
 	l.mu.Lock()
 	var keep, closing []*sock
 	for i, s := range l.socks {
-		if i == len(l.socks)-1 || s.users > 0 {
+		if i == len(l.socks)-1 || (s.users > 0 && !(time.Since(s.opened) > retireAfter && l.newerTo(i))) {
 			keep = append(keep, s)
 		} else {
 			closing = append(closing, s)
@@ -409,6 +444,16 @@ func (l *link) tidy() {
 	for _, s := range closing {
 		_ = s.ws.Close(websocket.StatusNormalClosure, "replaced")
 	}
+}
+
+// newerTo says whether a socket after index i goes to the same instance. Called with mu held.
+func (l *link) newerTo(i int) bool {
+	for _, t := range l.socks[i+1:] {
+		if t.instance == l.socks[i].instance {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *link) drop(s *sock) int {
@@ -427,11 +472,15 @@ func (l *link) read(s *sock) {
 	for {
 		_, b, err := s.ws.Read(l.ctx)
 		if err != nil {
-			left := l.drop(s)
-			if websocket.CloseStatus(err) == CloseRemoved {
-				l.mu.Lock()
+			removed := websocket.CloseStatus(err) == CloseRemoved
+			l.mu.Lock()
+			if removed {
+				// Recorded with the drop, so no renewal can dial with the cut token in between.
 				l.cutWith = l.c.state().Token
-				l.mu.Unlock()
+			}
+			l.mu.Unlock()
+			left := l.drop(s)
+			if removed {
 				l.c.Log.Warn("a relay says this machine was removed", "relay", hostOf(l.url))
 				if l.c.Cut != nil {
 					l.c.Cut()
@@ -449,7 +498,7 @@ func (l *link) read(s *sock) {
 		}
 		switch f.T {
 		case "reconnect":
-			l.poke()
+			l.poke() // run waits first when this socket had only just opened
 		case "cancel":
 			l.mu.Lock()
 			if stop := l.chats[f.ID]; stop != nil {
@@ -468,7 +517,9 @@ func (l *link) read(s *sock) {
 // start answers one chat on the socket it came on, or refuses it at once with a code.
 func (l *link) start(on *sock, f Frame) {
 	if why := l.c.take(); why != "" {
-		_ = on.send(l.ctx, Frame{T: "error", ID: f.ID, Msg: why})
+		// Through answer.part, so a refusal read on a socket being closed still reaches the relay;
+		// otherwise the caller waits five minutes for nothing.
+		_ = (&answer{l: l, on: on}).part(l.ctx, Frame{T: "error", ID: f.ID, Msg: why})
 		return
 	}
 	ctx, stop := context.WithCancel(l.ctx)
@@ -483,7 +534,7 @@ func (l *link) start(on *sock, f Frame) {
 	l.chats[f.ID] = stop
 	on.users++
 	l.mu.Unlock()
-	a := &answer{l: l, on: on}
+	a := &answer{l: l, on: on, counted: true}
 	go func() {
 		started, parts := time.Now(), 0
 		defer func() {
@@ -519,8 +570,9 @@ var errNoSocket = errors.New("no socket to the chat's relay instance")
 
 // answer is where one chat's parts go: the socket it is on.
 type answer struct {
-	l  *link
-	on *sock // counted in on.users while the chat runs
+	l       *link
+	on      *sock // counted in on.users while the chat runs
+	counted bool  // a refusal is one frame and is not counted
 }
 
 // part sends one frame on the chat's socket. Only when that socket is gone does the answer move,
@@ -535,7 +587,7 @@ func (a *answer) part(ctx context.Context, f Frame) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if next := a.l.move(a.on); next != nil {
+		if next := a.l.move(a.on, a.counted); next != nil {
 			a.on = next
 			continue
 		}
@@ -554,13 +606,15 @@ func (a *answer) part(ctx context.Context, f Frame) error {
 
 // move hands a chat from a socket that failed to the newest open socket to the same instance, or
 // returns nil when there is none yet.
-func (l *link) move(from *sock) *sock {
+func (l *link) move(from *sock, counted bool) *sock {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i := len(l.socks) - 1; i >= 0; i-- {
 		if s := l.socks[i]; s != from && s.instance == from.instance {
-			from.users--
-			s.users++
+			if counted {
+				from.users--
+				s.users++
+			}
 			return s
 		}
 	}

@@ -229,6 +229,7 @@ func TestHostListTakesOnlyWssToANamedHost(t *testing.T) {
 		"ws://relay-a.example":       false,
 		"https://relay-a.example":    false,
 		"wss://relay-a.example:8443": false,
+		"wss://relay-a.example:443":  true,
 		"wss://relay-b.example":      false,
 		"wss://relay-a.example.evil": false,
 		"wss://":                     false,
@@ -258,7 +259,7 @@ func TestA4001StopsTheLinkUntilWedgeHandsOutANewToken(t *testing.T) {
 	r.next(t)
 }
 
-func TestASocketIsRenewedBeforeTheOldOneClosesAndAnAnswerMovesToIt(t *testing.T) {
+func TestASocketIsRenewedWhileAnAnswerStaysWholeOnTheSocketItCameOn(t *testing.T) {
 	r := newRelay(t, "rev-1", "relay-tok")
 	c := client(t, &words{gap: 40 * time.Millisecond})
 	c.Renew = 100 * time.Millisecond
@@ -269,6 +270,7 @@ func TestASocketIsRenewedBeforeTheOldOneClosesAndAnAnswerMovesToIt(t *testing.T)
 	// Read every frame on whichever socket it arrives; the answer must be whole and in order.
 	frames := make(chan Frame, 64)
 	var wg sync.WaitGroup
+	var onOthers atomic.Int32
 	read := func(ws *websocket.Conn) {
 		defer wg.Done()
 		for {
@@ -278,6 +280,9 @@ func TestASocketIsRenewedBeforeTheOldOneClosesAndAnAnswerMovesToIt(t *testing.T)
 			}
 			var f Frame
 			_ = json.Unmarshal(b, &f)
+			if ws != first {
+				onOthers.Add(1)
+			}
 			frames <- f
 		}
 	}
@@ -320,7 +325,76 @@ func TestASocketIsRenewedBeforeTheOldOneClosesAndAnAnswerMovesToIt(t *testing.T)
 		t.Fatalf("answer = %v", got)
 	}
 	if opened.Load() < 2 {
-		t.Fatalf("only %d renewals while answering: the answer never moved", opened.Load())
+		t.Fatalf("only %d renewals while answering", opened.Load())
+	}
+	if onOthers.Load() != 0 {
+		t.Fatalf("%d parts went on a newer socket while the first was open", onOthers.Load())
+	}
+}
+
+func TestWhenTheChatsSocketClosesTheRestOfTheAnswerMovesToANewerOne(t *testing.T) {
+	r := newRelay(t, "rev-1", "relay-tok")
+	// Slow enough to outlast the pause before a socket asked for this soon after the last one.
+	c := client(t, &words{gap: 400 * time.Millisecond})
+	c.Update(State{Relays: []string{r.addr()}, Token: "relay-tok"})
+	first := r.next(t)
+	connected(t, c)
+	send(t, first, Frame{T: "chat", ID: "c1", Body: json.RawMessage(`{"say":"a b c d e f g h"}`)})
+	if f := recv(t, first); f.T != "chunk" || f.Data != "a" {
+		t.Fatalf("frame = %+v", f)
+	}
+	// A newer socket to the same instance, then the chat's own socket goes.
+	c.mu.Lock()
+	l := c.links[firstLink(c)]
+	c.mu.Unlock()
+	l.poke()
+	second := r.next(t)
+	_ = first.Close(websocket.StatusGoingAway, "gone")
+	var got []string
+	for {
+		f := recv(t, second)
+		if f.T == "end" {
+			break
+		}
+		if f.T != "chunk" {
+			t.Fatalf("frame = %+v", f)
+		}
+		got = append(got, f.Data)
+	}
+	// Words written into the closing socket may be lost with it; what moved is in order and ends it.
+	if len(got) == 0 || got[len(got)-1] != "h" || !strings.Contains("bcdefgh", strings.Join(got, "")) {
+		t.Fatalf("moved = %v", got)
+	}
+}
+
+func firstLink(c *Client) string {
+	for u := range c.links {
+		return u
+	}
+	return ""
+}
+
+// The relay says hello, then at once asks for another socket, as an instance being replaced
+// does until traffic moves.
+func TestARelayAskingEveryNewSocketToReconnectIsNotHammered(t *testing.T) {
+	var dials atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		dials.Add(1)
+		ws, err := websocket.Accept(w, q, nil)
+		if err != nil {
+			return
+		}
+		send(t, ws, Frame{T: "hello", Msg: "draining"})
+		send(t, ws, Frame{T: "reconnect"})
+		<-q.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	c := client(t, &words{})
+	c.Update(State{Relays: []string{strings.Replace(srv.URL, "http://", "ws://", 1)}, Token: "relay-tok"})
+	time.Sleep(1500 * time.Millisecond)
+	// Waits of 0.5–1 s, then 1–2 s: two or three dials, never a spin of hundreds.
+	if n := dials.Load(); n > 4 {
+		t.Fatalf("%d dials in 1.5 s", n)
 	}
 }
 
