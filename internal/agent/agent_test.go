@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ligaxai/ligax-node/internal/host"
+	"github.com/ligaxai/ligax-node/internal/relay"
 	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/state"
 	"github.com/ligaxai/ligax-node/internal/wedge"
@@ -59,7 +60,7 @@ func (f *fakeWedge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			refuse(403, "removed")
 		default:
 			json.NewEncoder(w).Encode(protocol.TokenAnswer{Protocol: 1, AccessToken: "a", RelayToken: "r",
-				ExpiresIn: 3600, Now: time.Now().UTC().Format(time.RFC3339)})
+				Relays: []string{"wss://relay-a.test"}, ExpiresIn: 3600, Now: time.Now().UTC().Format(time.RFC3339)})
 		}
 	case "/machines/agent/v1/heartbeat":
 		if f.state == "removed" {
@@ -185,6 +186,34 @@ func TestPauseAndPolicyGoInTheHeartbeat(t *testing.T) {
 	hb := r.wedge.beats[0]
 	if !hb.Paused || hb.Limits == nil || !hb.Limits.NoChat || hb.Limits.NoTraining || hb.Limits.MemoryCap != 2<<30 {
 		t.Fatalf("heartbeat = %+v %+v", hb, hb.Limits)
+	}
+}
+
+type relays struct{ got []relay.State }
+
+func (r *relays) Update(st relay.State) { r.got = append(r.got, st) }
+
+func TestTheRelaysHearTheTokenAndWhetherChatIsAllowedAndCloseOnRemoval(t *testing.T) {
+	r := newRig(t)
+	rec := &relays{}
+	r.agent.Relay = rec
+	r.wedge.set("approved")
+	r.agent.Store.SetPaused(true)
+	os.WriteFile(r.agent.PolicyPath, []byte("no_chat: true\n"), 0o600)
+	r.run(1)
+	if len(rec.got) != 1 {
+		t.Fatalf("updates = %+v", rec.got)
+	}
+	st := rec.got[0]
+	if st.Token != "r" || len(st.Relays) != 1 || st.Relays[0] != "wss://relay-a.test" || !st.NoChat || !st.Paused {
+		t.Fatalf("state = %+v", st)
+	}
+	r.wedge.set("removed")
+	if err := r.run(2); !errors.Is(err, ErrRemoved) {
+		t.Fatalf("err = %v", err)
+	}
+	if last := rec.got[len(rec.got)-1]; last.Token != "" || len(last.Relays) != 0 {
+		t.Fatalf("a removed machine kept its relays: %+v", last)
 	}
 }
 

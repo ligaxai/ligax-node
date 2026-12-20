@@ -298,6 +298,15 @@ The machine keeps a WebSocket to **each** relay in `relays`, at `GET {relay}/v1/
   gets `cancel` for that chat.
 - A relay closes the socket of a machine that was removed with close code `4001`; the machine then asks for a
   token, gets `removed`, and stops (R2.3).
+- The machine's `error` codes: `not_serving` (it runs no model for chat), `no_chat` (its own policy file says
+  so, or cannot be read), `machine_paused` (paused at the machine), `busy` (16 chats already answering),
+  `model_error` (the local model server failed it). Each is sent at once, before any `chunk`, except
+  `model_error`, which may follow some.
+- An answer stays on the socket its chat came on while that socket is open, which is kept until the answer
+  ends; only when it closes do the remaining parts move to the newest socket to the same instance. The relay
+  reads each socket on its own, so parts on two open sockets could reach the caller out of order.
+- The relay addresses come from Wedge, but the program connects only to hosts built into it
+  (`-X main.relayHosts=…`); a build without release keys also takes `LIGAX_TEST_RELAY_HOSTS`.
 - A machine connects only with `relay_token`. A relay that receives a frame for a chat it does not hold, or from a
   machine the chat was not sent to, drops it.
 
