@@ -299,10 +299,12 @@ func TestAPackServesOnTheSocketsPackExecGives(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The port from the listener, as the program does (runs.OpenServePort): the socket handed down is
+		// used for nothing else first.
+		port := ln.Addr().(*net.TCPAddr).Port
 		f, _ := ln.(*net.TCPListener).File()
 		ln.Close()
 		defer f.Close()
-		port := portOf(t, f)
 		cmd := exec.Command(packBin, "serve")
 		cmd.Env = append(engine.SafeEnv(), "SERVE_LLAMACPP_SERVER="+llamaBin,
 			"LIGAX_LISTEN_FD="+passListener(t, cmd, f), "LIGAX_INNER_SOCKET="+sock)
@@ -334,14 +336,4 @@ func TestAPackServesOnTheSocketsPackExecGives(t *testing.T) {
 	if !strings.Contains(line, `"error"`) || !strings.Contains(line, "is not 127.0.0.1") {
 		t.Fatalf("a socket on every address was used: %s", line)
 	}
-}
-
-func portOf(t *testing.T, f *os.File) int {
-	t.Helper()
-	ln, err := net.FileListener(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
 }
