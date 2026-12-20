@@ -41,10 +41,12 @@ links and special files, links that point up or out of their folder (and any lin
 written through a link, and a Mac's `._` metadata entries (archive with `COPYFILE_DISABLE=1`). Setuid, setgid and
 sticky bits are dropped, entry times kept, and the unpacked tree is made read-only; before every run it is checked
 file by file against what was unpacked, and unpacked again on any change, so a pack must never write inside itself
-(a Python pack runs `python -I -B`: `-I` drops `PYTHONDONTWRITEBYTECODE`, so `-B` is what stops bytecode). The pack runs as the program's own user with that user's rights and
-network: a container's isolation does not exist there (R6a.7). On Windows it runs in a Job Object that ends with the
-program, with a memory limit; on a Mac it starts through `ligax-node pack-exec`, which records its pid so a pack left
-by a program that was killed is ended by the next one.
+(a Python pack runs `python -I -B`: `-I` drops `PYTHONDONTWRITEBYTECODE`, so `-B` is what stops bytecode). The pack runs as the program's own user. On a Mac it starts through
+`ligax-node pack-exec`, which records its pid (so a pack left by a program that was killed is ended by the next
+one), moves into the run's output folder and runs it in a sandbox: no network (a `serve-` pack may listen on the
+loopback), writing only to the run's output folder and the temp folder, and nothing of the home or state folders
+beyond the pack and the run's own folders. On Windows it runs in a Job Object that ends with the program, with a
+memory limit, but with the service account's rights and network: Windows is the weakest of the three (R6a.7).
 Either way, the digest or hash a machine may run comes from the **release list signed with the release key**
 (M8), never from anything Wedge's order key signs: a taken-over Wedge can switch a pairing of engine and
 hardware off (R1.4), but cannot choose or downgrade the code that runs.

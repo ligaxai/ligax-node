@@ -51,9 +51,12 @@ const (
 // hash, unpacked once into Dir/<hash>, and made read-only; every Pull checks the unpacked tree file by file
 // against the manifest written when it was unpacked, and unpacks it again when anything differs.
 //
-// A native pack has no container around it: it reads and writes what this program's user can, and no
-// memory cap holds it on a Mac (Windows puts it in a Job Object with one, engine.Pack.MemoryLimit). The
-// packs are LigaX's own, signed releases; the memory guard (R1.11) still watches the machine.
+// A native pack has no container around it. On a Mac pack-exec starts it in a sandbox: no network, no
+// writing outside the run's output folder and the temp folder, and nothing of the program's state folder or
+// the person's home folder but the pack and the run's own folders (native_darwin.go). On Windows it runs as
+// the program's service account, with that account's rights and network (R6a.7). No memory cap holds it on
+// a Mac (Windows puts it in a Job Object with one, engine.Pack.MemoryLimit). The packs are LigaX's own,
+// signed releases; the memory guard (R1.11) still watches the machine.
 type Native struct {
 	Dir string // <state>/packs
 	// Exe is this program. On a Mac each pack starts through `Exe pack-exec`, which writes the pack's pid
@@ -169,9 +172,9 @@ func (n *Native) Pull(ctx context.Context, ref string) error {
 	return nil
 }
 
-// Command is pack.json's command, found inside the pack's folder. Mounts are not needed: a native pack
-// sees the machine's own paths.
-func (n *Native) Command(ref, name string, _ []Mount) ([]string, error) {
+// Command is pack.json's command, found inside the pack's folder. A native pack sees the machine's own
+// paths; on a Mac the mounts are the only folders of the program's own it may open (pack-exec's sandbox).
+func (n *Native) Command(ref, name string, mounts []Mount) ([]string, error) {
 	m := packRef.FindStringSubmatch(ref)
 	if m == nil {
 		return nil, CheckPack(ref)
@@ -197,7 +200,18 @@ func (n *Native) Command(ref, name string, _ []Mount) ([]string, error) {
 	}
 	cmd := append([]string{filepath.Join(dest, man.Root, filepath.FromSlash(rel))}, pj.Command[1:]...)
 	if n.Exe != "" {
-		cmd = append([]string{n.Exe, "pack-exec", n.Dir, name, "--"}, cmd...)
+		wrap := []string{n.Exe, "pack-exec", n.Dir, name, "--read", dest}
+		if strings.HasPrefix(pj.Name, "serve-") {
+			wrap = append(wrap, "--listen") // a model server answers the program on 127.0.0.1 (engine/SPEC.md)
+		}
+		for _, m := range mounts {
+			if m.Write {
+				wrap = append(wrap, "--write", m.Path)
+			} else {
+				wrap = append(wrap, "--read", m.Path)
+			}
+		}
+		cmd = append(append(wrap, "--"), cmd...)
 	}
 	return cmd, nil
 }

@@ -38,16 +38,43 @@ func killRecorded(pidFile string) {
 	_ = syscall.Kill(pid, syscall.SIGKILL)
 }
 
-// PackExec is the hidden `ligax-node pack-exec <packs folder> <run name> -- <command…>` a Mac's packs start
-// through (Native.Exe). It writes its own pid and start time to <packs folder>/run-<name>.pid, then becomes
-// the pack: the same process, so the engine's process group, stop line and kill reach the pack as before.
-// It writes nowhere but a fresh run-<name>.pid in the program's own packs folder, and a pack whose pid
-// could not be written never runs.
+// PackExec is the hidden `ligax-node pack-exec <packs folder> <run name> [--read P]… [--write P]… --
+// <command…>` a Mac's packs start through (Native.Exe). It writes its own pid and start time to
+// <packs folder>/run-<name>.pid, then becomes the pack, confined on a Mac to the folders named (confine):
+// the same process, so the engine's process group, stop line and kill reach the pack as before. It writes
+// nowhere but a fresh run-<name>.pid in the program's own packs folder, and a pack whose pid could not be
+// written, or that could not be confined, never runs.
 func PackExec(args []string) error {
-	if len(args) < 4 || args[2] != "--" {
-		return errors.New("usage: ligax-node pack-exec <packs folder> <run name> -- <command…>")
+	usage := errors.New("usage: ligax-node pack-exec <packs folder> <run name> [--listen] [--read P]… [--write P]… -- <command…>")
+	if len(args) < 4 {
+		return usage
 	}
-	dir, name, cmd := args[0], args[1], args[3:]
+	dir, name := args[0], args[1]
+	var reads, writes, cmd []string
+	listen := false
+	for i := 2; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--":
+			cmd = args[i+1:]
+		case a == "--listen":
+			listen = true
+			continue
+		case (a == "--read" || a == "--write") && i+1 < len(args) && filepath.IsAbs(args[i+1]):
+			if a == "--read" {
+				reads = append(reads, args[i+1])
+			} else {
+				writes = append(writes, args[i+1])
+			}
+			i++
+			continue
+		default:
+			return usage
+		}
+		break
+	}
+	if len(cmd) == 0 {
+		return usage
+	}
 	if err := packsFolder(dir); err != nil {
 		return err
 	}
@@ -56,6 +83,10 @@ func PackExec(args []string) error {
 	}
 	if !filepath.IsAbs(cmd[0]) {
 		return errors.New("a pack's command must be a full path")
+	}
+	run, err := confine(dir, reads, writes, listen, cmd)
+	if err != nil {
+		return err
 	}
 	start, ok := procStart(os.Getpid())
 	if !ok {
@@ -77,7 +108,15 @@ func PackExec(args []string) error {
 		_ = os.Remove(tmp.Name())
 		return fmt.Errorf("the pack's pid could not be kept: %w", err)
 	}
-	err = syscall.Exec(cmd[0], cmd, os.Environ())
+	// The pack starts in its run's output folder (or /), never in a folder its sandbox closes: a library
+	// asking for the current folder would fail there.
+	wd := "/"
+	if len(writes) > 0 {
+		wd = writes[0]
+	}
+	if err = os.Chdir(wd); err == nil {
+		err = syscall.Exec(run[0], run, os.Environ())
+	}
 	_ = os.Remove(p)
 	return err
 }
