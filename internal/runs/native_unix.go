@@ -38,19 +38,21 @@ func killRecorded(pidFile string) {
 	_ = syscall.Kill(pid, syscall.SIGKILL)
 }
 
-// PackExec is the hidden `ligax-node pack-exec <packs folder> <run name> [--read P]… [--write P]… --
+// PackExec is the hidden `ligax-node pack-exec <packs folder> <run name> [--read P]… [--write P]… [--serve PORT] [--inner PORT] --
 // <command…>` a Mac's packs start through (Native.Exe). It writes its own pid and start time to
 // <packs folder>/run-<name>.pid, then becomes the pack, confined on a Mac to the folders named (confine):
 // the same process, so the engine's process group, stop line and kill reach the pack as before. It writes
 // nowhere but a fresh run-<name>.pid in the program's own packs folder, and a pack whose pid could not be
 // written, or that could not be confined, never runs.
 func PackExec(args []string) error {
-	usage := errors.New("usage: ligax-node pack-exec <packs folder> <run name> [--read P]… [--write P]… -- <command…>")
+	usage := errors.New("usage: ligax-node pack-exec <packs folder> <run name> [--read P]… [--write P]… " +
+		"[--serve PORT] [--inner PORT] -- <command…>")
 	if len(args) < 4 {
 		return usage
 	}
 	dir, name := args[0], args[1]
 	var reads, writes, cmd []string
+	var ports Ports
 	for i := 2; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "--":
@@ -60,6 +62,18 @@ func PackExec(args []string) error {
 				reads = append(reads, args[i+1])
 			} else {
 				writes = append(writes, args[i+1])
+			}
+			i++
+			continue
+		case (a == "--serve" || a == "--inner") && i+1 < len(args):
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil || n == 0 {
+				return usage
+			}
+			if a == "--serve" {
+				ports.Front = n
+			} else {
+				ports.Inner = n
 			}
 			i++
 			continue
@@ -80,7 +94,10 @@ func PackExec(args []string) error {
 	if !filepath.IsAbs(cmd[0]) {
 		return errors.New("a pack's command must be a full path")
 	}
-	run, err := confine(dir, reads, writes, cmd)
+	if err := ports.check(); err != nil {
+		return err
+	}
+	run, err := confine(dir, reads, writes, ports, cmd)
 	if err != nil {
 		return err
 	}

@@ -16,6 +16,9 @@ type Request struct {
 	Base     Base      `json:"base"`
 	Adapters []Adapter `json:"adapters"`
 	Port     int       `json:"port"`
+	// InnerPort, when sent, is the port llama-server listens on behind this pack's own; the program picks
+	// it so a Mac sandbox can allow exactly the two (engine/SPEC.md, "serve"). Without it a free one is used.
+	InnerPort int `json:"inner_port"`
 	// MemoryCapBytes is the most the pack may use. llama.cpp has no cap of its own, so a base whose
 	// file is larger is refused before anything loads (SPEC rule 8); the program's guard is the second line.
 	MemoryCapBytes int64 `json:"memory_cap_bytes"`
@@ -67,6 +70,9 @@ func ParseRequest(line []byte) (Request, error) {
 	}
 	if r.Port < 1024 || r.Port > 65535 {
 		return r, bad("port %d is not a user port", r.Port)
+	}
+	if err := checkInner(r.InnerPort, r.Port); err != nil {
+		return r, err
 	}
 	if r.Base.Path == "" {
 		return r, bad("base.path is missing")
@@ -182,4 +188,15 @@ func (rt Router) Rewrite(body []byte) ([]byte, error) {
 	b, _ := json.Marshal(lora)
 	m["lora"] = b
 	return json.Marshal(m)
+}
+
+// checkInner checks an inner_port: none (0), or a user port other than the pack's own.
+func checkInner(inner, port int) *Problem {
+	if inner == 0 {
+		return nil
+	}
+	if inner < 1024 || inner > 65535 || inner == port {
+		return bad("inner_port %d is not a user port of its own", inner)
+	}
+	return nil
 }

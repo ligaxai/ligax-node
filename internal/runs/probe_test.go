@@ -92,3 +92,48 @@ port = ctypes.c_uint()
 kr = lib.bootstrap_look_up(ctypes.c_uint.in_dll(lib, "bootstrap_port"), b"com.apple.nsurlsessiond", ctypes.byref(port))
 print("ok" if kr == 0 else "denied")`},
 }
+
+// servingProbe tries what a serving pack might, inside its sandbox. Args: its front port, its inner port,
+// another free port, an address of another program to connect to.
+func servingProbe(a []string) {
+	try := func(name string, err error) {
+		if err != nil {
+			fmt.Println(name + "=denied")
+		} else {
+			fmt.Println(name + "=ok")
+		}
+	}
+	listen := func(addr string) error {
+		l, err := net.Listen("tcp", addr)
+		if err == nil {
+			go func() {
+				for {
+					c, err := l.Accept()
+					if err != nil {
+						return
+					}
+					c.Close()
+				}
+			}()
+		}
+		return err
+	}
+	try("listen-front", listen("127.0.0.1:"+a[0]))
+	try("listen-inner", listen("127.0.0.1:"+a[1]))
+	try("listen-other", listen("127.0.0.1:"+a[2]))
+	c, err := net.Dial("tcp", "127.0.0.1:"+a[1])
+	if err == nil {
+		c.Close()
+	}
+	try("connect-inner", err)
+	c, err = net.Dial("tcp", "127.0.0.1:"+a[0])
+	if err == nil {
+		c.Close()
+	}
+	try("connect-front", err)
+	c, err = net.Dial("tcp", a[3])
+	if err == nil {
+		c.Close()
+	}
+	try("connect-other", err)
+}

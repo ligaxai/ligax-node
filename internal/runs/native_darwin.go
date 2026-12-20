@@ -45,8 +45,11 @@ const packProfile = `(version 1)
 
 // confine runs cmd inside the pack sandbox, which may read the folders in reads and read and write those in
 // writes (their contents: a write folder itself cannot be moved or replaced, so the program never reads
-// through a link put in its place). A Mac without sandbox-exec runs no pack: it is never started unconfined.
-func confine(packs string, reads, writes []string, cmd []string) ([]string, error) {
+// through a link put in its place). A serving pack may also listen on ports.Front and ports.Inner and connect
+// to ports.Inner on the loopback, nothing else: the sandbox pins the port, not the address (it cannot hold a
+// listener to 127.0.0.1), which CheckListening does. A Mac without sandbox-exec runs no pack: it is never
+// started unconfined.
+func confine(packs string, reads, writes []string, ports Ports, cmd []string) ([]string, error) {
 	if fi, err := os.Stat(sandboxExec); err != nil || !fi.Mode().IsRegular() {
 		return nil, errors.New("this Mac has no " + sandboxExec + ": a pack never runs without its sandbox")
 	}
@@ -75,6 +78,15 @@ func confine(packs string, reads, writes []string, cmd []string) ([]string, erro
 	}
 	profile := packProfile
 	args := []string{sandboxExec, "-D", "STATE=" + state, "-D", "TMP=" + tmp, "-D", "HOME=" + home}
+	if ports.Front != 0 {
+		args = append(args, "-D", "FRONT=localhost:"+strconv.Itoa(ports.Front))
+		profile += `(allow network-bind network-inbound (local tcp (param "FRONT")))` + "\n"
+	}
+	if ports.Inner != 0 {
+		args = append(args, "-D", "INNER=localhost:"+strconv.Itoa(ports.Inner))
+		profile += `(allow network-bind network-inbound (local tcp (param "INNER")))` + "\n"
+		profile += `(allow network-outbound (remote tcp (param "INNER")))` + "\n"
+	}
 	for i, list := range [][]string{reads, writes} {
 		rule := "(allow file-read*"
 		if i == 1 {

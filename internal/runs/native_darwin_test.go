@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -77,5 +78,46 @@ func TestAMacPackIsNotStartedWhenTheProgramCannotBeFound(t *testing.T) {
 	n := &Native{Dir: t.TempDir(), Exe: "", Target: "darwin-arm64", confined: true}
 	if _, err := n.Command("train-mlx-0.1.0.tar.gz@sha256:"+strings.Repeat("0", 64), "ligax-run-1", nil); err == nil {
 		t.Fatal("a command came back with no way to sandbox it")
+	}
+}
+
+// A serving pack may listen on its two ports and reach its inner one, nothing else: no other port, no other
+// program, still no outside network. That it listens on 127.0.0.1 only is CheckListening's to hold.
+func TestAMacServingPackIsConfinedToItsTwoPorts(t *testing.T) {
+	packs := stateWithPacks(t)
+	other := listenOn(t, "127.0.0.1:0")
+	free := func() int {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+	front, inner, spare := free(), free(), free()
+	it := strconv.Itoa
+	cmd := exec.Command(os.Args[0], "pack-exec", packs, "ligax-run-1", "--serve", it(front), "--inner", it(inner),
+		"--", os.Args[0], "serving-probe", it(front), it(inner), it(spare), "127.0.0.1:"+it(other))
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	for _, want := range []string{"listen-front=ok", "listen-inner=ok", "listen-other=denied", "connect-inner=ok",
+		"connect-front=denied", "connect-other=denied"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("want %s in:\n%s", want, b)
+		}
+	}
+	// And without --serve and --inner, the same pack listens nowhere.
+	cmd = exec.Command(os.Args[0], "pack-exec", packs, "ligax-run-1",
+		"--", os.Args[0], "serving-probe", it(front), it(inner), it(spare), "127.0.0.1:"+it(other))
+	b, err = cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	for _, want := range []string{"listen-front=denied", "listen-inner=denied", "connect-inner=denied"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("trainer: want %s in:\n%s", want, b)
+		}
 	}
 }

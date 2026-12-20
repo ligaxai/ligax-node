@@ -106,15 +106,18 @@ func freePort() (int, error) {
 	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
-// startLlama starts llama-server for a base and adapters and waits until it answers /health.
-func startLlama(ctx context.Context, base string, adapters []string) (*llama, error) {
+// startLlama starts llama-server for a base and adapters, on port inner when the program named one (else a
+// free one), and waits until it answers /health.
+func startLlama(ctx context.Context, base string, adapters []string, inner int) (*llama, error) {
 	bin, err := serverBinary()
 	if err != nil {
 		return nil, err
 	}
-	port, err := freePort()
-	if err != nil {
-		return nil, err
+	port := inner
+	if port == 0 {
+		if port, err = freePort(); err != nil {
+			return nil, err
+		}
 	}
 	args := []string{
 		"--model", base,

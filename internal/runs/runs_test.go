@@ -37,6 +37,10 @@ func TestMain(m *testing.M) {
 		sandboxProbe(os.Args[2:])
 		return
 	}
+	if len(os.Args) > 2 && os.Args[1] == "serving-probe" {
+		servingProbe(os.Args[2:])
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "pack-exec" {
 		// As `ligax-node pack-exec`: returns only when it could not become the pack.
 		fmt.Fprintln(os.Stderr, PackExec(os.Args[2:]))

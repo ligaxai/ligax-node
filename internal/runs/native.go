@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -175,9 +176,45 @@ func (n *Native) Pull(ctx context.Context, ref string) error {
 	return nil
 }
 
+// Ports are the loopback ports a serving pack may listen on, both chosen by the program, never by the pack
+// or its pack.json: Front, where the pack answers (the serve request's port), and Inner, where a server it
+// wraps listens behind it (the request's inner_port; serve-llamacpp's llama-server). Either may be 0.
+type Ports struct{ Front, Inner int }
+
+func (p Ports) check() error {
+	for _, n := range []int{p.Front, p.Inner} {
+		if n != 0 && (n < 1024 || n > 65535) {
+			return fmt.Errorf("port %d is not a user port", n)
+		}
+	}
+	if p.Front != 0 && p.Front == p.Inner {
+		return errors.New("a pack's two ports must differ")
+	}
+	return nil
+}
+
 // Command is pack.json's command, found inside the pack's folder. A native pack sees the machine's own
-// paths; on a Mac the mounts are the only folders of the program's own it may open (pack-exec's sandbox).
+// paths; on a Mac the mounts are the only folders of the program's own it may open (pack-exec's sandbox),
+// and it has no network.
 func (n *Native) Command(ref, name string, mounts []Mount) ([]string, error) {
+	return n.command(ref, name, mounts, Ports{})
+}
+
+// ServeCommand is Command for a pack that serves, or a server's selftest: on a Mac its sandbox also lets it
+// listen on the two ports and connect to Inner, nothing else. The sandbox cannot hold a listener to
+// 127.0.0.1, so whoever starts it must also run CheckListening (or WatchListening) on the same ports before
+// it trusts the pack, and while it serves. On Windows the ports change nothing but are checked the same way.
+func (n *Native) ServeCommand(ref, name string, mounts []Mount, ports Ports) ([]string, error) {
+	if ports.Front == 0 && ports.Inner == 0 {
+		return nil, errors.New("a serving pack needs a port")
+	}
+	return n.command(ref, name, mounts, ports)
+}
+
+func (n *Native) command(ref, name string, mounts []Mount, ports Ports) ([]string, error) {
+	if err := ports.check(); err != nil {
+		return nil, err
+	}
 	if n.confined && n.Exe == "" {
 		return nil, errors.New("this program's own path cannot be found, so the pack cannot be started in its sandbox")
 	}
@@ -213,6 +250,12 @@ func (n *Native) Command(ref, name string, mounts []Mount) ([]string, error) {
 			} else {
 				wrap = append(wrap, "--read", m.Path)
 			}
+		}
+		if ports.Front != 0 {
+			wrap = append(wrap, "--serve", strconv.Itoa(ports.Front))
+		}
+		if ports.Inner != 0 {
+			wrap = append(wrap, "--inner", strconv.Itoa(ports.Inner))
 		}
 		cmd = append(append(wrap, "--"), cmd...)
 	}

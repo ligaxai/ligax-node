@@ -19,6 +19,8 @@ type SelftestRequest struct {
 	Bases              []Base `json:"bases"`
 	AgentMessageTokens int    `json:"agent_message_tokens"`
 	MemoryCapBytes     int64  `json:"memory_cap_bytes"`
+	// InnerPort is as in a serve request: where llama-server listens, when the program says.
+	InnerPort int `json:"inner_port"`
 }
 
 // filler is plain text a tokenizer splits evenly; repeated to the length of an agent's message.
@@ -35,6 +37,9 @@ func selftest(ctx context.Context, line []byte) {
 	if len(req.Bases) == 0 {
 		fail("bad_request", "no bases to test")
 	}
+	if p := checkInner(req.InnerPort, 0); p != nil {
+		fail(p.Code, p.Message)
+	}
 	if req.AgentMessageTokens <= 0 {
 		req.AgentMessageTokens = 3000
 	}
@@ -49,7 +54,7 @@ func selftest(ctx context.Context, line []byte) {
 	for i, b := range bases {
 		emit(map[string]any{"t": "progress", "progress": float64(i*100) / float64(len(bases)),
 			"message": "trying " + b.RepoID})
-		ms, err := tryBase(ctx, b, req.AgentMessageTokens, req.MemoryCapBytes)
+		ms, err := tryBase(ctx, b, req.AgentMessageTokens, req.MemoryCapBytes, req.InnerPort)
 		if ctx.Err() != nil {
 			fail("stopped", "stopped during the self-test")
 		}
@@ -84,7 +89,7 @@ func selftest(ctx context.Context, line []byte) {
 }
 
 // tryBase loads one base, asks one agent-length message and returns the time to its first word.
-func tryBase(ctx context.Context, b Base, tokens int, capBytes int64) (int, error) {
+func tryBase(ctx context.Context, b Base, tokens int, capBytes int64, inner int) (int, error) {
 	file, err := BaseFile(b.Path)
 	if err != nil {
 		return 0, err
@@ -92,7 +97,7 @@ func tryBase(ctx context.Context, b Base, tokens int, capBytes int64) (int, erro
 	if st, err := os.Stat(file); err == nil && capBytes > 0 && st.Size() > capBytes {
 		return 0, &Problem{Code: "out_of_memory", Message: "larger than the memory cap"}
 	}
-	l, err := startLlama(ctx, file, nil)
+	l, err := startLlama(ctx, file, nil, inner)
 	if err != nil {
 		return 0, err
 	}

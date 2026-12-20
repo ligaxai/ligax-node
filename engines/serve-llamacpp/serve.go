@@ -44,7 +44,7 @@ func serve(ctx context.Context, req Request) error {
 	if err != nil {
 		return &Problem{Code: "failed", Message: fmt.Sprintf("port %d is taken", req.Port)}
 	}
-	l, err := startLlama(ctx, base, adapters)
+	l, err := startLlama(ctx, base, adapters, req.InnerPort)
 	if err != nil {
 		ln.Close()
 		return err

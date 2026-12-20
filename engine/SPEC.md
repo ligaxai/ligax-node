@@ -47,7 +47,9 @@ one), moves into the run's output folder and runs it in a sandbox: no network at
 (services run outside the sandbox; some make requests for their caller), nothing started outside the sandbox
 (`open`, LaunchServices, Apple events), writing only to the run's output folder and the temp folder (the
 folder itself cannot be moved), and nothing of the home or state folders beyond the pack and the run's own folders.
-A Mac sandbox cannot limit listening to the loopback, so serving on a Mac brings its own rule. On Windows it runs in a Job Object that ends with the program, with a
+A server (`serve`, and a server's `selftest`) may also listen on the request's `port` and `inner_port` and
+connect to `inner_port`, nothing else; the sandbox pins ports, not addresses, so the program checks that only
+`127.0.0.1` listens there, held by the pack or what it started, before it trusts the server and while it serves. On Windows it runs in a Job Object that ends with the program, with a
 memory limit, but with the service account's rights and network: Windows is the weakest of the three (R6a.7).
 Either way, the digest or hash a machine may run comes from the **release list signed with the release key**
 (M8), never from anything Wedge's order key signs: a taken-over Wedge can switch a pairing of engine and
@@ -147,7 +149,9 @@ Events:
  "dir":"/…"}],"port":9412,"memory_cap_bytes":…}
 ```
 
-`port` is free when it is sent. The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
+`port` is free when it is sent. `inner_port`, when sent (in `serve` and in a server's `selftest`), is a second
+free port, for a server the pack runs behind its own (llama-server behind `serve-llamacpp`): on a Mac the
+sandbox allows only these two. The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
 `POST /v1/chat/completions` (streaming, tool calls) on `127.0.0.1:<port>` and nothing the program does not need: no
 route that loads an adapter from a path a caller names. On stop it lets running answers finish, up to the 30 s.
 

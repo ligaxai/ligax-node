@@ -26,8 +26,11 @@ with LigaX's release key, and it answers only on `127.0.0.1` (engine/SPEC.md).
   cannot be moved or replaced, and the program reads the adapter only from inside it, folder by folder, so a link
   swapped in while it reads leads nowhere; and nothing of the person's home folder or the program's own folder (its key, the
   order key it trusts) beyond the pack and the run's own folders. A Mac without `sandbox-exec` runs no pack. A
-  Mac sandbox cannot let a program listen on `127.0.0.1` only, so a model server on a Mac needs its own rule,
-  which comes with serving.
+  model server's sandbox also lets it listen on two ports the program picked (its own and the llama-server
+  behind it) and connect to the second, nothing more. A Mac sandbox can pin a port but not an address, so the
+  program checks the sockets themselves before it sends a server any chat, and every few seconds while it
+  serves: on those ports, only `127.0.0.1`, held by the pack or what it started; anything else ends the pack
+  (the same check runs on Windows).
 - **Windows is the weakest of the three.** There is no container: each pack runs in its own Job Object, so
   nothing it starts can outlive it, under the service's own account rather than as the whole machine. The
   service's folder is open only to administrators and that account. Beyond that, the protection is what may

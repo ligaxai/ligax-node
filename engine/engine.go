@@ -280,6 +280,10 @@ func (r *Run) Broke() []string {
 // Log is the end of what the pack wrote to standard error.
 func (r *Run) Log() string { return r.log.String() }
 
+// Pid is the pack's process id: the root of what it starts, for checks such as which process holds a port
+// (runs.CheckListening). Once the pack has exited it may belong to another process.
+func (r *Run) Pid() int { return r.cmd.Process.Pid }
+
 // Stop asks the pack to stop, then kills it and everything it started after the grace period.
 func (r *Run) Stop() {
 	r.stopMu.Do(func() {

@@ -283,3 +283,21 @@ func TestRefusesBrowsers(t *testing.T) {
 		t.Fatalf("the program's own call must still work, got %d", code)
 	}
 }
+
+// With inner_port, llama-server listens there, so a Mac sandbox can allow exactly the pack's two ports.
+func TestTheInnerPortIsTheOneTheProgramNamed(t *testing.T) {
+	port, inner := freeTestPort(t), freeTestPort(t)
+	for inner == port {
+		inner = freeTestPort(t)
+	}
+	run, _ := running(t, "", map[string]any{"v": 1, "port": port, "inner_port": inner, "memory_cap_bytes": 1 << 30,
+		"base": map[string]any{"repo_id": "Qwen/Qwen3-1.7B", "path": baseFile(t)}})
+	defer run.Stop()
+	if code, got := chat(t, port, "Qwen/Qwen3-1.7B"); code != 200 || got != "base says hi" {
+		t.Fatalf("%d %q", code, got)
+	}
+	if ln, err := net.Listen("tcp", "127.0.0.1:"+itoa(inner)); err == nil {
+		ln.Close()
+		t.Fatal("nothing listens on the inner port")
+	}
+}
