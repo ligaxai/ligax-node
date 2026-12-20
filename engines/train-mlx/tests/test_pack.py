@@ -215,6 +215,43 @@ def test_the_selftest_proves_training_and_names_the_largest_base(base: Path) -> 
     assert end["proved"] == ["train"] and end["train_up_to_b"] == 0.001 and end["run_up_to_b"] is None
 
 
+def test_a_cap_leaves_room_beside_mlx_and_keeps_no_freed_buffers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import mlx.core as mx
+
+    from train_mlx.train import OUTSIDE_MLX, _Cap
+
+    seen: dict[str, int] = {}
+    monkeypatch.setattr(mx, "set_memory_limit", lambda n: seen.__setitem__("memory", n))
+    monkeypatch.setattr(mx, "set_cache_limit", lambda n: seen.__setitem__("cache", n))
+    _Cap(12 << 30)
+    assert seen == {"memory": (12 << 30) - OUTSIDE_MLX, "cache": 0}
+    seen.clear()
+    _Cap(1 << 30)  # a small cap keeps half for MLX rather than nothing
+    assert seen == {"memory": 1 << 29, "cache": 0}
+    seen.clear()
+    _Cap(1)  # a tiny cap is still a cap, never none
+    assert seen == {"memory": 1, "cache": 0}
+    seen.clear()
+    _Cap(None)
+    assert seen == {}
+
+
+def test_a_peak_past_mlx_share_ends_the_run_even_under_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import mlx.core as mx
+
+    from train_mlx.protocol import PackError
+    from train_mlx.train import _Cap
+
+    monkeypatch.setattr(mx, "set_memory_limit", lambda n: None)
+    monkeypatch.setattr(mx, "set_cache_limit", lambda n: None)
+    c = _Cap(12 << 30)
+    assert c.limit is not None
+    monkeypatch.setattr(mx, "get_peak_memory", lambda: c.limit + 1)
+    with pytest.raises(PackError) as e:
+        c.check()
+    assert e.value.code == "out_of_memory"
+
+
 def test_a_cap_smaller_than_the_base_ends_with_out_of_memory(base: Path, tmp_path: Path) -> None:
     events, rc, _ = pack("train", req(base, tmp_path, memory_cap_bytes=1 << 10))
     assert rc != 0 and final(events)["code"] == "out_of_memory"

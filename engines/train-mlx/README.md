@@ -15,8 +15,9 @@ It mirrors [train-torch](../train-torch) on purpose, so the same data gives the 
 - **Stop and resume (R1.10):** a stop lands between micro-batches; the last finished step is saved (adapter,
   optimizer, progress: safetensors and JSON only) and reported. `resume_from` must be a checkpoint in the run's own
   folder, made with the same settings, base and data.
-- **Memory:** the program's cap is MLX's limit and is also checked against the peak after every micro-batch, so the
-  run ends with `out_of_memory` before the Mac runs short.
+- **Memory:** MLX's limit is the program's cap less 1.5 GiB for the rest of the process (half the cap when it is
+  small), its cache of freed buffers is off, and the peak is checked against that limit after every micro-batch, so
+  the run ends with `out_of_memory` before the Mac runs short.
 - **Output:** `mlx-lora` (`adapters.safetensors`, `adapter_config.json`), naming the base by repo and revision. Wedge's
   converter job turns it into PEFT and GGUF with [`adapters/`](../../adapters), proving the answers match (R6a.4).
 - **Package:** `package/package.sh OUT` builds `train-mlx-<version>-darwin-arm64-metal.tar.gz`: a standalone Python
