@@ -31,6 +31,9 @@ func System(ctx context.Context) protocol.System {
 	return s
 }
 
+// Chip is a Mac's; a Linux machine's GPU is its NVIDIA card (GPUs).
+func Chip() string { return "" }
+
 // osName is "Ubuntu 24.04", from os-release's NAME and VERSION_ID; PRETTY_NAME carries point
 // releases and "LTS", which a person comparing machines does not need.
 func osName() string {

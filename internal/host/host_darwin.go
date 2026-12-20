@@ -20,13 +20,20 @@ func System(ctx context.Context) protocol.System {
 	if v, err := exec.CommandContext(ctx, "/usr/bin/sw_vers", "-productVersion").Output(); err == nil {
 		s.OSName = "macOS " + strings.TrimSpace(string(v))
 	}
-	if chip, err := unix.Sysctl("machdep.cpu.brand_string"); err == nil {
-		s.GPU = strings.TrimSpace(chip) // "Apple M1 Max": the GPU is the chip's
-	}
+	s.GPU = Chip() // "Apple M1 Max": the GPU is the chip's
 	if out, err := exec.CommandContext(ctx, "/usr/bin/pmset", "-g", "batt").Output(); err == nil {
 		s.IsLaptop = ptr(strings.Contains(string(out), "InternalBattery"))
 	}
 	return s
+}
+
+// Chip is the Mac's chip ("Apple M1 Max"), which is also its GPU.
+func Chip() string {
+	chip, err := unix.Sysctl("machdep.cpu.brand_string")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(chip)
 }
 
 // Meminfo is the Mac's memory: the total, and what a new program can take, from the system's own "memory

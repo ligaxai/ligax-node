@@ -34,6 +34,9 @@ func System(ctx context.Context) protocol.System {
 	return s
 }
 
+// Chip is a Mac's; a Windows machine's GPU is its NVIDIA card (GPUs).
+func Chip() string { return "" }
+
 // hasBattery reads GetSystemPowerStatus's battery flag: 128 is "no system battery", 255 "cannot tell".
 func hasBattery() *bool {
 	var s struct {

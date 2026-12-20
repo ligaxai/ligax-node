@@ -323,6 +323,9 @@ func run() error {
 				}
 				names = append(names, fmt.Sprintf("%s:%d", g.Name, mem))
 			}
+			if chip := host.Chip(); chip != "" {
+				names = append(names, chip+":0") // a Mac's GPU is its chip, sharing the machine's memory
+			}
 			sort.Strings(names) // a second GPU changed or added changes the key, whatever its slot
 			total := uint64(0)
 			if t, _, ok := host.Meminfo(); ok {
