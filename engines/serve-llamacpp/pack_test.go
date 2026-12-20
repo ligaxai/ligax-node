@@ -288,6 +288,11 @@ func TestRefusesBrowsers(t *testing.T) {
 // 127.0.0.1 socket it opened and passed down (engine/SPEC.md, "serve"); a passed socket on another address
 // is refused, never served.
 func TestAPackServesOnTheSocketsPackExecGives(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Windows cannot hand a socket down by number, and a Windows pack is not sandboxed yet (R6a.7): it
+		// still binds its own port. Passing it down there is the later step SECURITY.md names.
+		t.Skip("sockets are passed down only on Unix")
+	}
 	sockDir, err := os.MkdirTemp("", "lx") // short: a Unix socket's path has a small limit
 	if err != nil {
 		t.Fatal(err)
