@@ -207,7 +207,7 @@ func (m *Manager) Recheck(ctx context.Context) {
 	m.init()
 	m.mu.Lock()
 	m.rechecks++ // a self-test going now began before it: its result is not saved
-	m.cutAt = time.Time{}
+	m.cutAt, m.cuts, m.cutKey = time.Time{}, 0, ""
 	_ = os.Remove(m.selftestPath())
 	m.mu.Unlock()
 	m.Due(ctx)
@@ -264,14 +264,25 @@ func (m *Manager) Due(ctx context.Context) {
 		// write hold the lock Recheck takes, so a recheck cannot land between them.
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if cut || cctx.Err() != nil || m.rechecks != began {
-			if cut && m.rechecks == began { // a recheck that came meanwhile is not made to wait
-				m.cutAt = time.Now()
+		if cut && cctx.Err() == nil && m.rechecks == began {
+			// Cut short again and again with the same machine and bases: it is not the moment, it is the
+			// machine (a desktop never has more free). Saved, so it is not trained on every cutAgainAfter.
+			if m.cutKey != key {
+				m.cuts, m.cutKey = 0, key
 			}
+			m.cuts++
+			if m.cuts < cutsForVerdict {
+				m.cutAt = time.Now() // a recheck that came meanwhile is not made to wait
+				m.Log.Info("self-test cut short: owed again", "times", m.cuts)
+				return
+			}
+			res, cut = tooLittleMemory(), false
+		}
+		if cut || cctx.Err() != nil || m.rechecks != began {
 			m.Log.Info("self-test cut short: owed again")
 			return
 		}
-		m.cutAt = time.Time{}
+		m.cutAt, m.cuts, m.cutKey = time.Time{}, 0, ""
 		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Result: res}); err != nil {
 			m.Log.Error("self-test not saved", "error", err.Error())
 		}
@@ -366,6 +377,15 @@ var errCutShort = &engine.Event{T: "error", Code: "selftest_failed", Reason: "lo
 
 // cutAgainAfter is how long after a self-test cut short the next is tried (a var for tests).
 var cutAgainAfter = 15 * time.Minute
+
+// cutsForVerdict self-tests cut short in a row, on the same machine and bases, about an hour apart, and
+// low memory is the machine's: saved as failed until something changes or a recheck comes.
+const cutsForVerdict = 4
+
+func tooLittleMemory() SelfTest {
+	reason, detail := "low_memory", "The self-test did not have enough free memory to train, several times over an hour."
+	return SelfTest{State: "failed", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}, Reason: &reason, Detail: &detail}
+}
 
 // selftestPack runs one pack's self-test. It returns the result, or the failing event (one is made up
 // when the pack could not start or broke the SPEC).

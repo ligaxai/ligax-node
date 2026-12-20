@@ -95,6 +95,8 @@ type Manager struct {
 	gone      bool
 	rechecks  int       // recheck orders taken: a self-test that began before the last one is not saved
 	cutAt     time.Time // when the last self-test was cut short: the next waits cutAgainAfter
+	cuts      int       // self-tests cut short in a row with cutKey: after cutsForVerdict, low memory is saved
+	cutKey    string
 
 	// Hardware names the machine's GPUs and memory (main: host.System and Memory), read at most every
 	// hwEvery: a self-test proved on other hardware is not sent. Nil: not part of the key (tests).

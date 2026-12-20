@@ -36,10 +36,6 @@ func fakeSelftest() {
 	}
 	largest := 0.0
 	for _, b := range req.Bases {
-		if _, err := os.Stat(filepath.Join(b.Path, "low-memory")); err == nil {
-			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "low_memory", "detail": "even the smallest base did not train"})
-			os.Exit(1)
-		}
 		if _, err := os.Stat(filepath.Join(b.Path, "no-gpu")); err == nil {
 			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "no_gpu", "detail": "no NVIDIA GPU is visible"})
 			os.Exit(1)
@@ -58,6 +54,12 @@ func fakeSelftest() {
 				}
 				time.Sleep(20 * time.Millisecond)
 			}
+		}
+	}
+	for _, b := range req.Bases {
+		if _, err := os.Stat(filepath.Join(b.Path, "low-memory")); err == nil {
+			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "low_memory", "detail": "even the smallest base did not train"})
+			os.Exit(1)
 		}
 	}
 	// Claims more than it was given: the program must cap it at the largest base.
@@ -441,4 +443,58 @@ func TestLowMemoryWithNoCapIsTheMachinesLimit(t *testing.T) {
 	if s := selftestOf(t, r.m); s.Reason == nil || *s.Reason != "low_memory" {
 		t.Fatalf("%+v", s)
 	}
+}
+
+func TestCutShortAgainAndAgainIsSavedAsTheMachinesLowMemory(t *testing.T) {
+	againAtOnce(t)
+	r := newRig(t, "ok") // 80 of 100 GB free: under an idle cap, so each try is cut short
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "low-memory": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Wait()
+	for i := 1; i < cutsForVerdict; i++ {
+		if s := selftestOf(t, r.m); s != nil {
+			t.Fatalf("saved after %d cut short: %+v", i, s)
+		}
+		r.m.Due(context.Background())
+		r.m.Wait()
+	}
+	s := selftestOf(t, r.m)
+	if s == nil || s.State != "failed" || s.Reason == nil || *s.Reason != "low_memory" {
+		t.Fatalf("not told it is too small after %d tries: %+v", cutsForVerdict, s)
+	}
+	// A recheck starts over: owed again, and counted from nothing.
+	r.m.Recheck(context.Background())
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("the first try after a recheck was saved: %+v", s)
+	}
+}
+
+func TestARecheckDuringATestThatIsCutShortIsNotMadeToWait(t *testing.T) {
+	r := newRig(t, "ok")
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000), "low-memory": []byte("x"), "slow-once": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	dir := r.m.baseDir("t/small", "r1")
+	until(t, r.m, "the self-test to start", func() bool { return !gone(filepath.Join(dir, "started")) })
+	r.m.Recheck(context.Background())
+	os.WriteFile(filepath.Join(dir, "release"), nil, 0o600)
+	r.m.Wait()
+	r.m.mu.Lock()
+	waiting := !r.m.cutAt.IsZero()
+	r.m.mu.Unlock()
+	if waiting {
+		t.Fatal("a recheck was made to wait for the back-off")
+	}
+	r.m.Due(context.Background())
+	r.m.mu.Lock()
+	chore := r.m.chore
+	r.m.mu.Unlock()
+	if chore == "" {
+		t.Fatal("the recheck's test did not start at once")
+	}
+	r.m.Wait()
 }
