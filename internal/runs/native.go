@@ -222,9 +222,10 @@ func (n *Native) Command(ref, name string, mounts []Mount) ([]string, error) {
 // nothing: pack-exec opens 127.0.0.1:Port itself, outside the sandbox, and passes it down (LIGAX_LISTEN_FD),
 // and with Inner names a Unix socket for the server behind it (LIGAX_INNER_SOCKET), the one socket the
 // sandbox lets it open. A TCP port in the sandbox could be bound on every address, and a connection taken
-// there kept after the listener is gone (engine/SPEC.md). On Windows there is no sandbox (R6a.7), but the
-// program opens the port all the same (OpenServePort, handed down as engine.Pack.Listener) and names a Unix
-// socket for the inner server, so the pack binds no TCP port; CheckListening checks both systems.
+// there kept after the listener is gone (engine/SPEC.md). On Windows there is no sandbox (R6a.7) and this
+// command is the pack's own: the serve path opens the port (OpenServePort, handed down as
+// engine.Pack.Listener) and names the inner socket (InnerSocket, as LIGAX_INNER_SOCKET) itself, so the pack
+// binds no TCP port; CheckListening checks both systems.
 func (n *Native) ServeCommand(ref, name string, mounts []Mount, s Serving) ([]string, error) {
 	if s.Port == 0 && !s.Inner {
 		return nil, errors.New("a serving pack needs a port or an inner server")

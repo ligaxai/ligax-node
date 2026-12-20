@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -16,12 +15,19 @@ import (
 // address. A real llama-server must bind that socket, answer, and pass the loopback check.
 func TestRealServeOnTheSocketsTheProgramGives(t *testing.T) {
 	f := realOrSkip(t)
-	dir, err := os.MkdirTemp("", "lx") // short: a Unix socket's path has a small limit
+	state, err := os.MkdirTemp("", "lx") // short: a Unix socket's path has a small limit
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
-	sock := filepath.Join(dir, "inner.sock")
+	defer os.RemoveAll(state)
+	native := runs.NewNative(state)
+	if err := os.Mkdir(native.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sock, err := native.InnerSocket("ligax-run-serve")
+	if err != nil {
+		t.Fatal(err)
+	}
 	port := freeTestPort(t)
 	lf, err := runs.OpenServePort(port)
 	if err != nil {

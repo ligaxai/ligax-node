@@ -54,8 +54,9 @@ address, and a connection taken on every address would stay open after the liste
 in `LIGAX_LISTEN_FD`, and refuses it unless it is that address. A server the pack runs behind its own
 (llama-server) listens on the Unix socket named in `LIGAX_INNER_SOCKET`, the only socket the sandbox lets it
 open. On Windows the program does the same without a sandbox: it opens `127.0.0.1:<port>` and the pack
-inherits it (`LIGAX_LISTEN_FD` is then the socket's handle, `engine.Pack.Listener`), and it names a Unix socket
-for the inner server in `LIGAX_INNER_SOCKET`, so a Windows pack binds no TCP port either. Without these
+inherits it (`LIGAX_LISTEN_FD` is then the socket's handle: `runs.OpenServePort`, `engine.Pack.Listener`), and
+it names a Unix socket for the inner server in `LIGAX_INNER_SOCKET` (`runs.Native.InnerSocket`), so a Windows
+pack binds no TCP port either. Without these
 variables (Linux, where a pack is a container, and tests) a pack binds `127.0.0.1:<port>` and its inner
 server's port itself. On Windows it runs in a Job Object that ends with the program, with a
 memory limit, but with the service account's rights and network: Windows is the weakest of the three (R6a.7).

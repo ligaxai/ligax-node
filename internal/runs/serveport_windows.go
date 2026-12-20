@@ -1,8 +1,10 @@
 package runs
 
 import (
+	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 )
 
@@ -19,4 +21,20 @@ func OpenServePort(port int) (*os.File, error) {
 	}
 	defer ln.Close()
 	return ln.(*net.TCPListener).File()
+}
+
+// InnerSocket is where a Windows serving pack's inner server (serve-llamacpp's llama-server) listens: a Unix
+// socket in the packs folder, which only the service's account and administrators may open, named for the
+// run. The serve path sets it as LIGAX_INNER_SOCKET next to OpenServePort's Listener; without it the inner
+// server binds a 127.0.0.1 port of its own. A socket left by an earlier start is removed.
+func (n *Native) InnerSocket(name string) (string, error) {
+	if !runName.MatchString(name) {
+		return "", errors.New("not a run name: " + name)
+	}
+	p := filepath.Join(n.Dir, name+".sock")
+	if len(p) > 100 { // a Unix socket's path holds about 108 bytes
+		return "", errors.New("the packs folder's path is too long for a socket")
+	}
+	_ = os.Remove(p)
+	return p, nil
 }

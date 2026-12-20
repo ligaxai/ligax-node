@@ -18,7 +18,7 @@ type listener struct {
 // CheckListening checks that a serving pack answers on the loopback only: on port there is a listener, and
 // every listener there is on 127.0.0.1 (IPv4 loopback only: not every address, not ::1) and held by root, the
 // pack's own process (engine.Run.Pid), a process it started, or this program (on Windows the program opens
-// the port and hands it down, and the system may name the process that opened it). It looks by port, not by the pack's
+// the port and hands it down, and the system names the process that opened a socket as its holder). It looks by port, not by the pack's
 // processes, so a child that left the pack's process group is still seen; a listener whose parent chain does
 // not reach root (another program that took the port first, or a child whose parent has exited) fails it.
 // On a Mac and on Windows the pack binds nothing and the port was opened on 127.0.0.1 for it (ServeCommand,

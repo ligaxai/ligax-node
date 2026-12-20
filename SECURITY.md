@@ -32,7 +32,9 @@ with LigaX's release key, and it answers only on `127.0.0.1` (engine/SPEC.md).
   socket the sandbox names. Whoever starts a server also checks its port, before any chat and every few seconds
   while it serves: only `127.0.0.1`, held by the pack or what it started.
 - **Serving on Windows:** as on a Mac, the program opens the pack's `127.0.0.1` port itself and the pack
-  inherits it, and llama-server listens on a Unix socket, so the pack opens no TCP port of its own. There is
+  inherits it, and llama-server listens on a Unix socket, so the pack opens no TCP port of its own. The pieces
+  are in place (`engine.Pack.Listener`, `runs.OpenServePort`, `Native.InnerSocket`); the program starts packs
+  serving on customer machines from lane 1's M5, which uses them. Until then no Windows machine serves. There is
   no sandbox, so this is what the pack LigaX ships does, not what it is kept to: the port check still sees a
   listener a pack opened on every address, but not a connection one took and kept after closing it.
 - **Windows is the weakest of the three.** There is no container: each pack runs in its own Job Object, so
