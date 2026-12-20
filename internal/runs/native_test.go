@@ -271,16 +271,27 @@ func TestAPackIsRefusedWhenItsArchiveOrItsDescriptionIsWrong(t *testing.T) {
 	}
 }
 
+// withoutLinks is a pack with no link, which a Windows pack may not hold: for tests about something else.
+func withoutLinks(items []item) []item {
+	var out []item
+	for _, it := range items {
+		if it.link == "" {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 func TestAnArchiveCannotUnpackPastItsLimits(t *testing.T) {
 	n := newNative(t)
 	n.MaxBytes = 1 << 10
-	big := append(goodPack(), item{name: "train-x/big", body: strings.Repeat("x", 2<<10)})
+	big := append(withoutLinks(goodPack()), item{name: "train-x/big", body: strings.Repeat("x", 2<<10)})
 	if err := n.Pull(context.Background(), placed(t, n, "train-x-1.tar.gz", tarGz(t, big))); err == nil || !strings.Contains(err.Error(), "bytes") {
 		t.Fatalf("too many bytes: %v", err)
 	}
 	n = newNative(t)
 	n.MaxEntries = 3
-	if err := n.Pull(context.Background(), placed(t, n, "train-x-1.tar.gz", tarGz(t, goodPack()))); err == nil || !strings.Contains(err.Error(), "entries") {
+	if err := n.Pull(context.Background(), placed(t, n, "train-x-1.tar.gz", tarGz(t, withoutLinks(goodPack())))); err == nil || !strings.Contains(err.Error(), "entries") {
 		t.Fatalf("too many entries: %v", err)
 	}
 	n = newNative(t)
