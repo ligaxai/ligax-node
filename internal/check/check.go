@@ -36,6 +36,8 @@ type Env struct {
 	// Memory is the machine's whole memory in bytes, 0 when unknown; DiskFree the state folder's.
 	Memory   uint64
 	DiskFree *uint64
+	// Driver is the NVIDIA driver version nvidia-smi reports, "" when there is none or it cannot say.
+	Driver string
 	// Reach tries the Wedge address; nil when none is given yet.
 	Reach func(ctx context.Context) error
 }
@@ -71,11 +73,15 @@ func Run(ctx context.Context, e Env) []Problem {
 		add(Note, "No NVIDIA GPU was found (nvidia-smi is missing).",
 			"Install NVIDIA's driver for this GPU; this program never installs or changes it.")
 	}
-	if e.GOOS == "linux" {
-		if _, err := e.LookPath("docker"); err != nil {
-			add(Note, "Docker is not installed; training and serving run in it.",
-				"Install Docker Engine and the NVIDIA Container Toolkit.")
-		}
+	if p := DriverProblem(e.Driver); p != nil {
+		ps = append(ps, *p)
+	}
+	if n := Needs(e); n.Docker {
+		add(Note, "Docker is not installed; training and serving run in it.",
+			"`ligax-node check` in a terminal offers to install it, or install Docker Engine yourself.")
+	} else if n.Toolkit {
+		add(Note, "NVIDIA's Container Toolkit is not installed; without it Docker cannot give a pack the GPU.",
+			"`ligax-node check` in a terminal offers to install it, or follow NVIDIA's install guide.")
 	}
 	if e.Memory > 0 && e.Memory < SmallestBase {
 		add(Note, fmt.Sprintf("This machine has %.0f GiB of memory; the smallest model needs 17 GiB to train.",
