@@ -5,8 +5,8 @@ engine packs' exact hashes. It is signed with the **release key**, which GitHub,
 R6.1). Someone who takes over the repository, the build or Wedge can then stop updates, but cannot choose, add or
 downgrade the code a machine runs.
 
-Status: a draft by lane 2 for lane 1's review (lane 1 builds the signer and CI side in its M8). Fields may change
-before M8 starts; a change after that is a new `format`.
+Status: format 1, drafted by lane 2 and accepted by lane 1 on 2026-12-20 (lane 1 builds the signer, CI and Wedge
+side in its M8). A change to a field from here on is a new `format`.
 
 [`release-list.example.json`](release-list.example.json) is a full example.
 
@@ -77,7 +77,7 @@ is the event to prevent; recovering from one is slow.
 | `programs` | Each program build this list offers, below. The newest version is the current one |
 | `supported` | Every version in `programs`, newest first, at most three: the current one and the two before it (R6.3). The list offers no build it does not support, so a version pulled for a flaw leaves both fields. A program not in `supported` takes no new work (below) |
 | `packs` | Each engine pack, below |
-| `storage` | Where order links may point: `{"host", "name"}` buckets, `protocol.Storage`'s shape (it moves here from the build flags and `join --storage`) |
+| `storage` | Where order links may point: `{"host", "name"}` buckets, `protocol.Storage`'s shape (it moves here from the build flags and `join --storage`). A new LigaX bucket therefore needs a fresh signed list before machines accept links to it: changing Wedge's config is not enough |
 
 Every field is required. An unknown field, a repeated key or a wrong type is refused, at every level, like an order.
 
@@ -113,9 +113,13 @@ for each spec any of them speaks, so none of them is left without one; a program
 
 ## What reads it, and when
 
-**Where it lives.** The signer writes both files to the release address, a public read-only location whose address
-is built into the program and into Wedge's config. Nothing at that address is trusted for being there: every reader
-checks the signature itself.
+**Where it lives.** The release address is a public-read storage bucket whose only writer is the signer's service
+account: no CI or GitHub identity can write it, and Wedge only reads it. CI uploads archives and image digests to a
+separate staging bucket; the signer hashes them again, builds the list, signs it with the release key held in a KMS
+(which GitHub, CI and Wedge cannot use), and writes both files. The address is built into the program and set in
+Wedge's config (the exact address comes with lane 1's M8). Nothing at that address is trusted for being there:
+every reader checks the signature itself. The signer issues a fresh list about once a week, with a new serial and
+dates, so the 45-day expiry leaves several missed runs of slack.
 
 **The program** fetches the list:
 - at start;
@@ -201,7 +205,9 @@ A Linux machine does the same for the images it pulled, by digest.
 ## The install script
 
 The install script is lane 1's M8 (R6.1). It stays about one screen long and public, and it checks the program
-before running it. For Linux the proposal is:
+before running it. For Linux:
+- the script requires OpenSSL 3 (Ubuntu 22.04 and later, Debian 12, RHEL 9), with no fallback to checking a hash
+  alone: on an older system it stops with a plain message pointing to the signed package;
 - the script carries the release public key;
 - it fetches the list and its signature, and checks one signature with
   `openssl pkeyutl -verify -pubin -inkey <key.pem> -rawin -in <msg> -sigfile <sig.bin>` (OpenSSL 3), where `<msg>`
@@ -213,9 +219,9 @@ before running it. For Linux the proposal is:
 On a Mac and on Windows the installer packages are signed by Apple and Microsoft (R6a.9), and the program checks
 the list itself from its first start.
 
-## Open for lane 1
+## Settled with lane 1 (2026-12-20)
 
-1. Where the release address is, and who writes to it.
-2. The 45-day expiry and the 6-hour fetch: whether the signer's schedule fits them.
-3. Whether the Linux script may require OpenSSL 3, or should check the archive's hash only. A hash only trusts the
-   platform's page, as the first install already does.
+1. The release address: a public-read bucket that only the signer writes (above); the exact address comes in M8.
+2. The 45-day expiry and the 6-hour fetch fit a signer that issues a list about weekly.
+3. The Linux script requires OpenSSL 3; lane 1 runs the steps above against a real signed list in M8.
+4. Wedge fetches and checks the list itself, keeps its own highest serial, and uses the same codes (lane 1's M8).
