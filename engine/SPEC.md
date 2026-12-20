@@ -22,13 +22,39 @@ keeps the last part of it for "what went wrong", so it must never hold a prompt,
 A pack comes whole, with its own runtime, so there is no setup step and nothing it downloads itself. On Linux a
 pack is a container image, pulled by digest from LigaX's public registry, whose path is built into the program;
 it runs as a user that is not root, read-only, with no extra rights, no Docker socket and, for trainers, no
-network (R5.5). Where a container cannot reach the GPU (a Mac), a pack is a native folder with its own Python.
+network (R5.5). Where a container cannot reach the GPU (a Mac, Windows), a pack is a native folder with its own
+Python, shipped as a release archive.
 
 How the program runs a container pack (`internal/runs`): `docker run -i --rm --pull never` by digest, as the
 program's own user, `--read-only`, `--network none`, `--cap-drop ALL`, `--security-opt no-new-privileges`, a
 `noexec` tmpfs at `/tmp` and an `exec` tmpfs only at `/var/cache/triton` (Triton compiles kernels there), the GPUs
 when the machine has NVIDIA ones, and three folders at the same paths inside: the base read-only, the run's data
 read-only, and the run's output folder, the only one it can write. The image is pulled ahead of the run, never by it.
+How the program runs a native pack (`internal/runs/native.go`): the pack is named
+`<archive>@sha256:<64 hex>`, the archive (`.tar.gz`, or `.zip` for Windows) already in the state folder's `packs/`,
+put there by the installer or updater; the program never downloads one. Its hash is checked, then it is unpacked
+under caps on bytes and entries. The archive holds one folder named for the pack, with `pack.json` in it:
+`{"name", "version", "target", "command"}`, where `name` is the folder's name and the start of the archive's name,
+`target` is `<GOOS>-<GOARCH>` or that and a build (`darwin-arm64-metal`, `windows-amd64-cuda13`), and `command[0]`
+is a file in the pack (backslashes read as slashes). Refused: absolute paths, `..`, drives and stream names, hard
+links and special files, links that point up or out of their folder (and any link in a Windows pack), anything
+written through a link, and a Mac's `._` metadata entries (archive with `COPYFILE_DISABLE=1`). Setuid, setgid and
+sticky bits are dropped, entry times kept, and the unpacked tree is made read-only; before every run it is checked
+file by file against what was unpacked, and unpacked again on any change, so a pack must never write inside itself
+(a Python pack runs `python -I -B`: `-I` drops `PYTHONDONTWRITEBYTECODE`, so `-B` is what stops bytecode). The pack runs as the program's own user. On a Mac it starts through
+`ligax-node pack-exec`, which records its pid (so a pack left by a program that was killed is ended by the next
+one), moves into the run's output folder and runs it in a sandbox: no network at all (not even listening), no system service but the Metal shader compiler
+(services run outside the sandbox; some make requests for their caller), nothing started outside the sandbox
+(`open`, LaunchServices, Apple events), writing only to the run's output folder and the temp folder (the
+folder itself cannot be moved), and nothing of the home or state folders beyond the pack and the run's own folders.
+A server (`serve`, and a server's `selftest`) binds no port there: the sandbox can pin a port but not its
+address, and a connection taken on every address would stay open after the listener closed. Instead
+`pack-exec` opens `127.0.0.1:<port>` itself and passes it down: the pack answers on the socket whose number is
+in `LIGAX_LISTEN_FD`, and refuses it unless it is that address. A server the pack runs behind its own
+(llama-server) listens on the Unix socket named in `LIGAX_INNER_SOCKET`, the only socket the sandbox lets it
+open. Without these variables (Linux, Windows) a pack binds `127.0.0.1:<port>` and its inner server's port
+itself, as before. On Windows it runs in a Job Object that ends with the program, with a
+memory limit, but with the service account's rights and network: Windows is the weakest of the three (R6a.7).
 Either way, the digest or hash a machine may run comes from the **release list signed with the release key**
 (M8), never from anything Wedge's order key signs: a taken-over Wedge can switch a pairing of engine and
 hardware off (R1.4), but cannot choose or downgrade the code that runs.
@@ -46,7 +72,8 @@ Rules:
    `checkpoint` of its last finished step, without waiting for the step in progress (before its first step it has
    nothing to save and reports none); then it ends with `error` `stopped`. After 30 s the program kills it.
 5. Write every line at once and in UTF-8: a Python pack runs unbuffered (`PYTHONUNBUFFERED=1`) with
-   `PYTHONIOENCODING=utf-8`, which the program sets. A pack gets only a short list of environment variables
+   `PYTHONIOENCODING=utf-8`, and writes no bytecode (`PYTHONDONTWRITEBYTECODE=1`), which the program sets; a pack
+   that runs Python with `-I` loses these, so it opens its own streams as UTF-8, line-buffered, and passes `-B`. A pack gets only a short list of environment variables
    (`PATH`, `HOME`, `USER`, locale, temp folders, `CUDA_VISIBLE_DEVICES`, `LD_LIBRARY_PATH`, and on Windows
    `SYSTEMROOT`, `WINDIR`, `COMSPEC`), never the program's own tokens.
 6. **Everything a pack starts belongs to it.** The program starts each pack in its own process group (on Windows, a Job Object
@@ -126,7 +153,7 @@ Events:
  "dir":"/…"}],"port":9412,"memory_cap_bytes":…}
 ```
 
-`port` is free when it is sent. The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
+`port` is free when it is sent (on a Mac, already open: `LIGAX_LISTEN_FD` above). The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
 `POST /v1/chat/completions` (streaming, tool calls) on `127.0.0.1:<port>` and nothing the program does not need: no
 route that loads an adapter from a path a caller names. On stop it lets running answers finish, up to the 30 s.
 

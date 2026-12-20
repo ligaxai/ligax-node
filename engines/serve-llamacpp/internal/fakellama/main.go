@@ -6,6 +6,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -15,7 +16,7 @@ import (
 
 func main() {
 	fault := os.Getenv("FAKELLAMA_FAULT")
-	port := ""
+	port, host := "", ""
 	var loras []string
 	key := ""
 	for i := 1; i < len(os.Args); i++ {
@@ -23,6 +24,9 @@ func main() {
 		case "--port":
 			i++
 			port = os.Args[i]
+		case "--host":
+			i++
+			host = os.Args[i]
 		case "--lora":
 			i++
 			loras = append(loras, os.Args[i])
@@ -107,7 +111,18 @@ func main() {
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
-	if err := http.ListenAndServe("127.0.0.1:"+port, mux); err != nil {
+	// As llama-server: a host ending in .sock is a Unix socket.
+	var ln net.Listener
+	var err error
+	if strings.HasSuffix(host, ".sock") {
+		ln, err = net.Listen("unix", host)
+	} else {
+		ln, err = net.Listen("tcp", "127.0.0.1:"+port)
+	}
+	if err == nil {
+		err = http.Serve(ln, mux)
+	}
+	if err != nil {
 		os.Exit(1)
 	}
 }

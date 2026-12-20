@@ -1,5 +1,6 @@
 // Package runs carries out training orders (M4c). One run at a time: fetch the base, the data and the
-// held-out set and check each by hash; run the trainer pack in its container under the memory guard;
+// held-out set and check each by hash; run the trainer pack (in its container on Linux, natively from its
+// release archive on a Mac or Windows) under the memory guard;
 // turn its events into reports, kept and sent in order when Wedge is away (R1.9); upload the adapter
 // through links Wedge gives at upload time; and delete the run's files once Wedge took its last report
 // (R5.6). A run the program was told to leave (it was restarted, the machine slept) goes on from its last
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,7 +32,14 @@ const (
 	CodeNoEngine   = "no_engine"
 	CodeNoTraining = "no_training"
 	CodePaused     = "paused"
+	// CodeOnBattery: the machine runs on battery, and a laptop trains only plugged in (R3.4a). A backstop:
+	// the heartbeat's on_mains already keeps Wedge from placing a run here.
+	CodeOnBattery = "on_battery"
 )
+
+// powerEvery is how often the power source is read during a run; it must read battery twice in a row
+// before the run is stopped, so a moment's flicker of the reading stops nothing.
+const powerEvery = 30 * time.Second
 
 // Sender is the part of Wedge's client a run uses.
 type Sender interface {
@@ -43,7 +52,7 @@ type Manager struct {
 	Dir      string // the program's state folder; runs live under runs/, bases under bases/
 	Storage  protocol.Storage
 	Packs    map[string]string // engine name -> image by digest
-	Launcher Launcher          // nil where packs cannot run in a container yet: every train.start is refused
+	Launcher Launcher          // Docker on Linux, Native on a Mac or Windows; nil: every train.start is refused
 	Wedge    Sender
 	Token    func(ctx context.Context) (string, error)
 	HTTP     *http.Client // downloads and uploads; no overall timeout, a base is many GB
@@ -60,6 +69,11 @@ type Manager struct {
 	// KeepAwake keeps the machine from sleeping for lack of anyone at it while a run is carried out (host.KeepAwake).
 	// Nil: not kept awake.
 	KeepAwake func(why string) (release func(), err error)
+	// OnMains says whether the machine runs on mains power (host.OnMains): nil when it cannot tell, which
+	// counts as mains (a desktop). Nil func: never checked.
+	OnMains func() *bool
+	// PowerEvery overrides powerEvery (tests only).
+	PowerEvery time.Duration
 
 	mu     sync.Mutex
 	cur    *active
@@ -73,11 +87,11 @@ type active struct {
 	rec     record
 	resumed bool // carried on after a restart: its order was reported when it was first taken
 	stop    context.CancelFunc
-	why     string // why it is being stopped: stopOwner, stopGuard, stopMoved, or "" (the program is stopping)
+	why     string // why it is being stopped: stopOwner, stopGuard, stopMoved, stopUnplugged, or "" (the program is stopping)
 	state   string
 	prog    int
 	pack    *engine.Run
-	kill    func() // removes the run's container at once; nil until the container's name is known
+	kill    func() // ends the trainer at once (its container, or its native process group); nil until it started
 	// stopOrder is the train.stop order this run is stopping for: its last report carries the order's id,
 	// so Wedge hears the stop was carried out only once the run has stopped.
 	stopOrder string
@@ -91,6 +105,8 @@ const (
 	stopGuard = "guard"  // the memory guard
 	stopMoved = "moved"  // Wedge says the run is on another machine now
 	stopGone  = "remove" // the machine is leaving LigaX
+	// stopUnplugged: the machine went on battery during training (R3.4a).
+	stopUnplugged = "unplugged"
 )
 
 // record is what is kept on disk about the run, so a restarted program can go on with it.
@@ -184,7 +200,45 @@ func (m *Manager) refusal(a protocol.TrainStart) string {
 			return CodeNoTraining
 		}
 	}
+	if m.onBattery() {
+		return CodeOnBattery
+	}
 	return ""
+}
+
+func (m *Manager) onBattery() bool {
+	if m.OnMains == nil {
+		return false
+	}
+	on := m.OnMains()
+	return on != nil && !*on
+}
+
+// watchPower stops the run when the machine has been on battery for two readings in a row.
+func (m *Manager) watchPower(ctx context.Context, a *active) {
+	every := m.PowerEvery
+	if every <= 0 {
+		every = powerEvery
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	low := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if !m.onBattery() {
+			low = 0
+			continue
+		}
+		if low++; low >= 2 {
+			m.Log.Warn("the machine is on battery: training stops, and Wedge starts it again", "job_id", a.rec.Args.JobID)
+			a.halt(stopUnplugged)
+			return
+		}
+	}
 }
 
 // Resume goes on with a run the program was carrying out when it last stopped, if any.
@@ -330,8 +384,26 @@ func (m *Manager) Forget() {
 		cur.halt(stopGone)
 		<-cur.doneCh
 	}
-	_ = os.RemoveAll(filepath.Join(m.Dir, "runs"))
-	_ = os.RemoveAll(filepath.Join(m.Dir, "bases"))
+	ForgetFiles(m.Dir, false)
+}
+
+// ForgetFiles deletes the runs, the bases and the unpacked packs. The release archives the installer put in
+// packs/ stay, since the program cannot fetch them again, unless archives too (uninstall, which must leave
+// the folder empty). An unpacked pack is read-only, so it is made writable first.
+func ForgetFiles(stateDir string, archives bool) {
+	_ = os.RemoveAll(filepath.Join(stateDir, "runs"))
+	_ = os.RemoveAll(filepath.Join(stateDir, "bases"))
+	n := &Native{Dir: filepath.Join(stateDir, "packs")}
+	if archives {
+		n.removeTree(n.Dir)
+		return
+	}
+	entries, _ := os.ReadDir(n.Dir)
+	for _, e := range entries {
+		if !packRef.MatchString(e.Name() + "@sha256:" + strings.Repeat("0", 64)) {
+			n.removeTree(filepath.Join(n.Dir, e.Name())) // an unpacked pack, its manifest, a pid file
+		}
+	}
 }
 
 // Wait returns when the run (if any) has ended, after the program was told to stop.

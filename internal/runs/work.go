@@ -33,6 +33,7 @@ const (
 	codeUploadFailed      = "upload_failed"
 	codeBadUpload         = "bad_upload"
 	codeRunaway           = "runaway"
+	codeInterrupted       = "interrupted"
 )
 
 // plainName is a file name with no folder in it: the only kind an adapter may hold. Weights and their
@@ -153,7 +154,7 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		return
 	}
 	// The pack's own context is ctx: when it ends the pack is asked to stop and saves a checkpoint.
-	run, err := engine.Pack{Command: cmd}.Start(ctx, "train", req)
+	run, err := engine.Pack{Command: cmd, MemoryLimit: uint64(max(limit, 0))}.Start(ctx, "train", req)
 	if err != nil {
 		m.Log.Error("pack start", "error", err.Error())
 		m.fail(a, codeTrainingFailed, "This machine could not start the trainer.")
@@ -161,11 +162,13 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 	}
 	a.mu.Lock()
 	a.pack = run
-	a.kill = func() { m.Launcher.Remove(name) }
+	// Docker's Remove ends the container; a native pack has none, so the pack's own process group (or Job
+	// Object) is killed as well. For Docker that kill reaches only the docker client, already ending.
+	a.kill = func() { m.Launcher.Remove(name); run.Kill() }
 	why := a.why
 	a.mu.Unlock()
 	if why == stopGuard {
-		go m.Launcher.Remove(name) // halted by the guard while the pack was starting
+		go func() { m.Launcher.Remove(name); run.Kill() }() // halted by the guard while the pack was starting
 	}
 
 	started := time.Now()
@@ -179,6 +182,17 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		go g.Run(gctx)
 		var once sync.Once
 		unguard = func() { once.Do(func() { g.Release(); gstop() }) }
+		defer unguard()
+	}
+	// A laptop trains only on mains power (R3.4a). Watched while the trainer runs, as the guard is: unplugged
+	// then, the trainer is asked to stop, and Wedge starts the run again as a new attempt (interrupted), from
+	// the start: this attempt's checkpoint goes with its files. Storing a finished adapter is not stopped.
+	if m.OnMains != nil {
+		pctx, pstop := context.WithCancel(ctx)
+		go m.watchPower(pctx, a)
+		var once sync.Once
+		prev := unguard
+		unguard = func() { once.Do(func() { prev(); pstop() }) }
 		defer unguard()
 	}
 	// A metric point is held until the next one, so a held-out loss the trainer logs on its own line for
@@ -291,6 +305,11 @@ func (m *Manager) stopped(parent context.Context, a *active) {
 	case stopGuard:
 		m.end(a, protocol.Report{State: protocol.RunFailed, Code: codeRunaway,
 			Message: "Training was stopped to keep memory free for the machine's other programs."})
+	case stopUnplugged:
+		// Wedge reads failed with code interrupted as INTERRUPTED: the run starts again, counted against its
+		// restarts, on a machine that is plugged in.
+		m.end(a, protocol.Report{State: protocol.RunFailed, Code: codeInterrupted,
+			Message: "Training stopped because the machine was unplugged from power."})
 	case stopMoved, stopGone:
 		a.mu.Lock()
 		a.ended = true
@@ -347,6 +366,12 @@ func (m *Manager) finish(ctx, parent context.Context, a *active, end engine.Even
 		Adapter    engine.Adapter `json:"adapter"`
 		TokensSeen *int64         `json:"tokens_seen"`
 	}
+	// The output folder itself must still be the real folder the program made: a pack that replaced it with a
+	// link would have the program read and upload files from wherever the link points.
+	if fi, err := os.Lstat(out); err != nil || !fi.IsDir() {
+		m.fail(a, codeTrainingFailed, "The trainer's output folder was replaced.")
+		return
+	}
 	if end.Decode(&res) != nil || res.Adapter.Format == "" || !within(res.Adapter.Dir, out) || len(res.Adapter.Files) == 0 {
 		m.fail(a, codeTrainingFailed, "The trainer's result did not name its adapter.")
 		return
@@ -360,7 +385,7 @@ func (m *Manager) finish(ctx, parent context.Context, a *active, end engine.Even
 			m.fail(a, codeTrainingFailed, "The trainer named an adapter file that is not a plain weights or config file.")
 			return
 		}
-		pf, err := describe(ctx, filepath.Join(res.Adapter.Dir, n))
+		pf, err := describe(ctx, out, filepath.Join(res.Adapter.Dir, n))
 		if err != nil {
 			if m.interrupted(ctx, parent, a) {
 				return
@@ -440,6 +465,7 @@ func (m *Manager) upload1(ctx context.Context, a *active, dir string, files []pr
 	if err != nil {
 		return err
 	}
+	out := filepath.Join(m.runDir(a.rec.Args.JobID, a.rec.Args.Attempt), "out")
 	byName := map[string]protocol.UploadLink{}
 	for _, l := range ans.Links {
 		if err := protocol.CheckLink("uploads.link", l.Link, m.Storage); err != nil {
@@ -452,15 +478,15 @@ func (m *Manager) upload1(ctx context.Context, a *active, dir string, files []pr
 		if !ok {
 			return &wedge.Error{Status: 422, Code: "invalid", Message: "no upload link for " + f.Name}
 		}
-		if err := m.put(ctx, filepath.Join(dir, f.Name), f.Size, l); err != nil && !errors.Is(err, errStored) {
+		if err := m.put(ctx, out, filepath.Join(dir, f.Name), f.Size, l); err != nil && !errors.Is(err, errStored) {
 			return err
 		}
 	}
 	return nil
 }
 
-func (m *Manager) put(ctx context.Context, path string, size int64, l protocol.UploadLink) error {
-	file, fi, err := openRegular(path)
+func (m *Manager) put(ctx context.Context, out, path string, size int64, l protocol.UploadLink) error {
+	file, fi, err := openRegular(out, path)
 	if err != nil {
 		return &wedge.Error{Status: 422, Code: "bad_file", Message: "an adapter file is no longer a plain file"}
 	}
@@ -556,8 +582,8 @@ func (m *Manager) end(a *active, r protocol.Report) {
 
 // describe gives an adapter file's name, size and SHA-256. Only a regular file, no bigger than
 // maxAdapterFile, is read (openRegular).
-func describe(ctx context.Context, path string) (protocol.PlannedFile, error) {
-	f, fi, err := openRegular(path)
+func describe(ctx context.Context, out, path string) (protocol.PlannedFile, error) {
+	f, fi, err := openRegular(out, path)
 	if err != nil {
 		return protocol.PlannedFile{}, err
 	}

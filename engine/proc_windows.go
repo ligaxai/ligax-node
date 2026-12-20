@@ -30,9 +30,10 @@ func ownGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED}
 }
 
-// started puts the suspended pack in a new job and lets it run. On any error the pack is killed.
-func started(cmd *exec.Cmd) error {
-	h, err := newJob()
+// started puts the suspended pack in a new job and lets it run. On any error the pack is killed. memLimit,
+// when not 0, caps the memory the whole job may commit.
+func started(cmd *exec.Cmd, memLimit uint64) error {
+	h, err := newJob(memLimit)
 	if err == nil {
 		err = assign(h, uint32(cmd.Process.Pid))
 		if err != nil {
@@ -50,13 +51,18 @@ func started(cmd *exec.Cmd) error {
 	return nil
 }
 
-func newJob() (windows.Handle, error) {
+func newJob(memLimit uint64) (windows.Handle, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return 0, err
 	}
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if memLimit > 0 {
+		// The whole job's committed memory, not one process's: a trainer's data loaders count too.
+		info.BasicLimitInformation.LimitFlags |= windows.JOB_OBJECT_LIMIT_JOB_MEMORY
+		info.JobMemoryLimit = uintptr(memLimit)
+	}
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		windows.CloseHandle(job)

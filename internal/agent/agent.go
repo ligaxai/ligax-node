@@ -54,6 +54,8 @@ type Agent struct {
 	Sleep func(ctx context.Context, d time.Duration) error
 	// Runs carries out training orders. Nil: they are refused as not in this version.
 	Runs *runs.Manager
+	// OnMains reads the power source for the heartbeat (host.OnMains). Nil: not reported.
+	OnMains func() *bool
 
 	window  host.Window
 	status  state.Status
@@ -176,7 +178,15 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		Running:  a.running(),
 		Paused:   a.Store.Paused(),
 		Limits:   limits,
+		OnMains:  a.onMains(),
 	}
+}
+
+func (a *Agent) onMains() *bool {
+	if a.OnMains == nil {
+		return nil
+	}
+	return a.OnMains()
 }
 
 func (a *Agent) running() []protocol.Running {

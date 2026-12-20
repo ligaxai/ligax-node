@@ -113,6 +113,10 @@ type Pack struct {
 	// Watch, when set, sees every line the pack wrote to standard output and every piece of its
 	// standard error, as they come (conformance checks all of it for training and chat text).
 	Watch func(stream string, b []byte)
+	// MemoryLimit, when set, is the most memory the pack and everything it starts may commit together. Windows
+	// enforces it on the pack's Job Object (an allocation past it fails); elsewhere it is ignored, and the memory
+	// guard and the memory_cap_bytes the trainer is asked to keep to are what hold it.
+	MemoryLimit uint64
 }
 
 // safeNames are the only variables a pack inherits when Pack.Env is nil.
@@ -122,7 +126,10 @@ var safeNames = []string{"PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TM
 // SafeEnv is the environment a pack gets by default: a few harmless variables from the program's own,
 // and Python told to write each line at once, in UTF-8 (SPEC "Running a pack").
 func SafeEnv() []string {
-	env := []string{"PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8"}
+	// PYTHONDONTWRITEBYTECODE: a pack is read-only (a native pack's tree is checked file by file before each
+	// run, and Windows does not enforce a read-only folder, so a new __pycache__ would make it unpacked again).
+	// A pack that runs Python with -I loses all three and passes -B itself (engine/SPEC.md).
+	env := []string{"PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "PYTHONDONTWRITEBYTECODE=1"}
 	for _, n := range safeNames {
 		if v, ok := os.LookupEnv(n); ok {
 			env = append(env, n+"="+v)
@@ -214,7 +221,7 @@ func (p Pack) Start(ctx context.Context, verb string, req any) (*Run, error) {
 	}
 	outW.Close() // only the pack holds the write ends now
 	errW.Close()
-	if err := started(cmd); err != nil {
+	if err := started(cmd, p.MemoryLimit); err != nil {
 		_ = cmd.Wait()
 		release(cmd)
 		outR.Close()
@@ -273,6 +280,10 @@ func (r *Run) Broke() []string {
 // Log is the end of what the pack wrote to standard error.
 func (r *Run) Log() string { return r.log.String() }
 
+// Pid is the pack's process id: the root of what it starts, for checks such as which process holds a port
+// (runs.CheckListening). Once the pack has exited it may belong to another process.
+func (r *Run) Pid() int { return r.cmd.Process.Pid }
+
 // Stop asks the pack to stop, then kills it and everything it started after the grace period.
 func (r *Run) Stop() {
 	r.stopMu.Do(func() {
@@ -285,6 +296,16 @@ func (r *Run) Stop() {
 			}
 		}()
 	})
+}
+
+// Kill ends the pack and everything it started at once, without the grace a stop gives: for a run whose
+// machine needs the memory back now. Nothing happens once the pack has exited (its pid may be reused).
+func (r *Run) Kill() {
+	select {
+	case <-r.exited:
+	default:
+		killGroup(r.cmd)
+	}
 }
 
 func (r *Run) push(e Event) {

@@ -19,7 +19,9 @@ const Every = 500 * time.Millisecond
 
 // Memory is one reading: what a new program could take now, out of the whole. ok false means it
 // could not be read, which on its own stops nothing: a guard that stops work because a file was
-// briefly unreadable would make the machine useless, and the trainer's own cap still holds.
+// briefly unreadable would make the machine useless. A Windows trainer still has its Job Object's hard
+// limit then; on Linux and a Mac only the memory_cap_bytes the trainer was asked to keep to, and its own
+// out-of-memory handling, remain.
 type Memory func() (available, total uint64, ok bool)
 
 // Guard watches while a trainer runs. Stop is called once per trainer it guards.

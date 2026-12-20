@@ -70,7 +70,8 @@ case "$goos" in
     sha "$out/$name.zip" >"$out/$name.zip.sha256"; echo "$out/$name.zip"
     ;;
   *)
-    tar -czf "$out/$name.tar.gz" -C "$work/$name" serve-llamacpp
+    # COPYFILE_DISABLE: no hidden ._<name> entries from a Mac's tar, which the launcher refuses.
+    COPYFILE_DISABLE=1 tar -czf "$out/$name.tar.gz" -C "$work/$name" serve-llamacpp
     sha "$out/$name.tar.gz" >"$out/$name.tar.gz.sha256"; echo "$out/$name.tar.gz"
     ;;
 esac

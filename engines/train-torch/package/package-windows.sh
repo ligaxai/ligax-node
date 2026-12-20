@@ -6,8 +6,9 @@
 # (python-build-standalone, pinned in ../PINNED), every dependency from the hash-locked requirements-win-amd64.lock
 # (binary wheels only; torch from PyTorch's CUDA 13.2 index, by hash like the rest), train_torch in its
 # site-packages, and pack.json, which gives the command the program runs:
-#   python\python.exe -I -m train_torch <verb>
-# -I: no PYTHONPATH, no user site, no current folder on the path. Nothing is installed on the customer's machine.
+#   python\python.exe -I -B -m train_torch <verb>
+# -I: no PYTHONPATH, no user site, no current folder on the path. -B: no bytecode written, since the pack is
+# read-only and checked file by file before each run (-I drops PYTHONDONTWRITEBYTECODE). Nothing is installed on the customer's machine.
 # The program runs the pack in its own Job Object (engine/proc_windows.go), so a stop or kill ends Python too.
 # PY_CACHE may name a folder already holding the Python archive; it is checked by sha256 either way. Signing
 # comes after this, in the release workflow (D16).
@@ -51,11 +52,11 @@ find "$site/train_torch" -name '__pycache__' -type d -prune -exec rm -r -- {} +
 "$py" -I -m pip uninstall --quiet --yes pip   # a build tool, not part of the pack
 cat > "$stage/pack.json" <<JSON
 {"name": "train-torch", "version": "$version", "target": "$target",
- "command": ["python\\\\python.exe", "-I", "-m", "train_torch"]}
+ "command": ["python\\\\python.exe", "-I", "-B", "-m", "train_torch"]}
 JSON
 cp "$here/PINNED" "$stage/PINNED"
 # The pack must answer describe from its own Python before it is shipped.
-echo '{"v":1}' | "$py" -I -m train_torch describe | grep -q '"t": *"describe"' || { echo "the pack does not describe itself" >&2; exit 1; }
+echo '{"v":1}' | "$py" -I -B -m train_torch describe | grep -q '"t": *"describe"' || { echo "the pack does not describe itself" >&2; exit 1; }
 
 (cd "$work/$name" && 7z a -tzip -mx=5 -bso0 -bsp0 "$(cygpath -w "$out/$name.zip")" train-torch)
 (cd "$out" && sha "$name.zip" > "$name.zip.sha256")

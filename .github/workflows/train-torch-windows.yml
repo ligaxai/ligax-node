@@ -88,7 +88,8 @@ jobs:
           mk="$RUNNER_TEMP/mk/Scripts/python.exe"
           # The pack reports only an exception's name; import its libraries here so a missing DLL shows its traceback.
           "$py" -I -c "import torch, datasets, peft, transformers, trl, bitsandbytes; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
-          export LIGAX_PACK=$("$mk" -c "import json,sys; print(json.dumps([sys.argv[1], '-I', '-m', 'train_torch']))" "$py")
+          # The command the program runs: pack.json's own, its first word inside the pack (internal/runs/native.go).
+          export LIGAX_PACK=$("$mk" -c "import json,os,sys; c=json.load(open(os.path.join(sys.argv[1],'pack.json')))['command']; c[0]=os.path.normpath(os.path.join(sys.argv[1],c[0])); print(json.dumps(c))" "$(cygpath -w "$run/train-torch")")
           export LIGAX_PACK_BASE=$("$mk" -c "import json,sys; print(json.dumps({'repo_id':'t/tiny','revision':'0'*40,'path':sys.argv[1],'params_b':0.001}))" "$(cygpath -w "$base")")
           LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":4}' \
           LIGAX_PACK_EXPECT_NO_GPU=1 \

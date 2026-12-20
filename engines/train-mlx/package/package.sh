@@ -46,8 +46,9 @@ find "$site/train_mlx" -name '__pycache__' -type d -prune -exec rm -r -- {} +
 cat > "$stage/train-mlx" <<'SH'
 #!/bin/sh
 # The program runs `train-mlx <verb>` (engine/SPEC.md). -I: no PYTHONPATH, no user site, no current folder.
+# -B: no bytecode written; the pack is read-only and checked file by file (-I drops PYTHONDONTWRITEBYTECODE).
 here=$(cd "$(dirname "$0")" && pwd)
-exec "$here/python/bin/python3" -I -m train_mlx "$@"
+exec "$here/python/bin/python3" -I -B -m train_mlx "$@"
 SH
 chmod 755 "$stage/train-mlx"
 cat > "$stage/pack.json" <<JSON
@@ -57,6 +58,9 @@ cp "$here/PINNED" "$stage/PINNED"
 # The pack must answer describe from its own Python before it is shipped.
 echo '{"v":1}' | "$stage/train-mlx" describe | grep -q '"t": *"describe"' || { echo "the pack does not describe itself" >&2; exit 1; }
 
-tar -czf "$out/$name.tar.gz" -C "$work/$name" train-mlx
+# COPYFILE_DISABLE: a Mac's tar otherwise adds a hidden ._<name> entry beside every file (its extended
+# attributes), which the program's launcher refuses (internal/runs/native.go). Checked after, not trusted.
+COPYFILE_DISABLE=1 tar -czf "$out/$name.tar.gz" -C "$work/$name" train-mlx
+"$py" -I -c 'import sys, tarfile; bad = [n for n in tarfile.open(sys.argv[1]).getnames() if n.rsplit("/", 1)[-1].startswith("._")]; sys.exit("the archive holds macOS metadata entries: " + bad[0] if bad else 0)' "$out/$name.tar.gz"
 (cd "$out" && sha "$name.tar.gz" > "$name.tar.gz.sha256")
 echo "$out/$name.tar.gz"

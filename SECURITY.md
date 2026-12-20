@@ -17,7 +17,23 @@ Every engine pack is started by this program only on a signed order, from a rele
 with LigaX's release key, and it answers only on `127.0.0.1` (engine/SPEC.md).
 
 - **Linux:** packs run as container images by digest.
-- **Mac:** packs run as the signed-in person, in their own process group, which the program ends whole.
+- **Mac:** packs run as the signed-in person, in their own process group, which the program ends whole when the
+  pack ends or is stopped (a child that left the group with `setsid` is ended too when the pack is stopped or
+  killed; one left after the pack exits by itself stays in the sandbox, and the program reads nothing through
+  it, below), and in a sandbox (`sandbox-exec`): no network at all, not even
+  listening; no system service but the Metal shader compiler, since services run outside the sandbox and some make
+  requests for their caller (name lookups, background downloads); nothing started outside the sandbox (no `open`,
+  LaunchServices, Apple events or `launchctl`, which would run a program with the person's full rights); no writing outside the run's output folder and the temp folder, and the output folder itself
+  cannot be moved or replaced, and the program reads the adapter only from inside it, folder by folder, so a link
+  swapped in while it reads leads nowhere; and nothing of the person's home folder or the program's own folder (its key, the
+  order key it trusts) beyond the pack and the run's own folders. A Mac without `sandbox-exec` runs no pack. A
+  model server binds no TCP port at all: a Mac sandbox can pin a port but not an address, so the program opens
+  the server's `127.0.0.1` port itself and passes it down, and the llama-server behind it listens on one Unix
+  socket the sandbox names. Whoever starts a server also checks its port, before any chat and every few seconds
+  while it serves: only `127.0.0.1`, held by the pack or what it started.
+- **Serving on Windows rests on the pack LigaX ships, not on a check.** There the pack binds its own port, with
+  no sandbox: the port check sees a listener on every address, but not a connection one took and kept after
+  closing it. Handing the pack a socket the program opened, as on a Mac, is the later fix.
 - **Windows is the weakest of the three.** There is no container: each pack runs in its own Job Object, so
   nothing it starts can outlive it, under the service's own account rather than as the whole machine. The
   service's folder is open only to administrators and that account. Beyond that, the protection is what may
