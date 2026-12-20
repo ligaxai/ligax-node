@@ -101,7 +101,7 @@ OUTSIDE_MLX = 3 << 29  # 1.5 GiB
 
 class _Cap:
     """The memory the program gave this run (SPEC rule 8). MLX treats its limit as a guideline, so the peak is also
-    checked after every micro-batch, and going past the cap ends the run with out_of_memory before the Mac runs
+    checked after every micro-batch, and going past the limit ends the run with out_of_memory before the Mac runs
     short; the program's guard (R1.11) is the second line, not the first.
 
     MLX's share is the cap less what the process holds beside it, and freed buffers go back at once: MLX keeps
@@ -112,8 +112,8 @@ class _Cap:
         import mlx.core as mx
 
         self.cap = cap
-        self.limit = max(cap - OUTSIDE_MLX, cap // 2) if cap else None
-        if self.limit:
+        self.limit = max(cap - OUTSIDE_MLX, cap // 2, 1) if cap else None
+        if self.limit is not None:
             mx.set_memory_limit(self.limit)
             mx.set_cache_limit(0)
         mx.reset_peak_memory()
@@ -121,7 +121,7 @@ class _Cap:
     def check(self) -> None:
         import mlx.core as mx
 
-        if self.limit and mx.get_peak_memory() > self.limit:
+        if self.limit is not None and mx.get_peak_memory() > self.limit:
             raise PackError("out_of_memory", "the run needs more memory than this machine gave it")
 
 
