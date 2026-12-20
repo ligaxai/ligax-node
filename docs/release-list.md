@@ -121,20 +121,34 @@ Wedge's config (the exact address comes with lane 1's M8). Nothing at that addre
 every reader checks the signature itself. The signer issues a fresh list about once a week, with a new serial and
 dates, so the 45-day expiry leaves several missed runs of slack.
 
+Native pack archives are published at the same address, under their archive names. The program fetches one only
+when the list it holds names it and the machine lacks it, reads at most its listed `size`, and keeps it only when
+its SHA-256 is the listed one (`release.Holder.Download`, called from `runs.Native.Pull`); then it is checked and
+unpacked as any pack. Linux image packs are pulled by digest from the registry built into the program.
+
 **The program** fetches the list:
 - at start;
 - when a heartbeat answer names a higher `release_serial` (a hint only: Wedge cannot make a machine take a list it
   could not fetch and check itself);
 - and at least once every 6 hours.
 
-It keeps the last list it took, with its signature, in the state folder, and the highest serial it has taken in a file
-of its own. The floor for the next list is the higher of that file and the held list's serial; a held list with the
-serial file missing is reported in `ligax-node check` and the heartbeat, never read as serial 0. At every start it
-checks the held list's signatures and rules again, but not its dates (`release.Load`):
-a list that has expired since still names the packs the machine runs. From the list it takes:
-- the packs for its own target, which replace today's `join --packs` (kept for test machines, refused once a list
-  has been taken);
-- the storage list, which replaces the `--storage` build flag and `join --storage`.
+It keeps the last list it took with its signature in one file, `release-list.held` (written whole, so a list is
+never paired with another list's signature), and the highest serial it has taken in `release-serial`. The floor for
+the next list is the higher of the two; a held list with the serial file missing is reported (`serial_missing`),
+never read as serial 0, and a held list older than the serial file (an older list put back) is not used. At every
+start it checks the held list's signatures and rules again, but not its dates (`release.Load`): a list that has
+expired since still names the packs the machine runs. From the list it takes:
+- the packs for its own system: per engine, the highest spec it speaks, then the build for its hardware (a Mac its
+  own build; elsewhere a CUDA build when it has an NVIDIA GPU, else `cpu`; an engine with no build for it is left
+  out, so its work is refused `no_engine`) (`release.Choose`);
+- the storage list.
+
+A release build (one with release keys built in) takes both only from the list and refuses `join --packs` and
+`--storage`. A build without keys uses no list: its packs and storage come from those flags, for test machines.
+Until a release build holds a list it takes no work (`no_release_list`).
+
+After it takes a list, it removes the pack archives, unpacked packs and images the list no longer names for its
+system, except the one a run is using (`runs.Manager.Prune`).
 
 A list that fails any check leaves the machine on the list it had, and `ligax-node check` says why.
 
@@ -145,8 +159,14 @@ finishes). It checks this itself, so a Wedge that never sends `update` cannot ke
 **An expired list.** When the list a machine holds expires, it keeps running the packs it has, through restarts too,
 because stopping every customer's work when the signer is late would turn a missed signing into an outage. It installs
 nothing new (no update, no new pack) until it holds a fresh list. `ligax-node check` and the heartbeat say
-`release_list_expired`, so Wedge shows it. That lasts 45 days past the expiry (`MaxStale`); after that the machine
-takes no new work (`release_list_stale`), because it may by then run a version long dropped.
+`release_list_expired`, so Wedge shows it. Packs the held list names can still be fetched: they are the same signed
+code. That lasts 45 days past the expiry (`MaxStale`); after that the machine takes no new work
+(`release_list_stale`), because it may by then run a version long dropped.
+
+**What the heartbeat says.** `list_serial` (the held list's serial) and `release_problem`: `update_needed`,
+`release_list_stale`, `release_list_expired`, `no_release_list`, `serial_missing`, or why the last list fetched was
+refused (the codes above). A machine refuses a `train.start` with the first three it has, so Wedge places no run on
+a machine whose `release_problem` is `update_needed`, `release_list_stale` or `no_release_list`.
 
 **Wedge** reads the same two files from the same address, checks them with the same public keys, and keeps the
 highest serial. It uses the list for:
@@ -195,7 +215,7 @@ program can fetch `Current()` from the release address on its own, which R6.2 br
 ## Packs a machine no longer needs
 
 After a new list is taken, the program removes from `packs/` every archive and unpacked folder that this list does
-not name for this target, except:
+not name for this target (every build and spec of it), except:
 - what a run is using;
 - the packs the running program uses, until a new version has passed its health check, so a machine that goes back
   after a failed update still has its packs.

@@ -119,7 +119,7 @@ refuses orders and reports the clock, so an answer that moved Wedge's time canno
 {"protocol": 1, "version": "0.1.0", "readings": {…}, "models": […], "bases": […], "self_test": {…} | null,
  "running": [{"order_id": "…", "attempt": 1, "state": "training", "progress": 42}],
  "paused": false, "limits": {"no_training": false, "no_chat": false, "memory_cap_bytes": 8589934592} | null,
- "on_mains": true}
+ "on_mains": true, "list_serial": 42, "release_problem": "update_needed"}
 ```
 
 `readings`, `models`, `bases` and `self_test` have the shapes of the same fields in Wedge's machines contract
@@ -127,7 +127,15 @@ refuses orders and reports the clock, so an answer that moved Wedge's time canno
 the machine's own policy file allows (`null`: no limits; `memory_cap_bytes` left out: no cap). Wedge sends no order the limits refuse.
 `on_mains` says whether the machine runs on mains power, and is left out when the machine cannot tell (most
 desktops): a laptop trains only plugged in (R3.4a), so Wedge places no run on a machine with `on_mains: false`.
-`200` → `{"protocol": 1, "orders": [SignedOrder], "next_seconds": 20}`.
+`list_serial` is the serial of the release list the machine holds, and `release_problem` why it cannot use a
+list or takes no new work under it (`update_needed`, `release_list_stale`, `release_list_expired`,
+`no_release_list`, or why the last list it fetched was refused); each is left out when there is nothing to say,
+and both are left out by a test build that uses no list ([`docs/release-list.md`](../docs/release-list.md)). Wedge
+places no run on a machine whose `release_problem` is `update_needed`, `release_list_stale` or `no_release_list`:
+the machine would refuse it.
+`200` → `{"protocol": 1, "orders": [SignedOrder], "next_seconds": 20, "release_serial": 42}`. `release_serial`
+(optional) is the highest list serial Wedge holds: a machine below it fetches the list sooner. It is a hint;
+the machine takes only a list it fetched from the release address and checked itself.
 
 Refusals: `401 token_invalid` (ask for a new token once; if the new one is refused too, wait as for an unreachable
 Wedge), `403 removed` (as for a token). On every route: `422 invalid` (a body Wedge cannot read) and

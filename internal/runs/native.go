@@ -47,8 +47,8 @@ const (
 )
 
 // Native runs packs as this program's own user, without a container (M9): a Mac's MLX trainer and Windows'
-// CUDA trainer. The archive must already be in Dir, put there by the installer or the updater from the
-// release list, or by hand on a test machine: Pull never downloads. Each pack is checked by its archive's
+// CUDA trainer. The archive is in Dir, put there by the installer, fetched by Download from the release
+// address when the signed release list names it, or put there by hand on a test machine. Each pack is checked by its archive's
 // hash, unpacked once into Dir/<hash>, and made read-only; every Pull checks the unpacked tree file by file
 // against the manifest written when it was unpacked, and unpacks it again when anything differs.
 //
@@ -69,6 +69,10 @@ type Native struct {
 	Target     string
 	MaxBytes   int64
 	MaxEntries int
+	// Download fetches an archive the machine does not have yet into dest, from the release address
+	// (release.Holder.Download). Nil: Pull never downloads, and the archive must already be in Dir (a test
+	// machine, or the installer put it there). What it fetched is checked by hash before it is unpacked.
+	Download func(ctx context.Context, archive, dest string) error
 	// confined: packs must start through pack-exec (a Mac); without Exe none starts.
 	confined bool
 
@@ -148,6 +152,11 @@ func (n *Native) Pull(ctx context.Context, ref string) error {
 		n.removeTree(dest)
 	}
 	src := filepath.Join(n.Dir, archive)
+	if _, err := os.Lstat(src); errors.Is(err, fs.ErrNotExist) && n.Download != nil {
+		if err := n.Download(ctx, archive, src); err != nil {
+			return err
+		}
+	}
 	if err := hashFile(ctx, src, sum); err != nil {
 		return err
 	}
