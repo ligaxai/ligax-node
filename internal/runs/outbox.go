@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"sync"
 
 	"github.com/ligaxai/ligax-node/internal/wedge"
@@ -148,10 +149,17 @@ func (o *outbox) pop(r protocol.Report) {
 // sentPoints is how many of now's first points are the end of sent. A merge appends, and the cap trims from
 // the front, so what was sent and still waits is the longest end of sent that now starts with.
 func sentPoints(sent, now []protocol.Metric) int {
-	for k := min(len(sent), len(now)); k > 0; k-- {
-		a, _ := json.Marshal(sent[len(sent)-k:])
-		b, _ := json.Marshal(now[:k])
-		if string(a) == string(b) {
+	enc := func(ps []protocol.Metric) []string {
+		out := make([]string, len(ps))
+		for i, p := range ps {
+			b, _ := json.Marshal(p)
+			out[i] = string(b)
+		}
+		return out
+	}
+	s, n := enc(sent), enc(now) // each point once: this runs under the lock the trainer's reports wait on
+	for k := min(len(s), len(n)); k > 0; k-- {
+		if slices.Equal(s[len(s)-k:], n[:k]) {
 			return k
 		}
 	}
