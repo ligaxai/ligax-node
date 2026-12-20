@@ -90,7 +90,8 @@ func confine(packs string, reads, writes []string, serving Serving, sock string,
 	}
 	// The folders above each allowed one may be looked up, never listed or read: a pack resolving its own path
 	// (a shell's `cd`, Python finding its prefix) stats every parent, and the state folder above the packs is
-	// closed to it. Metadata of those folders alone tells it nothing the path did not.
+	// closed to it. `literal`, so only each folder's own stat shows (its size, link count and times, which hint
+	// at how many entries it has and when they changed); its entries are never listed, read or stat'd.
 	above := map[string]bool{}
 	n := 0
 	for _, list := range [][]string{reads, writes} {
