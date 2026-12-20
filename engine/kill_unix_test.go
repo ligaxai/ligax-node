@@ -57,10 +57,11 @@ func groupGone(pgid int) bool {
 }
 
 // A pack that ends normally leaves nothing behind: a child it started in the background, with its output
-// closed, is ended with it (on Windows the job does this).
+// closed, is ended with it (on Windows the job does this). The pack reads its request first, as every pack
+// does: one that ends before the request is written fails Start with a broken pipe.
 func TestAChildLeftByAPackThatEndedIsEnded(t *testing.T) {
 	p := Pack{Command: []string{"/bin/sh", "-c",
-		`sleep 60 >/dev/null 2>&1 </dev/null & echo $! ; echo '{"t":"result","ok":true}'`}}
+		`read -r _; sleep 60 >/dev/null 2>&1 </dev/null & echo $! ; echo '{"t":"result","ok":true}'`}}
 	r, err := p.Start(context.Background(), "train", map[string]any{"v": 1})
 	if err != nil {
 		t.Fatal(err)
