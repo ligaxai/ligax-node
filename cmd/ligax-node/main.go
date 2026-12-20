@@ -306,6 +306,13 @@ func run() error {
 		KeepAwake: host.KeepAwake,
 		OnMains:   host.OnMains,
 		Version:   version,
+		Hardware: func(ctx context.Context) string {
+			total := uint64(0)
+			if t, _, ok := host.Meminfo(); ok {
+				total = t >> 30 // whole GB: free memory moves, the total does not
+			}
+			return fmt.Sprintf("%s|%d", host.System(ctx).GPU, total)
+		},
 	}
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
 		PolicyPath: policy.Path(), Runs: mgr, OnMains: host.OnMains}

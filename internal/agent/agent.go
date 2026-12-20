@@ -347,14 +347,14 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 	return nil
 }
 
-// refuse logs a train.start as refused with its code, then reports it so.
+// refuse logs an order (a train.start or a prepare) as refused with its code, then reports it so.
 func (a *Agent) refuse(ctx context.Context, token string, log *state.OrderLog, o *protocol.Order, code string) {
 	log.LastSeq = max(log.LastSeq, o.Seq)
 	log.Refused[o.ID] = state.Refusal{Code: code, Until: o.ExpiresAt}
 	if err := a.Store.SaveOrders(*log); err != nil {
 		a.Log.Error("refusal not logged", "order_id", o.ID, "error", err.Error())
 	}
-	a.Log.Info("run refused", "order_id", o.ID, "code", code)
+	a.Log.Info("order refused", "order_id", o.ID, "action", o.Action, "code", code)
 	a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportRefused, Code: code})
 }
 

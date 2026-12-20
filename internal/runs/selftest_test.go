@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ligaxai/ligax-node/protocol"
 )
@@ -152,17 +153,29 @@ func TestNoRunStartsWhileABaseIsFetchedAndNoBaseWhileARunGoes(t *testing.T) {
 
 func TestParamsAreCountedFromTheHeadersAndAJunkFileIsRefused(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "model-00001.safetensors"), safetensors(2_000_000), 0o600)
-	os.WriteFile(filepath.Join(dir, "model-00002.safetensors"), safetensors(2_000_000), 0o600)
-	if got, err := countParams(dir); err != nil || got != 4 {
+	one, two, other := filepath.Join(dir, "model-00001.safetensors"), filepath.Join(dir, "model-00002.safetensors"),
+		filepath.Join(dir, "consolidated.safetensors")
+	os.WriteFile(one, safetensors(2_000_000), 0o600)
+	os.WriteFile(two, safetensors(2_000_000), 0o600)
+	os.WriteFile(other, safetensors(9_000_000), 0o600) // in the folder, not named by the order: not counted
+	if got, err := countParams([]string{one, two}); err != nil || got != 4 {
 		t.Fatalf("got %v %v", got, err)
 	}
-	os.WriteFile(filepath.Join(dir, "model-00003.safetensors"), []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}, 0o600)
-	if _, err := countParams(dir); err == nil {
+	if got, _ := countParams([]string{filepath.Join(dir, "tiny.safetensors")}); got != 0 {
+		t.Fatal("a missing file was given a size")
+	}
+	tiny := filepath.Join(dir, "tiny.safetensors")
+	os.WriteFile(tiny, safetensors(1_000), 0o600)
+	if got, err := countParams([]string{tiny}); err != nil || got != 0.1 {
+		t.Fatalf("a very small base: got %v %v", got, err)
+	}
+	junk := filepath.Join(dir, "junk.safetensors")
+	os.WriteFile(junk, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}, 0o600)
+	if _, err := countParams([]string{junk}); err == nil {
 		t.Fatal("a header size out of range was read")
 	}
-	if _, err := countParams(t.TempDir()); err == nil {
-		t.Fatal("a folder with no weights was given a size")
+	if _, err := countParams(nil); err == nil {
+		t.Fatal("no weights were given a size")
 	}
 }
 
@@ -173,9 +186,76 @@ func TestAMachineThatAllowsNoTrainingRunsNoTrainersSelfTest(t *testing.T) {
 	if code := r.m.Prepare(context.Background(), p); code != "" {
 		t.Fatalf("prepare refused: %s", code)
 	}
-	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "failed" })
+	until(t, r.m, "the base", func() bool { return string(r.m.Bases()) != "[]" })
 	r.m.Wait()
-	if started, _ := r.l.counts(); started != 0 {
+	if started, _ := r.l.counts(); started != 0 || selftestOf(t, r.m) != nil {
 		t.Fatalf("a trainer ran on a machine that allows no training: %d", started)
+	}
+	// The policy changes: the test is owed now, and runs.
+	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{} }
+	r.m.Due(context.Background())
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+func TestAResultProvedOnOtherHardwareIsNotSentAndNoTestRunsOnBattery(t *testing.T) {
+	r := newRig(t, "ok")
+	hw := "GPU A|128"
+	r.m.Hardware = func(context.Context) string { return hw }
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+	hw = "|128" // the GPU is gone
+	r.m.hwAt = time.Time{}
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a result proved with a GPU that is gone was sent: %+v", s)
+	}
+	unplugged := false
+	r.m.OnMains = func() *bool { return &unplugged }
+	r.m.Due(context.Background())
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a self-test ran on battery: %+v", s)
+	}
+}
+
+func TestARecheckDuringASelfTestIsNotAnsweredByIt(t *testing.T) {
+	r := newRig(t, "ok")
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	r.m.init()
+	r.m.mu.Lock()
+	began := r.m.rechecks
+	r.m.mu.Unlock()
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Recheck(context.Background()) // while the base is fetched or the test runs
+	r.m.Wait()
+	r.m.mu.Lock()
+	n := r.m.rechecks
+	r.m.mu.Unlock()
+	if n != began+1 {
+		t.Fatalf("rechecks %d", n)
+	}
+	r.m.Due(context.Background())
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+func TestLeavingEndsABaseFetchAndLeavesNoFiles(t *testing.T) {
+	r := newRig(t, "ok")
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Forget()
+	if !gone(filepath.Join(r.m.Dir, "bases")) {
+		t.Fatal("bases left behind")
+	}
+	if code := r.m.Prepare(context.Background(), p); code == "" {
+		t.Fatal("a base was taken after the machine left")
 	}
 }

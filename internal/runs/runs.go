@@ -77,13 +77,24 @@ type Manager struct {
 	// Version is the program's own version: a self-test proved with another one is not sent (selftest.go).
 	Version string
 
-	mu     sync.Mutex
-	cur    *active
-	chore  string         // "prepare" or "selftest" while one goes: no run starts meanwhile, and no second chore
-	wg     sync.WaitGroup // the chore's goroutine
-	box    *outbox
-	wake   chan struct{}
-	onceOK sync.Once
+	mu    sync.Mutex
+	cur   *active
+	chore string         // "prepare" or "selftest" while one goes: no run starts meanwhile, and no second chore
+	wg    sync.WaitGroup // the chore's goroutine
+	// stopChore ends the chore (the machine is leaving); gone: it left, so no chore starts again.
+	stopChore context.CancelFunc
+	gone      bool
+	rechecks  int // recheck orders taken: a self-test that began before the last one is not saved
+
+	// Hardware names the machine's GPUs and memory (main: host.System and Memory), read at most every
+	// hwEvery: a self-test proved on other hardware is not sent. Nil: not part of the key (tests).
+	Hardware func(ctx context.Context) string
+	hwMu     sync.Mutex
+	hw       string
+	hwAt     time.Time
+	box      *outbox
+	wake     chan struct{}
+	onceOK   sync.Once
 }
 
 // active is the run being carried out.
@@ -388,6 +399,16 @@ func (m *Manager) Forget() {
 		cur.halt(stopGone)
 		<-cur.doneCh
 	}
+	// A base being fetched or a self-test: ended and waited for, so no file is open while it is deleted
+	// (Windows cannot delete one) and no part file is left behind.
+	m.mu.Lock()
+	m.gone = true
+	stop := m.stopChore
+	m.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	m.wg.Wait()
 	ForgetFiles(m.Dir, false)
 }
 
