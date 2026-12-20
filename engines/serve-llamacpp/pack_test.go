@@ -284,15 +284,10 @@ func TestRefusesBrowsers(t *testing.T) {
 	}
 }
 
-// As pack-exec starts it on a Mac: llama-server on the Unix socket it names, and the pack answering on the
-// 127.0.0.1 socket it opened and passed down (engine/SPEC.md, "serve"); a passed socket on another address
-// is refused, never served.
+// As pack-exec starts it on a Mac, and the program on Windows: llama-server on the Unix socket it names, and
+// the pack answering on the 127.0.0.1 socket it opened and passed down (engine/SPEC.md, "serve"); a passed
+// socket on another address is refused, never served.
 func TestAPackServesOnTheSocketsPackExecGives(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		// Windows cannot hand a socket down by number, and a Windows pack is not sandboxed yet (R6a.7): it
-		// still binds its own port. Passing it down there is the later step SECURITY.md names.
-		t.Skip("sockets are passed down only on Unix")
-	}
 	sockDir, err := os.MkdirTemp("", "lx") // short: a Unix socket's path has a small limit
 	if err != nil {
 		t.Fatal(err)
@@ -304,13 +299,15 @@ func TestAPackServesOnTheSocketsPackExecGives(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The port from the listener, as the program does (runs.OpenServePort): the socket handed down is
+		// used for nothing else first.
+		port := ln.Addr().(*net.TCPAddr).Port
 		f, _ := ln.(*net.TCPListener).File()
 		ln.Close()
 		defer f.Close()
-		port := portOf(t, f)
 		cmd := exec.Command(packBin, "serve")
-		cmd.Env = append(engine.SafeEnv(), "SERVE_LLAMACPP_SERVER="+llamaBin, "LIGAX_LISTEN_FD=3", "LIGAX_INNER_SOCKET="+sock)
-		cmd.ExtraFiles = []*os.File{f}
+		cmd.Env = append(engine.SafeEnv(), "SERVE_LLAMACPP_SERVER="+llamaBin,
+			"LIGAX_LISTEN_FD="+passListener(t, cmd, f), "LIGAX_INNER_SOCKET="+sock)
 		in, _ := cmd.StdinPipe()
 		out, _ := cmd.StdoutPipe()
 		if err := cmd.Start(); err != nil {
@@ -339,14 +336,4 @@ func TestAPackServesOnTheSocketsPackExecGives(t *testing.T) {
 	if !strings.Contains(line, `"error"`) || !strings.Contains(line, "is not 127.0.0.1") {
 		t.Fatalf("a socket on every address was used: %s", line)
 	}
-}
-
-func portOf(t *testing.T, f *os.File) int {
-	t.Helper()
-	ln, err := net.FileListener(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
 }

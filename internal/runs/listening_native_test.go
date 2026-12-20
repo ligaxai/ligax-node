@@ -42,7 +42,8 @@ func TestTheListeningCheckReadsTheMachinesSockets(t *testing.T) {
 	if err := CheckListening(os.Getpid(), gone); err == nil || !strings.Contains(err.Error(), "nothing listens") {
 		t.Fatalf("an empty port passed: %v", err)
 	}
-	// A process that is not this one's ancestor does not own this test's port.
+	// A process that is not this one's ancestor does not own this test's port, when this test is not the
+	// program (which may hold a port it opened for a pack).
 	sleeper := exec.Command("sleep", "30")
 	if runtime.GOOS == "windows" {
 		sleeper = exec.Command("ping", "-n", "30", "127.0.0.1")
@@ -51,7 +52,7 @@ func TestTheListeningCheckReadsTheMachinesSockets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { sleeper.Process.Kill(); sleeper.Wait() }()
-	if err := CheckListening(sleeper.Process.Pid, front); err == nil ||
+	if err := checkListening(sleeper.Process.Pid, 0, front); err == nil ||
 		!strings.Contains(err.Error(), "not the pack's") {
 		t.Fatalf("a port held by another process passed: %v", err)
 	}

@@ -53,8 +53,13 @@ address, and a connection taken on every address would stay open after the liste
 `pack-exec` opens `127.0.0.1:<port>` itself and passes it down: the pack answers on the socket whose number is
 in `LIGAX_LISTEN_FD`, and refuses it unless it is that address. A server the pack runs behind its own
 (llama-server) listens on the Unix socket named in `LIGAX_INNER_SOCKET`, the only socket the sandbox lets it
-open. Without these variables (Linux, Windows) a pack binds `127.0.0.1:<port>` and its inner server's port
-itself, as before. On Windows it runs in a Job Object that ends with the program, with a
+open. On Windows the program does the same without a sandbox: it opens `127.0.0.1:<port>` and the pack
+inherits it (`LIGAX_LISTEN_FD` is then the socket's handle: `runs.OpenServePort`, `engine.Pack.Listener`), and
+it names a Unix socket for the inner server in `LIGAX_INNER_SOCKET` (`runs.Native.InnerSocket`), so a Windows
+pack binds no TCP port either (from lane 1's M5, which starts serving on customer machines; until then no
+Windows machine serves). Without these
+variables (Linux, where a pack is a container, and tests) a pack binds `127.0.0.1:<port>` and its inner
+server's port itself. On Windows it runs in a Job Object that ends with the program, with a
 memory limit, but with the service account's rights and network: Windows is the weakest of the three (R6a.7).
 Either way, the digest or hash a machine may run comes from the **release list signed with the release key**
 (M8), never from anything Wedge's order key signs: a taken-over Wedge can switch a pairing of engine and
@@ -154,7 +159,7 @@ Events:
  "dir":"/…"}],"port":9412,"memory_cap_bytes":…}
 ```
 
-`port` is free when it is sent (on a Mac, already open: `LIGAX_LISTEN_FD` above). The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
+`port` is free when it is sent (on a Mac and on Windows, already open: `LIGAX_LISTEN_FD` above). The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
 `POST /v1/chat/completions` (streaming, tool calls) on `127.0.0.1:<port>` and nothing the program does not need: no
 route that loads an adapter from a path a caller names. On stop it lets running answers finish, up to the 30 s.
 

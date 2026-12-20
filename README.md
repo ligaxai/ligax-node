@@ -62,7 +62,7 @@ memory_cap_gb: 8       # the most memory LigaX's work may hold
 
 ## Develop
 
-Go 1.24 or newer.
+Go 1.24 or newer (1.25 or newer to serve on Windows; go.mod picks the toolchain).
 
 ```bash
 go vet ./... && go test -race ./...

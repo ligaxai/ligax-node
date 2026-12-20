@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"time"
 )
@@ -153,8 +154,9 @@ func apiError(w http.ResponseWriter, status int, code, message string) {
 }
 
 // listen is the pack's own socket on 127.0.0.1:port. On a Mac `ligax-node pack-exec` has already opened it,
-// at LIGAX_LISTEN_FD, because the pack's sandbox lets it bind nothing (engine/SPEC.md): it is used only if it
-// is that very address.
+// at LIGAX_LISTEN_FD, because the pack's sandbox lets it bind nothing; on Windows the program opens it and the
+// pack inherits it, LIGAX_LISTEN_FD then being its handle (engine/SPEC.md). It is used only if it is that very
+// address.
 func listen(port int) (net.Listener, *Problem) {
 	want := fmt.Sprintf("127.0.0.1:%d", port)
 	fd := os.Getenv("LIGAX_LISTEN_FD")
@@ -166,7 +168,8 @@ func listen(port int) (net.Listener, *Problem) {
 		return ln, nil
 	}
 	n, err := strconv.Atoi(fd)
-	if err != nil || n < 3 {
+	// On Unix 0 to 2 are the standard streams; a Windows handle is any number but 0.
+	if err != nil || n < 1 || (n < 3 && runtime.GOOS != "windows") {
 		return nil, &Problem{Code: "failed", Message: "LIGAX_LISTEN_FD is not a socket"}
 	}
 	f := os.NewFile(uintptr(n), "listen")

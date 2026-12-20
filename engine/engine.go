@@ -117,6 +117,11 @@ type Pack struct {
 	// enforces it on the pack's Job Object (an allocation past it fails); elsewhere it is ignored, and the memory
 	// guard and the memory_cap_bytes the trainer is asked to keep to are what hold it.
 	MemoryLimit uint64
+	// Listener, Windows only, is the 127.0.0.1 socket a serving pack answers on, opened by the program
+	// (runs.OpenServePort): the pack inherits it, named in LIGAX_LISTEN_FD, and binds no port of its own
+	// (engine/SPEC.md). Start always closes it, so only the pack holds it once started. Set on any other
+	// system, Start refuses: a Mac's goes through pack-exec, and a Linux pack is a container.
+	Listener *os.File
 }
 
 // safeNames are the only variables a pack inherits when Pack.Env is nil.
@@ -169,6 +174,9 @@ type Run struct {
 
 // Start runs `<command> <verb>` and sends req as the first line of standard input.
 func (p Pack) Start(ctx context.Context, verb string, req any) (*Run, error) {
+	if p.Listener != nil {
+		defer p.Listener.Close()
+	}
 	if len(p.Command) == 0 {
 		return nil, errors.New("pack has no command")
 	}
@@ -183,6 +191,14 @@ func (p Pack) Start(ctx context.Context, verb string, req any) (*Run, error) {
 		cmd.Env = SafeEnv()
 	}
 	ownGroup(cmd)
+	if p.Listener != nil {
+		h, err := passListener(cmd, p.Listener)
+		if err != nil {
+			return nil, err
+		}
+		// A copy: cmd.Env may share p.Env's array.
+		cmd.Env = append(append([]string{}, cmd.Env...), "LIGAX_LISTEN_FD="+h)
+	}
 	// Both outputs are our own pipes, so Wait returns when the pack exits, whatever its children
 	// still hold open; WaitDelay is only a backstop.
 	cmd.WaitDelay = 2 * time.Second
