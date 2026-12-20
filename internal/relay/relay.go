@@ -442,7 +442,12 @@ func (l *link) tidy() {
 	l.socks = keep
 	l.mu.Unlock()
 	for _, s := range closing {
+		// Under the write lock: a part being sent waits for the close handshake, which ends only after
+		// the relay read every frame before it, so the part that then moves cannot overtake one sent
+		// here. Close waits at most 5 s, well inside partPatience.
+		s.mu.Lock()
 		_ = s.ws.Close(websocket.StatusNormalClosure, "replaced")
+		s.mu.Unlock()
 	}
 }
 
