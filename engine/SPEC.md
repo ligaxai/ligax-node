@@ -56,7 +56,8 @@ in `LIGAX_LISTEN_FD`, and refuses it unless it is that address. A server the pac
 open. On Windows the program does the same without a sandbox: it opens `127.0.0.1:<port>` and the pack
 inherits it (`LIGAX_LISTEN_FD` is then the socket's handle: `runs.OpenServePort`, `engine.Pack.Listener`), and
 it names a Unix socket for the inner server in `LIGAX_INNER_SOCKET` (`runs.Native.InnerSocket`), so a Windows
-pack binds no TCP port either. Without these
+pack binds no TCP port either (from lane 1's M5, which starts serving on customer machines; until then no
+Windows machine serves). Without these
 variables (Linux, where a pack is a container, and tests) a pack binds `127.0.0.1:<port>` and its inner
 server's port itself. On Windows it runs in a Job Object that ends with the program, with a
 memory limit, but with the service account's rights and network: Windows is the weakest of the three (R6a.7).
