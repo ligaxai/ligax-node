@@ -147,18 +147,22 @@ func TestAnUnusualUserNameIsLeftOutNotTakenForAnUnknownSystem(t *testing.T) {
 	if !errors.Is(err, ErrUserName) {
 		t.Fatalf("got %v", err)
 	}
+	// Docker is there already: no group change is made, so the name does not matter.
+	if _, err := Script(Need{Toolkit: true}, osr("ID=ubuntu\nUBUNTU_CODENAME=noble\n"), "j.smith@corp.example.com"); err != nil {
+		t.Fatalf("toolkit only: %v", err)
+	}
 }
 
 func TestADockerTheStepsCannotSetUpIsNamed(t *testing.T) {
 	for _, c := range []struct {
-		real, version string
-		want          bool
+		path, real, version string
+		want                bool
 	}{
-		{"/snap/docker/2915/bin/docker", "Docker version 28.1.1", true},
-		{"/usr/bin/podman", "podman version 5.4.0", true},
-		{"/usr/bin/docker", "Docker version 29.1.0, build abc", false},
+		{"/snap/bin/docker", "/usr/bin/snap", "Docker version 28.1.1", true}, // how snapd installs a command
+		{"/usr/bin/docker", "/usr/bin/podman", "podman version 5.4.0", true},
+		{"/usr/bin/docker", "/usr/bin/docker", "Docker version 29.1.0, build abc", false},
 	} {
-		if got := OtherDocker(c.real, c.version); got != c.want {
+		if got := OtherDocker(c.path, c.real, c.version); got != c.want {
 			t.Errorf("%s %q: got %v", c.real, c.version, got)
 		}
 	}

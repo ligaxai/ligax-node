@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -66,9 +67,11 @@ var ErrUserName = errors.New("user name not put in the install steps")
 
 // OtherDocker says whether the docker on the PATH is one the steps cannot configure: Docker from a snap
 // (its unit is snap.docker.dockerd and it does not read /etc/docker/daemon.json) or podman's docker
-// command. real is the docker path with links followed; version is `docker --version`.
-func OtherDocker(real, version string) bool {
-	return strings.HasPrefix(real, "/snap/") || strings.Contains(strings.ToLower(version), "podman")
+// command. path is where docker is on the PATH, real the same with links followed (a snap's command is a
+// link from /snap/bin to /usr/bin/snap, so both are looked at); version is `docker --version`.
+func OtherDocker(path, real, version string) bool {
+	return strings.HasPrefix(path, "/snap/") || strings.HasPrefix(real, "/snap/") || filepath.Base(real) == "snap" ||
+		strings.Contains(strings.ToLower(version), "podman")
 }
 
 // Guides are where to read the steps by hand.
@@ -101,7 +104,7 @@ func Script(n Need, osr map[string]string, user string) (string, error) {
 	if !n.Any() {
 		return "", nil
 	}
-	if user != "" && user != "root" && !userName.MatchString(user) {
+	if n.Docker && user != "" && user != "root" && !userName.MatchString(user) {
 		return "", ErrUserName
 	}
 	family, dist, suite := family(osr)

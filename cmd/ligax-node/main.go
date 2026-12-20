@@ -496,9 +496,9 @@ func offerInstall(n check.Need) {
 		who = u.Username
 	}
 	script, err := check.Script(n, osr, who)
+	manual := "" // an unusual directory name: the group change is left to the person, by hand
 	if errors.Is(err, check.ErrUserName) {
-		// Offer the rest; adding an unusual directory name to the group is left to the person, by hand.
-		fmt.Printf("\nAfterwards add this user to the docker group yourself: sudo usermod -aG docker '%s'\n", strings.ReplaceAll(who, "'", `'\''`))
+		manual = "sudo usermod -aG docker '" + strings.ReplaceAll(who, "'", `'\''`) + "'"
 		who = ""
 		script, err = check.Script(n, osr, who)
 	}
@@ -510,6 +510,9 @@ func offerInstall(n check.Need) {
 	fmt.Println("\nThese commands would install them (as root):")
 	for _, l := range strings.Split(strings.TrimRight(script, "\n"), "\n") {
 		fmt.Println("    " + l)
+	}
+	if manual != "" {
+		fmt.Println("Then add this user to the docker group yourself:\n    " + manual)
 	}
 	if !check.IsTerminal(os.Stdin) {
 		fmt.Println("Run `ligax-node check` in a terminal to be asked, or run them yourself.")
@@ -529,9 +532,12 @@ func offerInstall(n check.Need) {
 		fmt.Println("The install did not finish:", err.Error()+". Nothing else was changed by this program; the output above says where it stopped.")
 		return
 	}
-	if group {
+	switch {
+	case manual != "":
+		fmt.Println("Installed. Add this user to the docker group (" + manual + "), log out and in again, then run `ligax-node check` again.")
+	case group:
 		fmt.Println("Installed. Log out and in again so the docker group applies, then run `ligax-node check` again.")
-	} else {
+	default:
 		fmt.Println("Installed. Run `ligax-node check` again.")
 	}
 }
@@ -564,7 +570,7 @@ func otherDocker() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, _ := exec.CommandContext(ctx, "docker", "--version").Output()
-	return check.OtherDocker(real, string(out))
+	return check.OtherDocker(p, real, string(out))
 }
 
 func status() error {
