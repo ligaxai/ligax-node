@@ -222,9 +222,8 @@ delete its files. Reports that could not be sent are kept and sent in order when
 
 A `train.start` is taken by the run's first report (`preparing`, with the order's `order_id`), or refused with a
 code Wedge reads as "place it elsewhere": `busy` (a run is already here), `no_engine` (no pack for that engine on
-this machine), `no_training` (the machine's own policy), `paused`, or `on_battery` (a backstop to `on_mains`; this
-refusal is kept in the order log for 2 minutes at most, so the same order sent once the machine is plugged in is
-taken). A refusal is decided before the order is
+this machine), `no_training` (the machine's own policy), `paused`, or `on_battery` (a backstop to `on_mains`: once the
+machine reports `on_mains` again, Wedge makes a new order). A refusal is decided before the order is
 written to the order log, so an order sent again after a refusal Wedge did not hear is refused again. A
 `train.stop` for the run is carried out by the run's own last report (`stopped`, or `failed` if it failed first),
 which carries the stop order's `order_id` and is sent only once the trainer has ended and its container is gone; a
@@ -234,8 +233,9 @@ last report, or answered it `attempt_superseded` (R5.6); bases stay for the next
 on `remove`. A run the program had to leave (it was stopped or restarted) goes on from its last checkpoint at the
 next start, without reporting its order again; one that had trained but not yet stored its adapter only stores it.
 The memory guard does not wait for the trainer to save: it removes the container at once, and the run fails
-`runaway`. A machine that goes on battery during training (two readings 30 s apart) asks the trainer to stop with a
-checkpoint, and the run ends `failed` with code `interrupted`, which Wedge starts again like any interrupted run.
+`runaway`. A machine that goes on battery during training (two readings 30 s apart) asks the trainer to stop, and the run
+ends `failed` with code `interrupted`, which Wedge starts again like any interrupted run, as a new attempt from the
+start (the attempt's files, its checkpoint too, are deleted as for any last report).
 
 ## Uploads
 

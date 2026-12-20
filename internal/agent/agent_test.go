@@ -426,9 +426,9 @@ func TestThePowerSourceGoesInTheHeartbeat(t *testing.T) {
 	}
 }
 
-// A start refused on battery is held in the order log for two minutes only, not until the order expires:
-// plugged in again, the same order sent again is taken.
-func TestARefusalOnBatteryIsHeldBriefly(t *testing.T) {
+// A start refused on battery is refused again when Wedge, not having heard, sends the same order again:
+// like every refusal it is held until the order expires (its seq is spent; plugged in, Wedge makes a new one).
+func TestARefusalOnBatteryIsRefusedAgainNeverDropped(t *testing.T) {
 	r := newRig(t)
 	r.wedge.set("approved")
 	r.agent.Machine.Storage = protocol.Storage{{Host: "storage.googleapis.com", Name: "ligax-runs"}}
@@ -443,11 +443,12 @@ func TestARefusalOnBatteryIsHeldBriefly(t *testing.T) {
 		`"settings":{},"links":{"dataset":{"link":"` + link("d") + `","sha256":"` + sum + `"},"held_out":null}}`
 	r.wedge.orders = []protocol.Signed{r.order("o-1", 1, "train.start", start)}
 	r.run(1)
-	if got := r.reports(); len(got) != 1 || got[0] != "o-1:refused:"+runs.CodeOnBattery {
+	// Wedge did not hear the refusal; the machine is plugged in and the same order comes again.
+	off = true
+	r.wedge.orders = []protocol.Signed{r.order("o-1", 1, "train.start", start)}
+	r.run(1)
+	want := "o-1:refused:" + runs.CodeOnBattery
+	if got := r.reports(); len(got) != 2 || got[0] != want || got[1] != want {
 		t.Fatalf("reports = %v", got)
-	}
-	log, _ := r.agent.Store.Orders()
-	if until := log.Refused["o-1"].Until; until.After(time.Now().Add(2*time.Minute)) || until.Before(time.Now()) {
-		t.Fatalf("held until %v", until)
 	}
 }

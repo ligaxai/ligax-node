@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // item is one archive entry: a file (body), a folder (dir) or a link (link).
@@ -27,6 +28,9 @@ type item struct {
 }
 
 var hereTarget = runtime.GOOS + "-" + runtime.GOARCH
+
+// packTime is every test archive entry's time.
+var packTime = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 
 func packJSONFor(name, target, cmd string) string {
 	return `{"name":"` + name + `","version":"0.1.0","target":"` + target + `","command":["` + cmd + `","-x"]}`
@@ -50,7 +54,7 @@ func tarGz(t *testing.T, items []item) []byte {
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
 	for _, it := range items {
-		h := &tar.Header{Name: it.name, Mode: it.mode}
+		h := &tar.Header{Name: it.name, Mode: it.mode, ModTime: packTime}
 		switch {
 		case it.dir:
 			h.Typeflag, h.Mode = tar.TypeDir, 0o755
@@ -344,5 +348,71 @@ func TestAChangedPackIsUnpackedAgain(t *testing.T) {
 				t.Fatal("an added file survived")
 			}
 		})
+	}
+}
+
+func TestNamesWindowsWouldChangeAreKnown(t *testing.T) {
+	for name, odd := range map[string]bool{
+		"lib.": true, "x ": true, "NUL": true, "aux.py": true, "com1.txt": true, "LPT9": true, "conout$": true,
+		"auxiliary.py": false, "com.py": false, "comx": false, "train_torch": false, "python.exe": false,
+	} {
+		if windowsOdd(name) != odd {
+			t.Errorf("%q: odd %v", name, !odd)
+		}
+	}
+}
+
+// Leaving deletes the packs too, sealed trees included, so uninstall can remove the state folder.
+func TestForgetFilesDeletesSealedPacks(t *testing.T) {
+	state := t.TempDir()
+	n := &Native{Dir: filepath.Join(state, "packs"), Target: hereTarget}
+	ref := placed(t, n, "train-x-1.zip", zipOf(t, []item{
+		{name: "train-x/pack.json", body: packJSONFor("train-x", hereTarget, "run")},
+		{name: "train-x/run", body: "x"},
+	}))
+	if err := n.Pull(context.Background(), ref); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Join(state, "runs", "r-1"), 0o700)
+	ForgetFiles(state)
+	left, _ := os.ReadDir(state)
+	if len(left) != 0 {
+		t.Fatalf("left %v", left)
+	}
+}
+
+// A packs folder made open by hand or by an installer is narrowed, or pack-exec would refuse every run.
+func TestPullNarrowsAnOpenPacksFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permissions")
+	}
+	n := newNative(t)
+	os.MkdirAll(n.Dir, 0o755)
+	os.Chmod(n.Dir, 0o755)
+	ref := placed(t, n, "train-x-1.zip", zipOf(t, []item{
+		{name: "train-x/pack.json", body: packJSONFor("train-x", hereTarget, "run")},
+		{name: "train-x/run", body: "x"},
+	}))
+	if err := n.Pull(context.Background(), ref); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(n.Dir); fi.Mode().Perm() != 0o700 {
+		t.Fatalf("packs folder %v", fi.Mode().Perm())
+	}
+}
+
+// Entry times are kept: Python checks a shipped .pyc against its source's time.
+func TestEntryTimesAreKept(t *testing.T) {
+	n := newNative(t)
+	ref := placed(t, n, "train-x-1.tar.gz", tarGz(t, []item{
+		{name: "train-x/pack.json", body: packJSONFor("train-x", hereTarget, "run")},
+		{name: "train-x/run", body: "x"},
+	}))
+	if err := n.Pull(context.Background(), ref); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(filepath.Join(n.Dir, ref[strings.Index(ref, ":")+1:], "train-x", "run"))
+	if !fi.ModTime().Equal(packTime) {
+		t.Fatalf("time %v, want %v", fi.ModTime(), packTime)
 	}
 }

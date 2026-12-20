@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // packRef names a native pack (a Mac or Windows machine, where packs run without containers): the release
@@ -124,6 +125,10 @@ func (n *Native) Pull(ctx context.Context, ref string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if err := os.MkdirAll(n.Dir, 0o700); err != nil {
+		return err
+	}
+	// Narrowed when it was made wider (an installer's mkdir -p): pack-exec refuses a folder others can open.
+	if err := os.Chmod(n.Dir, 0o700); err != nil {
 		return err
 	}
 	dest := filepath.Join(n.Dir, sum)
@@ -277,7 +282,7 @@ func (u *unpacker) tar(ctx context.Context, src string) error {
 		case tar.TypeDir:
 			err = u.dir(h.Name)
 		case tar.TypeReg:
-			err = u.file(h.Name, fs.FileMode(h.Mode), tr)
+			err = u.file(h.Name, fs.FileMode(h.Mode), h.ModTime, tr)
 		case tar.TypeSymlink:
 			err = u.link(h.Name, h.Linkname)
 		default:
@@ -326,7 +331,7 @@ func (u *unpacker) zipFile(f *zip.File, mode fs.FileMode) error {
 		return fmt.Errorf("the pack's archive is damaged: %w", err)
 	}
 	defer r.Close()
-	return u.file(f.Name, mode, r)
+	return u.file(f.Name, mode, f.Modified, r)
 }
 
 func (u *unpacker) zipLink(f *zip.File) error {
@@ -404,7 +409,7 @@ func (u *unpacker) dir(name string) error {
 	return nil
 }
 
-func (u *unpacker) file(name string, mode fs.FileMode, r io.Reader) error {
+func (u *unpacker) file(name string, mode fs.FileMode, mtime time.Time, r io.Reader) error {
 	rel, p, err := u.place(name)
 	if err != nil {
 		return err
@@ -426,6 +431,13 @@ func (u *unpacker) file(name string, mode fs.FileMode, r io.Reader) error {
 		return fmt.Errorf("the pack's archive unpacks to more than %d bytes", u.limit)
 	}
 	u.budget -= size
+	if !mtime.IsZero() {
+		// The archive's own time: Python checks a shipped .pyc against its source's time, and a sealed pack
+		// cannot take a new one.
+		if err := os.Chtimes(p, mtime, mtime); err != nil {
+			return err
+		}
+	}
 	u.man.Files[rel] = entry{Type: "f", Size: size, SHA256: hex.EncodeToString(h.Sum(nil)), Perm: packPerm(mode)}
 	return nil
 }
@@ -433,6 +445,11 @@ func (u *unpacker) file(name string, mode fs.FileMode, r io.Reader) error {
 // link makes a symbolic link that can only point down from its own folder: no absolute target and no
 // "..". Since nothing on any entry's way is a link (place), every link then stays inside the pack.
 func (u *unpacker) link(name, target string) error {
+	if runtime.GOOS == "windows" {
+		// Windows packs hold none: the service's account may not make links, and Windows would store the
+		// target with backslashes, unlike the manifest.
+		return fmt.Errorf("entry %q is a link; a Windows pack may not hold links", name)
+	}
 	rel, p, err := u.place(name)
 	if err != nil {
 		return err
@@ -463,7 +480,31 @@ func insidePath(name string) (string, error) {
 	if clean == "." || strings.HasPrefix(clean, "../") {
 		return "", errors.New("not a path inside the pack")
 	}
+	if runtime.GOOS == "windows" {
+		for _, part := range strings.Split(clean, "/") {
+			if windowsOdd(part) {
+				return "", fmt.Errorf("%q is not a name Windows keeps as written", part)
+			}
+		}
+	}
 	return clean, nil
+}
+
+// windowsOdd is a name Windows would change or read as a device: ending in a dot or a space, or a
+// reserved device name with any extension (NUL, aux.py).
+func windowsOdd(part string) bool {
+	if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
+		return true
+	}
+	base, _, _ := strings.Cut(strings.ToUpper(part), ".")
+	switch strings.TrimRight(base, " ") {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	if len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '0' && base[3] <= '9' {
+		return true
+	}
+	return false
 }
 
 // packPerm keeps only the read and run bits: no setuid, setgid or sticky, and no writing (the tree is

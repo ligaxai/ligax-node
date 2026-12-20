@@ -330,25 +330,10 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 	return nil
 }
 
-// onBatteryHeld is how long a refusal for being on battery is kept in the order log.
-const onBatteryHeld = 2 * time.Minute
-
-func minTime(a, b time.Time) time.Time {
-	if b.Before(a) {
-		return b
-	}
-	return a
-}
-
 // refuse logs a train.start as refused with its code, then reports it so.
 func (a *Agent) refuse(ctx context.Context, token string, log *state.OrderLog, o *protocol.Order, code string) {
 	log.LastSeq = max(log.LastSeq, o.Seq)
-	until := o.ExpiresAt
-	if code == runs.CodeOnBattery {
-		// Plugged in again, the same order sent again is taken: its refusal is kept only briefly.
-		until = minTime(until, time.Now().Add(onBatteryHeld))
-	}
-	log.Refused[o.ID] = state.Refusal{Code: code, Until: until}
+	log.Refused[o.ID] = state.Refusal{Code: code, Until: o.ExpiresAt}
 	if err := a.Store.SaveOrders(*log); err != nil {
 		a.Log.Error("refusal not logged", "order_id", o.ID, "error", err.Error())
 	}

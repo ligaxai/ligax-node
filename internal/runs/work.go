@@ -185,8 +185,8 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		defer unguard()
 	}
 	// A laptop trains only on mains power (R3.4a). Watched while the trainer runs, as the guard is: unplugged
-	// then, the trainer saves a checkpoint and stops, and Wedge starts the run again (interrupted). Storing a
-	// finished adapter is not stopped for it.
+	// then, the trainer is asked to stop, and Wedge starts the run again as a new attempt (interrupted), from
+	// the start: this attempt's checkpoint goes with its files. Storing a finished adapter is not stopped.
 	if m.OnMains != nil {
 		pctx, pstop := context.WithCancel(ctx)
 		go m.watchPower(pctx, a)

@@ -22,13 +22,29 @@ keeps the last part of it for "what went wrong", so it must never hold a prompt,
 A pack comes whole, with its own runtime, so there is no setup step and nothing it downloads itself. On Linux a
 pack is a container image, pulled by digest from LigaX's public registry, whose path is built into the program;
 it runs as a user that is not root, read-only, with no extra rights, no Docker socket and, for trainers, no
-network (R5.5). Where a container cannot reach the GPU (a Mac), a pack is a native folder with its own Python.
+network (R5.5). Where a container cannot reach the GPU (a Mac, Windows), a pack is a native folder with its own
+Python, shipped as a release archive.
 
 How the program runs a container pack (`internal/runs`): `docker run -i --rm --pull never` by digest, as the
 program's own user, `--read-only`, `--network none`, `--cap-drop ALL`, `--security-opt no-new-privileges`, a
 `noexec` tmpfs at `/tmp` and an `exec` tmpfs only at `/var/cache/triton` (Triton compiles kernels there), the GPUs
 when the machine has NVIDIA ones, and three folders at the same paths inside: the base read-only, the run's data
 read-only, and the run's output folder, the only one it can write. The image is pulled ahead of the run, never by it.
+How the program runs a native pack (`internal/runs/native.go`): the pack is named
+`<archive>@sha256:<64 hex>`, the archive (`.tar.gz`, or `.zip` for Windows) already in the state folder's `packs/`,
+put there by the installer or updater; the program never downloads one. Its hash is checked, then it is unpacked
+under caps on bytes and entries. The archive holds one folder named for the pack, with `pack.json` in it:
+`{"name", "version", "target", "command"}`, where `name` is the folder's name and the start of the archive's name,
+`target` is `<GOOS>-<GOARCH>` or that and a build (`darwin-arm64-metal`, `windows-amd64-cuda13`), and `command[0]`
+is a file in the pack (backslashes read as slashes). Refused: absolute paths, `..`, drives and stream names, hard
+links and special files, links that point up or out of their folder (and any link in a Windows pack), anything
+written through a link, and a Mac's `._` metadata entries (archive with `COPYFILE_DISABLE=1`). Setuid, setgid and
+sticky bits are dropped, entry times kept, and the unpacked tree is made read-only; before every run it is checked
+file by file against what was unpacked, and unpacked again on any change, so a pack must never write inside itself
+(Python runs with `PYTHONDONTWRITEBYTECODE=1`). The pack runs as the program's own user with that user's rights and
+network: a container's isolation does not exist there (R6a.7). On Windows it runs in a Job Object that ends with the
+program, with a memory limit; on a Mac it starts through `ligax-node pack-exec`, which records its pid so a pack left
+by a program that was killed is ended by the next one.
 Either way, the digest or hash a machine may run comes from the **release list signed with the release key**
 (M8), never from anything Wedge's order key signs: a taken-over Wedge can switch a pairing of engine and
 hardware off (R1.4), but cannot choose or downgrade the code that runs.
@@ -46,7 +62,7 @@ Rules:
    `checkpoint` of its last finished step, without waiting for the step in progress (before its first step it has
    nothing to save and reports none); then it ends with `error` `stopped`. After 30 s the program kills it.
 5. Write every line at once and in UTF-8: a Python pack runs unbuffered (`PYTHONUNBUFFERED=1`) with
-   `PYTHONIOENCODING=utf-8`, which the program sets. A pack gets only a short list of environment variables
+   `PYTHONIOENCODING=utf-8`, and writes no bytecode (`PYTHONDONTWRITEBYTECODE=1`), which the program sets. A pack gets only a short list of environment variables
    (`PATH`, `HOME`, `USER`, locale, temp folders, `CUDA_VISIBLE_DEVICES`, `LD_LIBRARY_PATH`, and on Windows
    `SYSTEMROOT`, `WINDIR`, `COMSPEC`), never the program's own tokens.
 6. **Everything a pack starts belongs to it.** The program starts each pack in its own process group (on Windows, a Job Object

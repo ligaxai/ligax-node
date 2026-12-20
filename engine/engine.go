@@ -114,8 +114,8 @@ type Pack struct {
 	// standard error, as they come (conformance checks all of it for training and chat text).
 	Watch func(stream string, b []byte)
 	// MemoryLimit, when set, is the most memory the pack and everything it starts may commit together. Windows
-	// enforces it on the pack's Job Object (an allocation past it fails); elsewhere it is ignored: Docker caps a
-	// container itself, and a Mac has no such limit, so there the memory guard is the only protection.
+	// enforces it on the pack's Job Object (an allocation past it fails); elsewhere it is ignored, and the memory
+	// guard and the memory_cap_bytes the trainer is asked to keep to are what hold it.
 	MemoryLimit uint64
 }
 
@@ -126,7 +126,9 @@ var safeNames = []string{"PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TM
 // SafeEnv is the environment a pack gets by default: a few harmless variables from the program's own,
 // and Python told to write each line at once, in UTF-8 (SPEC "Running a pack").
 func SafeEnv() []string {
-	env := []string{"PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8"}
+	// PYTHONDONTWRITEBYTECODE: a pack is read-only (a native pack's tree is checked file by file before each
+	// run, and Windows does not enforce a read-only folder, so a new __pycache__ would make it unpacked again).
+	env := []string{"PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "PYTHONDONTWRITEBYTECODE=1"}
 	for _, n := range safeNames {
 		if v, ok := os.LookupEnv(n); ok {
 			env = append(env, n+"="+v)

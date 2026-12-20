@@ -233,7 +233,7 @@ func (m *Manager) watchPower(ctx context.Context, a *active) {
 			continue
 		}
 		if low++; low >= 2 {
-			m.Log.Warn("the machine is on battery: training stops with a checkpoint", "job_id", a.rec.Args.JobID)
+			m.Log.Warn("the machine is on battery: training stops, and Wedge starts it again", "job_id", a.rec.Args.JobID)
 			a.halt(stopUnplugged)
 			return
 		}
@@ -383,8 +383,17 @@ func (m *Manager) Forget() {
 		cur.halt(stopGone)
 		<-cur.doneCh
 	}
-	_ = os.RemoveAll(filepath.Join(m.Dir, "runs"))
-	_ = os.RemoveAll(filepath.Join(m.Dir, "bases"))
+	ForgetFiles(m.Dir)
+}
+
+// ForgetFiles deletes every file LigaX put in the state folder: runs, bases and packs. A pack's unpacked
+// tree is read-only, so it is made writable first; a plain delete would fail and keep uninstall from
+// removing the folder.
+func ForgetFiles(stateDir string) {
+	_ = os.RemoveAll(filepath.Join(stateDir, "runs"))
+	_ = os.RemoveAll(filepath.Join(stateDir, "bases"))
+	n := &Native{Dir: filepath.Join(stateDir, "packs")}
+	n.removeTree(n.Dir)
 }
 
 // Wait returns when the run (if any) has ended, after the program was told to stop.
