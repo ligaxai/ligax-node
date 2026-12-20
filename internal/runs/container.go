@@ -15,7 +15,7 @@ import (
 
 // imageRef is a pack image by digest only (M4-D1): a tag can be moved to other code, a digest cannot.
 // A bare image id (sha256:<hex>, the hash of the image's config and so of its layers) is as fixed; it
-// names an image already on this machine, for test machines until the release list (M8).
+// names an image already on this machine, for test machines; a release build's packs come from the release list.
 var imageRef = regexp.MustCompile(`^([a-z0-9][a-z0-9._/:-]{0,254}@)?sha256:[0-9a-f]{64}$`)
 
 // CheckImage says whether ref may name a pack image.
@@ -64,6 +64,9 @@ type Docker struct {
 	GPUs bool
 	UID  int
 	GID  int
+	// Registry is LigaX's registry path built into the program (release builds); Prune removes only images
+	// directly under it. Empty: Prune removes nothing.
+	Registry string
 }
 
 func (d Docker) bin() string {

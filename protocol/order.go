@@ -63,7 +63,8 @@ type Bucket struct {
 	Name string `json:"name"`
 }
 
-// Storage is the list of buckets built into a release (until M8, written at join).
+// Storage is the list of buckets order links may point into: from the signed release list in a release build,
+// written at join in a test build.
 type Storage []Bucket
 
 // File is one file a run fetches: its name on disk, where it comes from and its SHA-256.
@@ -377,6 +378,10 @@ func checkValues(args any, storage Storage) error {
 	}
 	return nil
 }
+
+// DecodeStrict is strictDecode for other signed documents (the release list): the same refusals, so
+// two parsers can never read one set of bytes two ways. Its errors are Refusals with code bad_order.
+func DecodeStrict(raw []byte, into any) error { return strictDecode(raw, into) }
 
 // strictDecode refuses unknown fields, missing fields, wrong types and repeated keys, at every level
 // of the struct, but not inside map-typed fields such as TrainStart.Settings.

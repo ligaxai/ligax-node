@@ -60,11 +60,11 @@ type Machine struct {
 	JoinedAt  time.Time `json:"joined_at"`
 	// PollSeconds is how often to ask while waiting for approval, as Wedge said at join.
 	PollSeconds int `json:"poll_seconds,omitempty"`
-	// Storage is where order links may point. Release builds carry LigaX's list (M8); until then
-	// `join --storage` writes it, for the lane's own test machines only. Never taken from Wedge.
+	// Storage is where order links may point, for a test build only: `join --storage` writes it. A release
+	// build takes it from the signed release list (docs/release-list.md) and refuses the flag. Never from Wedge.
 	Storage protocol.Storage `json:"storage,omitempty"`
-	// Packs are the pack images by digest, engine name to image. Release builds carry them in the signed
-	// release list (M8); until then `join --packs` writes them, for the lane's own test machines only.
+	// Packs are the packs by digest, engine name to pack, for a test build only: `join --packs` writes them.
+	// A release build takes them from the signed release list and refuses the flag.
 	Packs map[string]string `json:"packs,omitempty"`
 }
 

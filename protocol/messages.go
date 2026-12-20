@@ -80,6 +80,12 @@ type Heartbeat struct {
 	// OnMains says whether the machine runs on mains power; left out when it cannot tell (a desktop, mostly).
 	// Wedge places no run on a machine on battery (R3.4a).
 	OnMains *bool `json:"on_mains,omitempty"`
+	// ListSerial is the serial of the release list the machine holds (docs/release-list.md); left out when it
+	// holds none. ReleaseProblem says why the machine cannot use a list, or takes no new work under it
+	// (update_needed, release_list_stale, release_list_expired, no_release_list, a check's code); left out
+	// when there is none, or the program uses no list (a test build).
+	ListSerial     *int64 `json:"list_serial,omitempty"`
+	ReleaseProblem string `json:"release_problem,omitempty"`
 }
 
 // Report tells Wedge what became of an order, or how a run is going (SPEC "Reports"). An order that
@@ -177,6 +183,9 @@ type HeartbeatAnswer struct {
 	Protocol    int      `json:"protocol"`
 	Orders      []Signed `json:"orders"`
 	NextSeconds int      `json:"next_seconds"`
+	// ReleaseSerial is the highest release-list serial Wedge holds. A hint only: a machine below it fetches
+	// the list from the release address and checks it itself. Left out by a Wedge that does not send it.
+	ReleaseSerial *int64 `json:"release_serial,omitempty"`
 }
 
 // ErrorBody is every error, from Wedge and from the relays. Retry false means do not try again.

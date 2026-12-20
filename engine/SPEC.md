@@ -32,7 +32,8 @@ when the machine has NVIDIA ones, and three folders at the same paths inside: th
 read-only, and the run's output folder, the only one it can write. The image is pulled ahead of the run, never by it.
 How the program runs a native pack (`internal/runs/native.go`): the pack is named
 `<archive>@sha256:<64 hex>`, the archive (`.tar.gz`, or `.zip` for Windows) already in the state folder's `packs/`,
-put there by the installer or updater; the program never downloads one. Its hash is checked, then it is unpacked
+or fetched by the program from the release address when the signed release list names it, read up to its listed
+size and kept only with its listed hash ([`docs/release-list.md`](../docs/release-list.md)). Its hash is checked, then it is unpacked
 under caps on bytes and entries. The archive holds one folder named for the pack, with `pack.json` in it:
 `{"name", "version", "target", "command"}`, where `name` is the folder's name and the start of the archive's name,
 `target` is `<GOOS>-<GOARCH>` or that and a build (`darwin-arm64-metal`, `windows-amd64-cuda13`), and `command[0]`

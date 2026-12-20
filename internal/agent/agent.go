@@ -56,6 +56,17 @@ type Agent struct {
 	Runs *runs.Manager
 	// OnMains reads the power source for the heartbeat (host.OnMains). Nil: not reported.
 	OnMains func() *bool
+	// Release is the release list the program holds (release.Holder), for the heartbeat's list_serial and
+	// release_problem. Nil: a build that uses no list, and neither is sent.
+	Release interface {
+		Serial() *int64
+		Problem() string
+	}
+	// Hint hears the release_serial in Wedge's answer, so the list is fetched sooner. Nil: not heard.
+	Hint func(serial int64)
+	// Storage is where order links may point now (runs.Manager.CurrentStorage, from the release list).
+	// Nil: the storage kept at join.
+	Storage func() protocol.Storage
 
 	window  host.Window
 	status  state.Status
@@ -140,6 +151,9 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 		return 0, err
 	}
 	a.refused = false
+	if answer.ReleaseSerial != nil && a.Hint != nil {
+		a.Hint(*answer.ReleaseSerial)
+	}
 	a.status.LastBeatAt = time.Now().UTC()
 	a.save("online", nil)
 	if err := a.orders(ctx, token, orderKey, answer.Orders); err != nil {
@@ -170,16 +184,30 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		limits = &protocol.Limits{NoTraining: true, NoChat: true}
 	}
 	readings, _ := json.Marshal(r)
-	return protocol.Heartbeat{
-		Readings: readings,
-		Models:   json.RawMessage("[]"),
-		Bases:    json.RawMessage("[]"),
-		SelfTest: json.RawMessage("null"),
-		Running:  a.running(),
-		Paused:   a.Store.Paused(),
-		Limits:   limits,
-		OnMains:  a.onMains(),
+	var serial *int64
+	problem := ""
+	if a.Release != nil {
+		serial, problem = a.Release.Serial(), a.Release.Problem()
 	}
+	return protocol.Heartbeat{
+		Readings:       readings,
+		Models:         json.RawMessage("[]"),
+		Bases:          json.RawMessage("[]"),
+		SelfTest:       json.RawMessage("null"),
+		Running:        a.running(),
+		Paused:         a.Store.Paused(),
+		Limits:         limits,
+		OnMains:        a.onMains(),
+		ListSerial:     serial,
+		ReleaseProblem: problem,
+	}
+}
+
+func (a *Agent) storage() protocol.Storage {
+	if a.Storage != nil {
+		return a.Storage()
+	}
+	return a.Machine.Storage
 }
 
 func (a *Agent) onMains() *bool {
@@ -261,7 +289,7 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		// Checked in full first; `seq` against the log after, so an order carried out whose report
 		// was lost is reported done again instead of refused as old.
 		o, err := protocol.VerifyOrder(key, s, protocol.Expect{
-			MachineID: a.Machine.MachineID, Now: now, Storage: a.Machine.Storage,
+			MachineID: a.Machine.MachineID, Now: now, Storage: a.storage(),
 		})
 		if err != nil {
 			// Not reported: an order that does not check out may not be Wedge's at all.

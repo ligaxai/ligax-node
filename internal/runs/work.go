@@ -99,7 +99,7 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		held = p
 	}
 
-	image := m.Packs[args.Engine]
+	image := m.takePack(a, args.Engine)
 	if puller, ok := m.Launcher.(interface {
 		Pull(context.Context, string) error
 	}); ok && strings.Contains(image, "@") {
@@ -468,7 +468,7 @@ func (m *Manager) upload1(ctx context.Context, a *active, dir string, files []pr
 	out := filepath.Join(m.runDir(a.rec.Args.JobID, a.rec.Args.Attempt), "out")
 	byName := map[string]protocol.UploadLink{}
 	for _, l := range ans.Links {
-		if err := protocol.CheckLink("uploads.link", l.Link, m.Storage); err != nil {
+		if err := protocol.CheckLink("uploads.link", l.Link, m.storage()); err != nil {
 			return &wedge.Error{Status: 422, Code: "bad_link", Message: err.Error()}
 		}
 		byName[l.Name] = l
