@@ -94,23 +94,34 @@ def _is_oom(e: BaseException) -> bool:
     return isinstance(e, MemoryError) or "out of memory" in text or "outofmemory" in text or "metal::malloc" in text
 
 
+# OUTSIDE_MLX is what the process holds beside MLX's buffers: Python, the tokenizer, the data. About 1.2 GB was
+# measured while an M1 Max trained Qwen3-4B.
+OUTSIDE_MLX = 3 << 29  # 1.5 GiB
+
+
 class _Cap:
     """The memory the program gave this run (SPEC rule 8). MLX treats its limit as a guideline, so the peak is also
     checked after every micro-batch, and going past the cap ends the run with out_of_memory before the Mac runs
-    short; the program's guard (R1.11) is the second line, not the first."""
+    short; the program's guard (R1.11) is the second line, not the first.
+
+    MLX's share is the cap less what the process holds beside it, and freed buffers go back at once: MLX keeps
+    them in a cache that grows to its limit, so a run held to its cap still took the cap and more from the Mac,
+    and the guard ended an M1 Max's Qwen3-4B self-test that fitted."""
 
     def __init__(self, cap: int | None) -> None:
         import mlx.core as mx
 
         self.cap = cap
-        if cap:
-            mx.set_memory_limit(cap)
+        self.limit = max(cap - OUTSIDE_MLX, cap // 2) if cap else None
+        if self.limit:
+            mx.set_memory_limit(self.limit)
+            mx.set_cache_limit(0)
         mx.reset_peak_memory()
 
     def check(self) -> None:
         import mlx.core as mx
 
-        if self.cap and mx.get_peak_memory() > self.cap:
+        if self.limit and mx.get_peak_memory() > self.limit:
             raise PackError("out_of_memory", "the run needs more memory than this machine gave it")
 
 
