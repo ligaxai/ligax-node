@@ -498,3 +498,50 @@ func TestARecheckDuringATestThatIsCutShortIsNotMadeToWait(t *testing.T) {
 	}
 	r.m.Wait()
 }
+
+func TestGuardStopsInARowNeverMakeAVerdict(t *testing.T) {
+	againAtOnce(t)
+	r := newRig(t, "ok")
+	var low atomic.Bool
+	r.m.Memory = func() (uint64, uint64, bool) {
+		if low.Load() {
+			return 100 << 30, 2 << 30, true
+		}
+		return 100 << 30, 80 << 30, true
+	}
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.Wait()
+	dir := r.m.baseDir("t/small", "r1")
+	os.Remove(filepath.Join(r.m.Dir, "runs", "selftest.json"))
+	for i := 0; i < cutsForVerdict+1; i++ {
+		os.WriteFile(filepath.Join(dir, "slow-once"), nil, 0o600)
+		os.Remove(filepath.Join(dir, "started"))
+		low.Store(false)
+		r.m.Due(context.Background())
+		until(t, r.m, "the self-test to start", func() bool { return !gone(filepath.Join(dir, "started")) })
+		low.Store(true) // the owner takes the memory: the guard stops it
+		r.m.Wait()
+	}
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("guard stops made a verdict: %+v", s)
+	}
+}
+
+func TestALowMemoryVerdictIsTriedAgainAfterADay(t *testing.T) {
+	old := SelfTest{State: "failed", At: time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339), Proved: []string{}}
+	if lowMemoryStale(old) {
+		t.Fatal("a failure with no reason went stale")
+	}
+	reason := "low_memory"
+	old.Reason = &reason
+	if !lowMemoryStale(old) {
+		t.Fatal("a day-old low-memory verdict stood")
+	}
+	old.At = time.Now().UTC().Format(time.RFC3339)
+	if lowMemoryStale(old) {
+		t.Fatal("a fresh low-memory verdict went stale")
+	}
+}

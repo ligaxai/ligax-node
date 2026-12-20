@@ -236,7 +236,7 @@ func (m *Manager) Due(ctx context.Context) {
 		return // tried again at a later heartbeat
 	}
 	key := m.testKey(ctx)
-	if s, ok := m.saved(); ok && s.Key == key {
+	if s, ok := m.saved(); ok && s.Key == key && !lowMemoryStale(s.Result) {
 		return
 	}
 	m.mu.Lock()
@@ -258,7 +258,7 @@ func (m *Manager) Due(ctx context.Context) {
 				defer release()
 			}
 		}
-		res, cut := m.selftest(cctx)
+		res, cut, short := m.selftest(cctx)
 		// Cut short (the program stopping, the machine leaving, the guard, too little memory free to
 		// cap it), or a recheck came while it ran: not saved, so it is owed again. The check and the
 		// write hold the lock Recheck takes, so a recheck cannot land between them.
@@ -267,10 +267,12 @@ func (m *Manager) Due(ctx context.Context) {
 		if cut && cctx.Err() == nil && m.rechecks == began {
 			// Cut short again and again with the same machine and bases: it is not the moment, it is the
 			// machine (a desktop never has more free). Saved, so it is not trained on every cutAgainAfter.
-			if m.cutKey != key {
-				m.cuts, m.cutKey = 0, key
+			if m.cutKey != key || !short {
+				m.cuts, m.cutKey = 0, key // only too little free in a row counts; a guard stop starts over
 			}
-			m.cuts++
+			if short {
+				m.cuts++
+			}
 			if m.cuts < cutsForVerdict {
 				m.cutAt = time.Now() // a recheck that came meanwhile is not made to wait
 				m.Log.Info("self-test cut short: owed again", "times", m.cuts)
@@ -309,7 +311,7 @@ func (m *Manager) testPacks() []string {
 // selftest runs each pack's self-test on every held base, and joins what they proved: a machine has
 // passed when any pack proved something. It fails, with the first pack's reason, when none did. cut is
 // true when a pack was stopped for what the machine was doing, not what it can do: nothing is decided.
-func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut bool) {
+func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut, short bool) {
 	out := SelfTest{State: "failed", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}}
 	bases := m.held()
 	var reqBases []map[string]any
@@ -329,8 +331,8 @@ func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut bool) {
 	var failed *engine.Event
 	for _, eng := range m.testPacks() {
 		res, ev := m.selftestPack(ctx, eng, m.pack(eng), reqBases, mounts)
-		if ctx.Err() != nil || ev == errCutShort {
-			return out, true
+		if ctx.Err() != nil || ev == errCutShort || ev == errTooLittleFree {
+			return out, true, ev == errTooLittleFree
 		}
 		if ev != nil {
 			if failed == nil {
@@ -352,7 +354,7 @@ func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut bool) {
 	}
 	if len(out.Proved) > 0 {
 		out.State = "passed"
-		return out, false
+		return out, false, false
 	}
 	reason, detail := "other", "No engine on this machine passed its self-test."
 	if failed != nil {
@@ -367,7 +369,7 @@ func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut bool) {
 		detail = string(r[:200])
 	}
 	out.Reason, out.Detail = &reason, &detail
-	return out, false
+	return out, false, false
 }
 
 // errCutShort is a pack's test ended by the memory guard, never started for want of free memory, or failed
@@ -375,12 +377,28 @@ func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut bool) {
 // about what the machine can do, so it is never saved, and the test is tried again after cutAgainAfter.
 var errCutShort = &engine.Event{T: "error", Code: "selftest_failed", Reason: "low_memory"}
 
+// errTooLittleFree is low memory reported by the pack itself under a cap from what was free: cut short like
+// errCutShort, and the only cut that counts toward cutsForVerdict (a guard stop says nothing of its size).
+var errTooLittleFree = &engine.Event{T: "error", Code: "selftest_failed", Reason: "low_memory"}
+
 // cutAgainAfter is how long after a self-test cut short the next is tried (a var for tests).
 var cutAgainAfter = 15 * time.Minute
 
 // cutsForVerdict self-tests cut short in a row, on the same machine and bases, about an hour apart, and
 // low memory is the machine's: saved as failed until something changes or a recheck comes.
 const cutsForVerdict = 4
+
+// lowMemoryFor is how long a low-memory verdict stands before the test is tried again: a machine judged by
+// a busy hour recovers by itself, and one that is too small costs a try a day.
+const lowMemoryFor = 24 * time.Hour
+
+func lowMemoryStale(r SelfTest) bool {
+	if r.State != "failed" || r.Reason == nil || *r.Reason != "low_memory" {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339, r.At)
+	return err == nil && time.Since(at) > lowMemoryFor
+}
 
 func tooLittleMemory() SelfTest {
 	reason, detail := "low_memory", "The self-test did not have enough free memory to train, several times over an hour."
@@ -457,7 +475,7 @@ func (m *Manager) selftestPack(
 			// With about the cap an idle machine gets, though, nothing else was in the way: the machine is too
 			// small, which is saved, or it would train and fail every cutAgainAfter for good.
 			if end.Reason == "low_memory" && limit > 0 && float64(limit) < 0.9*float64(m.idleCap()) {
-				return engine.SelftestResult{}, errCutShort
+				return engine.SelftestResult{}, errTooLittleFree
 			}
 			return engine.SelftestResult{}, &end
 		}
