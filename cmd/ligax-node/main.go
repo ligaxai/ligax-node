@@ -71,6 +71,9 @@ func main() {
 	cmd, args := os.Args[1], os.Args[2:]
 	var err error
 	switch cmd {
+	case "pack-exec":
+		// Not for people: how a Mac's packs start (runs.PackExec). On success it never returns.
+		err = runs.PackExec(args)
 	case "join":
 		err = join(args)
 	case "run":
@@ -131,7 +134,7 @@ func join(args []string) error {
 	noService := fs.Bool("no-service", false, "do not install a service; start `ligax-node run` yourself")
 	storage := fs.String("storage", defaultStorage, "buckets order links may point into, host/bucket,… (for testing)")
 	orderKey := fs.String("order-key", defaultOrderKey, "LigaX's order key, base64url (for testing)")
-	packList := fs.String("packs", defaultPacks, "pack images by digest, engine=image,… (for testing)")
+	packList := fs.String("packs", defaultPacks, "packs by digest, engine=image,… (engine=archive@sha256:… on a Mac or Windows; for testing)")
 	code, rest := "", args
 	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		code, rest = rest[0], rest[1:]
@@ -289,7 +292,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(runContext(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	mgr := &runs.Manager{
-		Dir: store.Dir, Storage: m.Storage, Packs: m.Packs, Launcher: runs.NewLauncher(ctx), Wedge: client,
+		Dir: store.Dir, Storage: m.Storage, Packs: m.Packs, Launcher: runs.NewLauncher(ctx, store.Dir), Wedge: client,
 		Token: func(ctx context.Context) (string, error) { return client.Token(ctx, m.MachineID, key) },
 		Log:   log, Memory: host.Meminfo, Free: host.DiskFree, ReservePct: guard.DefaultReservePct,
 		Limits: func() *protocol.Limits {
@@ -301,9 +304,10 @@ func run() error {
 		},
 		Paused:    store.Paused,
 		KeepAwake: host.KeepAwake,
+		OnMains:   host.OnMains,
 	}
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
-		PolicyPath: policy.Path(), Runs: mgr}
+		PolicyPath: policy.Path(), Runs: mgr, OnMains: host.OnMains}
 	mgr.Resume(ctx)
 	go mgr.Send(ctx)
 	err = a.Run(ctx)
@@ -558,7 +562,8 @@ func leave(uninstall bool) error {
 	return nil
 }
 
-// parsePacks reads `engine=image,…`, each image by digest (runs.CheckImage).
+// parsePacks reads `engine=pack,…`: on Linux each pack an image by digest, on a Mac or Windows a release
+// archive by hash (runs.CheckRef), so a machine is never given a pack it cannot run.
 func parsePacks(text string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, item := range strings.Split(text, ",") {
@@ -570,7 +575,7 @@ func parsePacks(text string) (map[string]string, error) {
 		if !ok || name == "" {
 			return nil, fmt.Errorf("--packs: %q is not engine=image", item)
 		}
-		if err := runs.CheckImage(image); err != nil {
+		if err := runs.CheckRef(image); err != nil {
 			return nil, fmt.Errorf("--packs %s: %w", name, err)
 		}
 		out[name] = image

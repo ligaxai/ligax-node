@@ -77,6 +77,9 @@ type Heartbeat struct {
 	Paused bool `json:"paused"`
 	// Limits are what the machine's own policy file allows; null means no limits.
 	Limits *Limits `json:"limits"`
+	// OnMains says whether the machine runs on mains power; left out when it cannot tell (a desktop, mostly).
+	// Wedge places no run on a machine on battery (R3.4a).
+	OnMains *bool `json:"on_mains,omitempty"`
 }
 
 // Report tells Wedge what became of an order, or how a run is going (SPEC "Reports"). An order that

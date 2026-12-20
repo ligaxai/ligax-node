@@ -54,6 +54,8 @@ type Agent struct {
 	Sleep func(ctx context.Context, d time.Duration) error
 	// Runs carries out training orders. Nil: they are refused as not in this version.
 	Runs *runs.Manager
+	// OnMains reads the power source for the heartbeat (host.OnMains). Nil: not reported.
+	OnMains func() *bool
 
 	window  host.Window
 	status  state.Status
@@ -176,7 +178,15 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		Running:  a.running(),
 		Paused:   a.Store.Paused(),
 		Limits:   limits,
+		OnMains:  a.onMains(),
 	}
+}
+
+func (a *Agent) onMains() *bool {
+	if a.OnMains == nil {
+		return nil
+	}
+	return a.OnMains()
 }
 
 func (a *Agent) running() []protocol.Running {
@@ -320,10 +330,25 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 	return nil
 }
 
+// onBatteryHeld is how long a refusal for being on battery is kept in the order log.
+const onBatteryHeld = 2 * time.Minute
+
+func minTime(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
 // refuse logs a train.start as refused with its code, then reports it so.
 func (a *Agent) refuse(ctx context.Context, token string, log *state.OrderLog, o *protocol.Order, code string) {
 	log.LastSeq = max(log.LastSeq, o.Seq)
-	log.Refused[o.ID] = state.Refusal{Code: code, Until: o.ExpiresAt}
+	until := o.ExpiresAt
+	if code == runs.CodeOnBattery {
+		// Plugged in again, the same order sent again is taken: its refusal is kept only briefly.
+		until = minTime(until, time.Now().Add(onBatteryHeld))
+	}
+	log.Refused[o.ID] = state.Refusal{Code: code, Until: until}
 	if err := a.Store.SaveOrders(*log); err != nil {
 		a.Log.Error("refusal not logged", "order_id", o.ID, "error", err.Error())
 	}

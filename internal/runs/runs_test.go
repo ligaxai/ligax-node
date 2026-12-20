@@ -33,6 +33,11 @@ func TestMain(m *testing.M) {
 		fakeTrainer()
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "pack-exec" {
+		// As `ligax-node pack-exec`: returns only when it could not become the pack.
+		fmt.Fprintln(os.Stderr, PackExec(os.Args[2:]))
+		os.Exit(3)
+	}
 	os.Exit(m.Run())
 }
 

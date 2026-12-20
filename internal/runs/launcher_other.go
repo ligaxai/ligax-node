@@ -4,6 +4,9 @@ package runs
 
 import "context"
 
-// NewLauncher: on Windows and Mac packs run natively (lane 2's M8/M9), not in containers. Until that is
-// wired here, every train.start is refused as no_engine and Wedge places the run elsewhere.
-func NewLauncher(context.Context) Launcher { return nil }
+// NewLauncher runs packs natively on a Mac or Windows (M9): from release archives in the state folder's
+// packs/, without containers.
+func NewLauncher(_ context.Context, stateDir string) Launcher { return NewNative(stateDir) }
+
+// CheckRef says whether ref may name a pack on this system: a release archive by hash.
+func CheckRef(ref string) error { return CheckPack(ref) }

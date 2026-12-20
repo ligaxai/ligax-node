@@ -408,3 +408,46 @@ func TestTrainOrdersGoToTheRunsAndARefusalSaysWhy(t *testing.T) {
 		t.Fatalf("reports = %v", got)
 	}
 }
+
+// The power source goes in the heartbeat when the machine can tell, so Wedge places no run on a laptop
+// on battery (R3.4a); a machine that cannot tell leaves it out.
+func TestThePowerSourceGoesInTheHeartbeat(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.run(1)
+	if hb := r.wedge.beats[0]; hb.OnMains != nil {
+		t.Fatalf("on_mains sent with no reading: %v", *hb.OnMains)
+	}
+	off := false
+	r.agent.OnMains = func() *bool { return &off }
+	r.run(1)
+	if hb := r.wedge.beats[1]; hb.OnMains == nil || *hb.OnMains {
+		t.Fatalf("on_mains = %v", hb.OnMains)
+	}
+}
+
+// A start refused on battery is held in the order log for two minutes only, not until the order expires:
+// plugged in again, the same order sent again is taken.
+func TestARefusalOnBatteryIsHeldBriefly(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.agent.Machine.Storage = protocol.Storage{{Host: "storage.googleapis.com", Name: "ligax-runs"}}
+	off := false
+	r.agent.Runs = &runs.Manager{Dir: r.agent.Store.Dir, Log: r.agent.Log, Storage: r.agent.Machine.Storage,
+		Launcher: runs.NewNative(r.agent.Store.Dir), Packs: map[string]string{"train-torch": "x"},
+		OnMains: func() *bool { return &off }}
+	link := func(n string) string { return "https://storage.googleapis.com/ligax-runs/" + n }
+	sum := strings.Repeat("1", 64)
+	start := `{"job_id":"j-1","attempt":1,"engine":"train-torch","base":{"repo_id":"o/m","revision":"r",` +
+		`"files":[{"name":"m.safetensors","link":"` + link("m") + `","sha256":"` + sum + `"}]},"method":"lora",` +
+		`"settings":{},"links":{"dataset":{"link":"` + link("d") + `","sha256":"` + sum + `"},"held_out":null}}`
+	r.wedge.orders = []protocol.Signed{r.order("o-1", 1, "train.start", start)}
+	r.run(1)
+	if got := r.reports(); len(got) != 1 || got[0] != "o-1:refused:"+runs.CodeOnBattery {
+		t.Fatalf("reports = %v", got)
+	}
+	log, _ := r.agent.Store.Orders()
+	if until := log.Refused["o-1"].Until; until.After(time.Now().Add(2*time.Minute)) || until.Before(time.Now()) {
+		t.Fatalf("held until %v", until)
+	}
+}

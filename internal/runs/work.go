@@ -33,6 +33,7 @@ const (
 	codeUploadFailed      = "upload_failed"
 	codeBadUpload         = "bad_upload"
 	codeRunaway           = "runaway"
+	codeInterrupted       = "interrupted"
 )
 
 // plainName is a file name with no folder in it: the only kind an adapter may hold. Weights and their
@@ -153,7 +154,7 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		return
 	}
 	// The pack's own context is ctx: when it ends the pack is asked to stop and saves a checkpoint.
-	run, err := engine.Pack{Command: cmd}.Start(ctx, "train", req)
+	run, err := engine.Pack{Command: cmd, MemoryLimit: uint64(max(limit, 0))}.Start(ctx, "train", req)
 	if err != nil {
 		m.Log.Error("pack start", "error", err.Error())
 		m.fail(a, codeTrainingFailed, "This machine could not start the trainer.")
@@ -161,11 +162,13 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 	}
 	a.mu.Lock()
 	a.pack = run
-	a.kill = func() { m.Launcher.Remove(name) }
+	// Docker's Remove ends the container; a native pack has none, so the pack's own process group (or Job
+	// Object) is killed as well. For Docker that kill reaches only the docker client, already ending.
+	a.kill = func() { m.Launcher.Remove(name); run.Kill() }
 	why := a.why
 	a.mu.Unlock()
 	if why == stopGuard {
-		go m.Launcher.Remove(name) // halted by the guard while the pack was starting
+		go func() { m.Launcher.Remove(name); run.Kill() }() // halted by the guard while the pack was starting
 	}
 
 	started := time.Now()
@@ -179,6 +182,17 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		go g.Run(gctx)
 		var once sync.Once
 		unguard = func() { once.Do(func() { g.Release(); gstop() }) }
+		defer unguard()
+	}
+	// A laptop trains only on mains power (R3.4a). Watched while the trainer runs, as the guard is: unplugged
+	// then, the trainer saves a checkpoint and stops, and Wedge starts the run again (interrupted). Storing a
+	// finished adapter is not stopped for it.
+	if m.OnMains != nil {
+		pctx, pstop := context.WithCancel(ctx)
+		go m.watchPower(pctx, a)
+		var once sync.Once
+		prev := unguard
+		unguard = func() { once.Do(func() { prev(); pstop() }) }
 		defer unguard()
 	}
 	// A metric point is held until the next one, so a held-out loss the trainer logs on its own line for
@@ -291,6 +305,11 @@ func (m *Manager) stopped(parent context.Context, a *active) {
 	case stopGuard:
 		m.end(a, protocol.Report{State: protocol.RunFailed, Code: codeRunaway,
 			Message: "Training was stopped to keep memory free for the machine's other programs."})
+	case stopUnplugged:
+		// Wedge reads failed with code interrupted as INTERRUPTED: the run starts again, counted against its
+		// restarts, on a machine that is plugged in.
+		m.end(a, protocol.Report{State: protocol.RunFailed, Code: codeInterrupted,
+			Message: "Training stopped because the machine was unplugged from power."})
 	case stopMoved, stopGone:
 		a.mu.Lock()
 		a.ended = true
