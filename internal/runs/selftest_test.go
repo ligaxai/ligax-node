@@ -2,11 +2,15 @@ package runs
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,6 +40,11 @@ func fakeSelftest() {
 	}
 	largest := 0.0
 	for _, b := range req.Bases {
+		if _, err := os.Stat(filepath.Join(b.Path, "no-result")); err == nil {
+			// As a sandbox that will not let the pack reach its folder: a reason on stderr, nothing on stdout.
+			os.Stderr.WriteString("sh: cd: packs/train: Not a directory\n")
+			os.Exit(126)
+		}
 		if _, err := os.Stat(filepath.Join(b.Path, "no-gpu")); err == nil {
 			emit(map[string]any{"t": "error", "code": "selftest_failed", "reason": "no_gpu", "detail": "no NVIDIA GPU is visible"})
 			os.Exit(1)
@@ -141,6 +150,33 @@ func TestAFailedSelfTestSaysWhyByName(t *testing.T) {
 		t.Fatalf("got %+v", s)
 	}
 }
+
+func TestASelfTestThatEndsWithNoResultLogsWhatThePackSaid(t *testing.T) {
+	r := newRig(t, "ok")
+	var out lockedBuffer
+	r.m.Log = slog.New(slog.NewTextHandler(&out, nil))
+	p := r.prepare(t, "t/noresult", map[string][]byte{"model.safetensors": safetensors(1_000_000), "no-result": []byte("x")})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "failed" })
+	r.m.Wait()
+	if got := out.String(); !strings.Contains(got, "ended without a result") || !strings.Contains(got, "Not a directory") {
+		t.Fatalf("the log does not say why: %s", got)
+	}
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+func (l *lockedBuffer) String() string { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
 
 func TestABaseWhoseFileIsWrongIsNotHeldAndNotTested(t *testing.T) {
 	r := newRig(t, "ok")
