@@ -305,6 +305,7 @@ func run() error {
 		Paused:    store.Paused,
 		KeepAwake: host.KeepAwake,
 		OnMains:   host.OnMains,
+		Version:   version,
 	}
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
 		PolicyPath: policy.Path(), Runs: mgr, OnMains: host.OnMains}

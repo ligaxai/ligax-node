@@ -170,11 +170,16 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		limits = &protocol.Limits{NoTraining: true, NoChat: true}
 	}
 	readings, _ := json.Marshal(r)
+	bases, selfTest := json.RawMessage("[]"), json.RawMessage("null")
+	if a.Runs != nil {
+		a.Runs.Due(ctx) // owed after joining, an update, a new base or a recheck; returns at once
+		bases, selfTest = a.Runs.Bases(), a.Runs.SelfTestReport()
+	}
 	return protocol.Heartbeat{
 		Readings: readings,
 		Models:   json.RawMessage("[]"),
-		Bases:    json.RawMessage("[]"),
-		SelfTest: json.RawMessage("null"),
+		Bases:    bases,
+		SelfTest: selfTest,
 		Running:  a.running(),
 		Paused:   a.Store.Paused(),
 		Limits:   limits,
@@ -282,7 +287,7 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		}
 		switch o.Action {
 		case "recheck", "remove":
-		case "train.start", "train.stop":
+		case "train.start", "train.stop", "prepare":
 			if a.Runs != nil {
 				break
 			}
@@ -320,12 +325,24 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			s := o.Args.(*protocol.TrainStop)
 			a.Runs.Stop(o.ID, s.JobID, s.Attempt)
 			continue
+		case "prepare":
+			// Done once taken: the heartbeat's `bases` says when the base has arrived. Refused (a run or
+			// another base is in hand): Wedge sends it again later.
+			if code := a.Runs.Prepare(ctx, *o.Args.(*protocol.Prepare)); code != "" {
+				delete(log.Seen, o.ID)
+				a.refuse(ctx, token, &log, o, code)
+				continue
+			}
+		case "recheck":
+			if a.Runs != nil {
+				a.Runs.Recheck(ctx)
+			}
 		}
 		a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportDone})
 		if o.Action == "remove" {
 			return a.removed(protocol.CodeRemoved)
 		}
-		// recheck: the next heartbeat carries fresh readings; the self-test comes with M4d.
+		// recheck: the next heartbeat carries fresh readings, and the self-test runs again.
 	}
 	return nil
 }

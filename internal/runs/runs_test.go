@@ -52,6 +52,10 @@ func TestMain(m *testing.M) {
 // fakeTrainer speaks engine/SPEC.md's train verb. settings.mode: "ok" trains 3 steps; "wait" trains a
 // step, saves a checkpoint, then waits for a stop and ends stopped; "oom" fails out of memory.
 func fakeTrainer() {
+	if len(os.Args) > 2 && os.Args[2] == "selftest" {
+		fakeSelftest()
+		return
+	}
 	in := bufio.NewReader(os.Stdin)
 	line, _ := in.ReadString('\n')
 	var req struct {

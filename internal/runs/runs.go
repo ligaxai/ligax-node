@@ -74,9 +74,13 @@ type Manager struct {
 	OnMains func() *bool
 	// PowerEvery overrides powerEvery (tests only).
 	PowerEvery time.Duration
+	// Version is the program's own version: a self-test proved with another one is not sent (selftest.go).
+	Version string
 
 	mu     sync.Mutex
 	cur    *active
+	chore  string         // "prepare" or "selftest" while one goes: no run starts meanwhile, and no second chore
+	wg     sync.WaitGroup // the chore's goroutine
 	box    *outbox
 	wake   chan struct{}
 	onceOK sync.Once
@@ -160,7 +164,7 @@ func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainSta
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cur != nil {
+	if m.cur != nil || m.chore != "" {
 		return CodeBusy
 	}
 	rec := record{OrderID: orderID, Args: a}
@@ -182,7 +186,7 @@ func (m *Manager) Refusal(a protocol.TrainStart) string {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cur != nil {
+	if m.cur != nil || m.chore != "" {
 		return CodeBusy
 	}
 	return ""
@@ -414,6 +418,7 @@ func (m *Manager) Wait() {
 	if cur != nil {
 		<-cur.doneCh
 	}
+	m.wg.Wait() // a base being fetched or a self-test: both end with the program's context
 }
 
 func (m *Manager) poke() {
