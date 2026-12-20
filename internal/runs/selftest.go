@@ -253,7 +253,8 @@ func (m *Manager) Due(ctx context.Context) {
 	}
 	key := m.testKey(ctx)
 	// A day-later try for a larger base starts above what was proved: the smaller base is not trained
-	// again, and a try cut short keeps the pass (it is the floor), so the machine never loses its reading.
+	// again, and a try cut short keeps the pass (it is the floor): the pass is kept across the retry, though
+	// the machine reports `running`, with no size, while the larger base is tried.
 	var floor *float64
 	if s, ok := m.saved(); ok && s.Key == key {
 		if !s.retryDue() {
@@ -283,9 +284,10 @@ func (m *Manager) Due(ctx context.Context) {
 			}
 		}
 		res, cut, partial := m.selftest(cctx, floor)
-		// Cut short (the program stopping, the machine leaving, the guard, too little memory free to
-		// cap it), or a recheck came while it ran: not saved, so it is owed again. The check and the
-		// write hold the lock Recheck takes, so a recheck cannot land between them.
+		// Cut short (the guard, too little memory free to cap it) before anything passed: not saved,
+		// and owed again, until cutsForVerdict in a row save low memory. The program stopping, the
+		// machine leaving or a recheck while it ran: never saved. The check and the write hold the lock
+		// Recheck takes, so a recheck cannot land between them.
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if cut && cctx.Err() == nil && m.rechecks == began {
@@ -416,9 +418,9 @@ func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut
 	return out, false, false
 }
 
-// errCutShort is a pack's test ended by the memory guard, never started for want of free memory, or failed
-// for low memory under a cap set from what was free then: the owner was using the machine. It says nothing
-// about what the machine can do, so it is never saved, and the test is tried again after cutAgainAfter.
+// errCutShort is a pack's test ended by the memory guard, or never started for want of free memory. Like
+// errTooLittleFree it is not a verdict by itself: the test is tried again after cutAgainAfter, and only
+// cutsForVerdict in a row save low memory (after a smaller base passed, the pass is saved as partial).
 var errCutShort = &engine.Event{T: "error", Code: "selftest_failed", Reason: "low_memory"}
 
 // errTooLittleFree is low memory reported by the pack itself under a cap from what was free: cut short like
