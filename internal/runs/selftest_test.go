@@ -330,3 +330,29 @@ func TestAFailedHardwareReadKeepsTheLastGoodOneAndNoneYetStartsNoTest(t *testing
 		t.Fatalf("a failed read hid the result: %+v", s)
 	}
 }
+
+type pruneLauncher struct {
+	*fakeLauncher
+	pruned int
+}
+
+func (p *pruneLauncher) Prune(context.Context, map[string]bool) []string { p.pruned++; return []string{"x"} }
+
+func TestNoPackIsPrunedWhileABaseIsFetchedOrTested(t *testing.T) {
+	r := newRig(t, "ok")
+	pl := &pruneLauncher{fakeLauncher: r.l}
+	r.m.Launcher = pl
+	r.m.init()
+	r.m.mu.Lock()
+	r.m.chore = "selftest"
+	r.m.mu.Unlock()
+	if got := r.m.Prune(context.Background(), nil); got != nil || pl.pruned != 0 {
+		t.Fatalf("pruned during a chore: %v", got)
+	}
+	r.m.mu.Lock()
+	r.m.chore = ""
+	r.m.mu.Unlock()
+	if got := r.m.Prune(context.Background(), nil); len(got) != 1 || pl.pruned != 1 {
+		t.Fatalf("not pruned once free: %v", got)
+	}
+}

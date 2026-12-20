@@ -38,7 +38,8 @@ import (
 
 // Set by release builds: -ldflags "-X main.version=… -X main.defaultWedge=https://…
 // -X main.defaultStorage=host/bucket,… -X main.defaultOrderKey=<base64url> -X main.defaultPacks=engine=image,…"
-// (the storage list, the order key and the pack images move into the signed release list in M8).
+// A release build also sets release.go's releaseKeys, releaseAddress and packRegistry; it then takes its packs
+// and storage from the signed release list (docs/release-list.md), and defaultStorage and defaultPacks stay empty.
 //
 // The order key is the public half of the key only LigaX's signer holds. It comes with the program, never
 // from Wedge's join answer: a taken-over Wedge could otherwise hand a joining machine its own key and sign
@@ -154,6 +155,10 @@ func join(args []string) error {
 	}
 	if code == "" || *base == "" {
 		return errors.New("usage: ligax-node join <code> (and --wedge <address> on a build without one)")
+	}
+	if usesReleaseList() && (*storage != "" || *packList != "") {
+		// A release build takes both from LigaX's signed release list, never from a flag.
+		return errors.New("this build takes its packs and storage from LigaX's signed release list: --packs and --storage are for test builds")
 	}
 	buckets, err := parseStorage(*storage)
 	if err != nil {
@@ -327,6 +332,25 @@ func run() error {
 	}
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
 		PolicyPath: policy.Path(), Runs: mgr, OnMains: host.OnMains}
+	h, err := newHolder(store.Dir)
+	if err != nil {
+		return err
+	}
+	if h != nil {
+		wireRelease(ctx, h, mgr, log)
+		if err := h.Open(); err != nil {
+			log.Warn("the held release list was not used", "error", err.Error())
+		}
+		hints := make(chan int64, 1)
+		go releaseLoop(ctx, h, hints, log)
+		a.Release, a.Storage = h, mgr.CurrentStorage
+		a.Hint = func(serial int64) {
+			select {
+			case hints <- serial:
+			default:
+			}
+		}
+	}
 	mgr.Resume(ctx)
 	go mgr.Send(ctx)
 	err = a.Run(ctx)
@@ -429,7 +453,11 @@ func checkCmd(args []string) error {
 		}
 	}
 	problems := check.Run(context.Background(), checkEnv(dir, strings.TrimRight(*base, "/")))
-	if len(problems) == 0 {
+	release := releaseCheck(dir)
+	for _, line := range release {
+		fmt.Println("- Release list:", line)
+	}
+	if len(problems) == 0 && len(release) == 0 {
 		fmt.Println("No problems found.")
 		return nil
 	}

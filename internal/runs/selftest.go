@@ -71,7 +71,7 @@ func (m *Manager) selftestPath() string { return filepath.Join(m.Dir, "runs", "s
 // the base has arrived, so a fetch that failed is simply sent again by Wedge.
 func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 	m.init()
-	if m.Launcher == nil || len(m.Packs) == 0 {
+	if m.Launcher == nil || len(m.packs()) == 0 {
 		return CodeNoEngine
 	}
 	if m.Paused != nil && m.Paused() {
@@ -278,7 +278,7 @@ func (m *Manager) testPacks() []string {
 	if m.Limits != nil {
 		l = m.Limits()
 	}
-	for _, eng := range sortedKeys(m.Packs) {
+	for _, eng := range sortedKeys(m.packs()) {
 		if strings.HasPrefix(eng, "train-") && (l == nil || !l.NoTraining) {
 			out = append(out, eng)
 		}
@@ -308,7 +308,7 @@ func (m *Manager) selftest(ctx context.Context) (_ SelfTest, cut bool) {
 	proved := map[string]bool{}
 	var failed *engine.Event
 	for _, eng := range m.testPacks() {
-		res, ev := m.selftestPack(ctx, eng, m.Packs[eng], reqBases, mounts)
+		res, ev := m.selftestPack(ctx, eng, m.pack(eng), reqBases, mounts)
 		if ctx.Err() != nil || ev == errCutShort {
 			return out, true
 		}
@@ -479,8 +479,9 @@ func (m *Manager) testKey(ctx context.Context) string {
 	h := sha256.New()
 	hw, _ := m.hardware(ctx)
 	fmt.Fprintf(h, "v2\x00%s\x00hw\x00%s\x00", m.Version, hw)
-	for _, eng := range sortedKeys(m.Packs) {
-		fmt.Fprintf(h, "pack\x00%s\x00%s\x00", eng, m.Packs[eng])
+	packs := m.packs()
+	for _, eng := range sortedKeys(packs) {
+		fmt.Fprintf(h, "pack\x00%s\x00%s\x00", eng, packs[eng])
 	}
 	bases := m.held()
 	sort.Slice(bases, func(i, j int) bool {

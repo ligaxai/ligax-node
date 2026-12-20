@@ -49,9 +49,11 @@ type Sender interface {
 
 // Manager holds the machine's one run.
 type Manager struct {
-	Dir      string // the program's state folder; runs live under runs/, bases under bases/
+	Dir string // the program's state folder; runs live under runs/, bases under bases/
+	// Storage and Packs are where order links may point and the pack per engine, as the machine started:
+	// SetRelease replaces both when a new release list is taken.
 	Storage  protocol.Storage
-	Packs    map[string]string // engine name -> image by digest
+	Packs    map[string]string // engine name -> image by digest, or native pack <archive>@sha256:<hex>
 	Launcher Launcher          // Docker on Linux, Native on a Mac or Windows; nil: every train.start is refused
 	Wedge    Sender
 	Token    func(ctx context.Context) (string, error)
@@ -76,6 +78,13 @@ type Manager struct {
 	PowerEvery time.Duration
 	// Version is the program's own version: a self-test proved with another one is not sent (selftest.go).
 	Version string
+
+	// Standing is the release list's gate (release.Holder.Standing): "" when this program may take new work,
+	// else the code a train.start is refused with (update_needed, release_list_stale, no_release_list).
+	// Nil: no list is used (a test machine with `join --packs`).
+	Standing func() string
+
+	rmu sync.Mutex // guards Packs and Storage once SetRelease may run
 
 	mu    sync.Mutex
 	cur   *active
@@ -106,6 +115,7 @@ type active struct {
 	state   string
 	prog    int
 	pack    *engine.Run
+	ref     string // the pack it runs, as Packs named it when it started; kept by Prune while it runs
 	kill    func() // ends the trainer at once (its container, or its native process group); nil until it started
 	// stopOrder is the train.stop order this run is stopping for: its last report carries the order's id,
 	// so Wedge hears the stop was carried out only once the run has stopped.
@@ -204,8 +214,13 @@ func (m *Manager) Refusal(a protocol.TrainStart) string {
 }
 
 func (m *Manager) refusal(a protocol.TrainStart) string {
+	if m.Standing != nil {
+		if s := m.Standing(); s != "" {
+			return s
+		}
+	}
 	switch {
-	case m.Launcher == nil || m.Packs[a.Engine] == "":
+	case m.Launcher == nil || m.pack(a.Engine) == "":
 		return CodeNoEngine
 	case m.Paused != nil && m.Paused():
 		return CodePaused

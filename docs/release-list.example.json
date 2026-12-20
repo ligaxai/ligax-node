@@ -1,0 +1,178 @@
+{
+  "format": 1,
+  "serial": 42,
+  "issued_at": "2027-01-11T09:00:00Z",
+  "expires_at": "2027-02-10T09:00:00Z",
+  "programs": [
+    {
+      "version": "1.4.0",
+      "target": "linux-amd64",
+      "archive": "ligax-node-1.4.0-linux-amd64.tar.gz",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 18350112
+    },
+    {
+      "version": "1.4.0",
+      "target": "linux-arm64",
+      "archive": "ligax-node-1.4.0-linux-arm64.tar.gz",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 18350112
+    },
+    {
+      "version": "1.4.0",
+      "target": "darwin-arm64",
+      "archive": "ligax-node-1.4.0-darwin-arm64.tar.gz",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 18350112
+    },
+    {
+      "version": "1.4.0",
+      "target": "windows-amd64",
+      "archive": "ligax-node-1.4.0-windows-amd64.zip",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 18350112
+    },
+    {
+      "version": "1.3.2",
+      "target": "linux-amd64",
+      "archive": "ligax-node-1.3.2-linux-amd64.tar.gz",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "size": 18350112
+    },
+    {
+      "version": "1.3.2",
+      "target": "linux-arm64",
+      "archive": "ligax-node-1.3.2-linux-arm64.tar.gz",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "size": 18350112
+    },
+    {
+      "version": "1.3.2",
+      "target": "darwin-arm64",
+      "archive": "ligax-node-1.3.2-darwin-arm64.tar.gz",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "size": 18350112
+    },
+    {
+      "version": "1.3.2",
+      "target": "windows-amd64",
+      "archive": "ligax-node-1.3.2-windows-amd64.zip",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "size": 18350112
+    },
+    {
+      "version": "1.2.5",
+      "target": "linux-amd64",
+      "archive": "ligax-node-1.2.5-linux-amd64.tar.gz",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "size": 18350112
+    },
+    {
+      "version": "1.2.5",
+      "target": "linux-arm64",
+      "archive": "ligax-node-1.2.5-linux-arm64.tar.gz",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "size": 18350112
+    },
+    {
+      "version": "1.2.5",
+      "target": "darwin-arm64",
+      "archive": "ligax-node-1.2.5-darwin-arm64.tar.gz",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "size": 18350112
+    },
+    {
+      "version": "1.2.5",
+      "target": "windows-amd64",
+      "archive": "ligax-node-1.2.5-windows-amd64.zip",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "size": 18350112
+    }
+  ],
+  "supported": [
+    "1.4.0",
+    "1.3.2",
+    "1.2.5"
+  ],
+  "packs": [
+    {
+      "engine": "train-torch",
+      "version": "0.5.1",
+      "target": "linux-amd64-cuda12",
+      "spec": 1,
+      "image": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "engine": "train-torch",
+      "version": "0.5.1",
+      "target": "windows-amd64-cuda13",
+      "spec": 1,
+      "archive": "train-torch-0.5.1-windows-amd64-cuda13.zip",
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "size": 9123456789
+    },
+    {
+      "engine": "train-mlx",
+      "version": "0.3.0",
+      "target": "darwin-arm64-metal",
+      "spec": 1,
+      "archive": "train-mlx-0.3.0-darwin-arm64-metal.tar.gz",
+      "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "size": 412316860
+    },
+    {
+      "engine": "serve-llamacpp",
+      "version": "0.2.0",
+      "target": "linux-amd64-cpu",
+      "spec": 1,
+      "image": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "engine": "serve-llamacpp",
+      "version": "0.2.0",
+      "target": "linux-amd64-cuda12",
+      "spec": 1,
+      "image": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "engine": "serve-llamacpp",
+      "version": "0.2.0",
+      "target": "linux-arm64-cpu",
+      "spec": 1,
+      "image": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "engine": "serve-llamacpp",
+      "version": "0.2.0",
+      "target": "darwin-arm64-metal",
+      "spec": 1,
+      "archive": "serve-llamacpp-0.2.0-darwin-arm64-metal.tar.gz",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "size": 31457280
+    },
+    {
+      "engine": "serve-llamacpp",
+      "version": "0.2.0",
+      "target": "windows-amd64-cpu",
+      "spec": 1,
+      "archive": "serve-llamacpp-0.2.0-windows-amd64-cpu.zip",
+      "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "size": 41943040
+    },
+    {
+      "engine": "serve-llamacpp",
+      "version": "0.2.0",
+      "target": "windows-amd64-cuda12",
+      "spec": 1,
+      "archive": "serve-llamacpp-0.2.0-windows-amd64-cuda12.zip",
+      "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "size": 512000000
+    }
+  ],
+  "storage": [
+    {
+      "host": "storage.example.com",
+      "name": "example-runs"
+    }
+  ]
+}
