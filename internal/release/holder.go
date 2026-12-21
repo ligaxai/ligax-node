@@ -39,6 +39,16 @@ const (
 	ReasonFile = "release-reason"
 )
 
+// Files are what the release list leaves in the state folder, with the copy a write in progress makes.
+// `leave` keeps them (the serial is the floor against an older list); `uninstall` deletes them.
+func Files() []string {
+	var out []string
+	for _, name := range []string{HeldFile, SerialFile, ReasonFile} {
+		out = append(out, name, name+".tmp")
+	}
+	return out
+}
+
 // held is HeldFile: the exact bytes of both files, base64url.
 type held struct {
 	List string `json:"list"`

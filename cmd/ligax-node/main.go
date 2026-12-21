@@ -31,6 +31,7 @@ import (
 	"github.com/ligaxai/ligax-node/internal/host"
 	"github.com/ligaxai/ligax-node/internal/policy"
 	"github.com/ligaxai/ligax-node/internal/relay"
+	"github.com/ligaxai/ligax-node/internal/release"
 	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/service"
 	"github.com/ligaxai/ligax-node/internal/state"
@@ -714,16 +715,32 @@ func leave(uninstall bool) error {
 	if !uninstall {
 		return nil
 	}
-	for _, name := range []string{state.LogFile, state.LogFile + ".1"} {
-		if err := os.Remove(filepath.Join(store.Dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	if err := os.Remove(store.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("the folder %s still holds files this program did not make: %w", store.Dir, err)
+	if err := removeOwnFiles(store.Dir); err != nil {
+		return err
 	}
 	exe, _ := os.Executable()
 	fmt.Println("Uninstalled. Delete the program itself:", exe)
+	return nil
+}
+
+// ownFiles are what this program leaves in its state folder once `leave` has run: its log, and the
+// release list it holds. `leave` keeps the list, whose serial is the floor that stops an older list being
+// taken; `uninstall` takes the program off, so it goes too. Missing one here made `uninstall` refuse the
+// folder as holding "files this program did not make" (live pass, a Mac, 2026-12-21).
+// Each package names its own files, so a file one adds later is not missed here.
+var ownFiles = append([]string{state.LogFile, state.LogFile + ".1"}, release.Files()...)
+
+// removeOwnFiles deletes ownFiles from dir, then dir itself, which must then be empty: anything else in it
+// is not this program's to delete.
+func removeOwnFiles(dir string) error {
+	for _, name := range ownFiles {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("the folder %s still holds files this program did not make: %w", dir, err)
+	}
 	return nil
 }
 
