@@ -207,6 +207,7 @@ func TestJoinShowsTheV3CodeWhateverTheAnswerHolds(t *testing.T) {
 // before approval), and never for one that has beaten: its code is spent.
 func TestRunRevealsTheSavedNonceOnlyBeforeApproval(t *testing.T) {
 	_, key, _ := ed25519.GenerateKey(nil)
+	joined := time.Now().Add(-time.Minute)
 	cases := []struct {
 		name string
 		st   *state.Status
@@ -216,6 +217,7 @@ func TestRunRevealsTheSavedNonceOnlyBeforeApproval(t *testing.T) {
 		{"waiting", &state.Status{State: "waiting_approval"}, "saved-nonce"},
 		{"approved before, now offline", &state.Status{State: "offline", LastBeatAt: time.Now()}, nil},
 		{"approved, online", &state.Status{State: "online", LastBeatAt: time.Now()}, nil},
+		{"a beat from an earlier membership", &state.Status{State: "removed", LastBeatAt: joined.Add(-time.Hour)}, "saved-nonce"},
 	}
 	for _, c := range cases {
 		var got map[string]any
@@ -224,7 +226,7 @@ func TestRunRevealsTheSavedNonceOnlyBeforeApproval(t *testing.T) {
 			w.WriteHeader(403)
 			_, _ = w.Write([]byte(`{"error":{"code":"waiting_approval","message":"m"}}`))
 		}))
-		client, err := runClient(&state.Machine{Wedge: srv.URL, MatchNonce: "saved-nonce"}, c.st)
+		client, err := runClient(&state.Machine{Wedge: srv.URL, MatchNonce: "saved-nonce", JoinedAt: joined}, c.st)
 		if err != nil {
 			t.Fatal(err)
 		}

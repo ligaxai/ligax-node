@@ -237,7 +237,9 @@ func runClient(m *state.Machine, st *state.Status) (*wedge.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if m.MatchNonce != "" && (st == nil || st.LastBeatAt.IsZero()) {
+	// Only a beat since this join counts: a status left from an earlier membership never stops a new
+	// machine revealing. A missing or wiped beat time reveals again, which Wedge ignores once approved.
+	if m.MatchNonce != "" && (st == nil || !st.LastBeatAt.After(m.JoinedAt)) {
 		client.RevealMatch(m.MatchNonce)
 	}
 	return client, nil
