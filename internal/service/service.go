@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 )
@@ -104,7 +105,7 @@ func (c chainFS) rootOnly(f pathFacts) bool {
 // a folder above it may be a link of root's (on OSTree systems /usr/local is one) when where it
 // leads passes the same test. Checked before anything is written there, and again after.
 func (c chainFS) binProblem(dir string) error {
-	dir = filepath.Clean(dir)
+	dir = path.Clean(dir)
 	if f, err := c.Lstat(dir); err == nil {
 		if f.Mode&os.ModeSymlink != 0 {
 			return fmt.Errorf("%s is a link; the program is only kept in a real folder", dir)
@@ -115,14 +116,17 @@ func (c chainFS) binProblem(dir string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return c.chainProblem(filepath.Dir(dir), 0)
+	return c.chainProblem(path.Dir(dir), 0)
 }
 
+// chainProblem walks dir and every folder above it. The paths are Linux ones, the only system with a root
+// service that keeps its own copy, so they are walked with slash-only path, not filepath: the same answer
+// on every system the tests run on (filepath on Windows would turn /usr/local into \usr\local).
 func (c chainFS) chainProblem(dir string, depth int) error {
 	if depth > 8 {
 		return fmt.Errorf("%s leads through too many links", dir)
 	}
-	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+	for p := path.Clean(dir); ; p = path.Dir(p) {
 		f, err := c.Lstat(p)
 		if err != nil {
 			return err
@@ -141,7 +145,7 @@ func (c chainFS) chainProblem(dir string, depth int) error {
 		} else if !c.rootOnly(f) {
 			return fmt.Errorf("%s can be changed by users other than root, who could swap the program", p)
 		}
-		if p == filepath.Dir(p) {
+		if p == path.Dir(p) {
 			return nil
 		}
 	}
