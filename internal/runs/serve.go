@@ -90,6 +90,13 @@ func (s *modelSet) has(name string) bool {
 	return false
 }
 
+// answers says whether a chat may name this model: one of its adapters, or its base by repo id while it
+// serves any adapter (the pack's router answers to both). The base is what a version is compared with in
+// an evaluation, and a server runs only for adapters, so the base alone is never started for a chat.
+func (s *modelSet) answers(name string) bool {
+	return s.has(name) || (name != "" && name == s.Base.RepoID && len(s.Adapters) > 0)
+}
+
 // modelServer is one start of the serving pack.
 type modelServer struct {
 	run    *engine.Run
@@ -939,14 +946,14 @@ func (m *Manager) Chat(ctx context.Context, body json.RawMessage, send func(data
 			s.mu.Unlock()
 			return &Refused{Code: CodeNoChat}
 		}
-		if s.set == nil || s.set.Stopped || !s.set.has(req.Model) {
+		if s.set == nil || s.set.Stopped || !s.set.answers(req.Model) {
 			s.mu.Unlock()
 			return &Refused{Code: "not_serving"}
 		}
 		if cur := s.cur; cur != nil && !s.draining {
 			select {
 			case <-cur.ready:
-				if cur.names[req.Model] {
+				if cur.names[req.Model] || (req.Model == s.set.Base.RepoID && len(cur.names) > 0) {
 					ms = cur
 				}
 			default:

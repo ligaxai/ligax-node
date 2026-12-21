@@ -22,7 +22,8 @@ import (
 )
 
 // fakeServer speaks engine/SPEC.md's serve verb on the Unix socket it is given: each chat for an adapter it
-// was started with is answered with three SSE events and [DONE]; any other model is a 404. Flags in the base
+// was started with, or for its base by repo id (as the pack's router), is answered with three SSE events and
+// [DONE]; any other model is a 404. Flags in the base
 // folder change it (the socket folder is cleared at each start): "crash-once" ends it just after ready
 // (once); "slow" waits 400 ms between words.
 func fakeServer() {
@@ -34,7 +35,8 @@ func fakeServer() {
 	}
 	var req struct {
 		Base struct {
-			Path string `json:"path"`
+			RepoID string `json:"repo_id"`
+			Path   string `json:"path"`
 		} `json:"base"`
 		Socket   string `json:"socket"`
 		Adapters []struct {
@@ -51,7 +53,7 @@ func fakeServer() {
 		emit(map[string]any{"t": "error", "code": "bad_request", "message": "no socket"})
 		os.Exit(1)
 	}
-	names := map[string]bool{}
+	names := map[string]bool{req.Base.RepoID: req.Base.RepoID != ""}
 	for _, a := range req.Adapters {
 		if _, err := os.Stat(filepath.Join(a.Dir, "adapter_config.json")); err == nil {
 			names[a.Name] = true
@@ -301,6 +303,10 @@ func TestALoadedAdapterAnswersAChatLineByLineThroughTheSocket(t *testing.T) {
 	}
 	if _, _, err := r.chat(context.Background(), "m-2"); refusal(err) != "not_serving" {
 		t.Fatalf("a model not served here: %v", err)
+	}
+	// The base answers by its repo id while an adapter is served: an evaluation compares the two.
+	if parts, _, err := r.chat(context.Background(), r.base.RepoID); err != nil || len(parts) == 0 {
+		t.Fatalf("the base by its repo id: %v %q", err, parts)
 	}
 	ms := r.models(t)
 	if ms[0].Name != r.base.RepoID {
