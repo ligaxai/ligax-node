@@ -111,6 +111,30 @@ Refusals:
 The machine checks order times against Wedge's clock only while it is within 5 minutes of its own. Past that it
 refuses orders and reports the clock, so an answer that moved Wedge's time cannot make expired orders valid again.
 
+## Withdraw
+
+`POST {wedge}/machines/agent/v1/withdraw`, by a machine still waiting for approval that stops waiting
+(`join` was stopped, or nobody approved it in time). It has the token request's body, signed over
+
+```
+ligax-node withdraw v1
+<machine_id>
+<at>
+<nonce>
+```
+
+with the same clock and nonce rules. A token proof is refused here and a withdraw proof at `/token`.
+
+| Status | `code` | The machine |
+|---|---|---|
+| `200` | | `{"machine_id": "…", "state": "withdrawn"}`: Wedge no longer lists it as waiting, and an approval cannot land. It deletes its key |
+| `409` | `approved` | it was approved first, even in the same moment: it keeps its key and says so; it is removed with `uninstall` |
+| `403` | `removed` | already rejected, expired or removed: it deletes its key |
+| `401` | `bad_proof` / `clock_skew` | as for a token |
+
+The machine sends it once, best effort, with a short wait (3 s): without an answer it deletes its key anyway, and
+Wedge drops a machine still waiting after an hour.
+
 ## Heartbeat
 
 `POST {wedge}/machines/agent/v1/heartbeat`, every `next_seconds` (20), with `Authorization: Bearer <access_token>`.

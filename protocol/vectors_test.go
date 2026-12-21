@@ -245,6 +245,14 @@ func buildToken() tokenVector {
 		Message: string(msg), Signature: B64.EncodeToString(ed25519.Sign(k, msg))}
 }
 
+func buildWithdraw() tokenVector {
+	k := key("machine a")
+	nonce := B64.EncodeToString(make([]byte, 16))
+	msg, _ := WithdrawProof(machine, "2026-12-17T10:00:00Z", nonce)
+	return tokenVector{Seed: hex.EncodeToString(k.Seed()), MachineID: machine, At: "2026-12-17T10:00:00Z", Nonce: nonce,
+		Message: string(msg), Signature: B64.EncodeToString(ed25519.Sign(k, msg))}
+}
+
 func golden(t *testing.T, name string, built any, into any) {
 	t.Helper()
 	path := filepath.Join("testdata", "vectors", name)
@@ -380,5 +388,28 @@ func TestLinkVectors(t *testing.T) {
 	}
 	if CheckLink("link", st+"a", nil) == nil {
 		t.Error("an empty storage list allowed a link")
+	}
+}
+
+func TestWithdrawVector(t *testing.T) {
+	var v tokenVector
+	golden(t, "withdraw.json", buildWithdraw(), &v)
+	msg, err := WithdrawProof(v.MachineID, v.At, v.Nonce)
+	if err != nil || string(msg) != v.Message {
+		t.Fatalf("message = %q, want %q", msg, v.Message)
+	}
+	seed, _ := hex.DecodeString(v.Seed)
+	sig, _ := B64.DecodeString(v.Signature)
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	if !ed25519.Verify(pub, msg, sig) {
+		t.Fatal("the vector's signature does not verify")
+	}
+	// A token proof is never a withdraw proof, and the other way round.
+	token, _ := TokenProof(v.MachineID, v.At, v.Nonce)
+	if ed25519.Verify(pub, token, sig) {
+		t.Fatal("a withdraw signature verifies as a token proof")
+	}
+	if _, err := WithdrawProof(v.MachineID, "2026-12-17T10:00:00Z\nx", v.Nonce); err == nil {
+		t.Fatal("a part with a line break was accepted")
 	}
 }

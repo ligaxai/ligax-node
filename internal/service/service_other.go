@@ -15,3 +15,5 @@ func (s *Service) Restart() error   { return ErrUnsupported }
 func (s *Service) Installed() bool  { return false }
 func (s *Service) Note() string     { return "" }
 func (s *Service) Uninstall() error { return ErrUnsupported }
+
+func (s *Service) Preflight() error { return ErrUnsupported }

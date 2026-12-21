@@ -62,3 +62,14 @@ func TokenProof(machineID, at, nonce string) ([]byte, error) {
 	}
 	return []byte("ligax-node token v1\n" + machineID + "\n" + at + "\n" + nonce), nil
 }
+
+// WithdrawProof is the exact text a waiting machine signs to take back its join (SPEC "Withdraw"). Its
+// own first line, so a token proof can never be replayed as a withdraw, or the other way round.
+func WithdrawProof(machineID, at, nonce string) ([]byte, error) {
+	for _, p := range []string{machineID, at, nonce} {
+		if p == "" || strings.ContainsAny(p, "\r\n") {
+			return nil, errors.New("withdraw proof parts must be non-empty single lines")
+		}
+	}
+	return []byte("ligax-node withdraw v1\n" + machineID + "\n" + at + "\n" + nonce), nil
+}

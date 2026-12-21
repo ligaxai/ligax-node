@@ -195,3 +195,7 @@ func stopAndWait(sv *mgr.Service) error {
 	}
 	return errors.New("the service did not stop in time")
 }
+
+// Preflight has nothing to check here: Program Files is administrators' only, and Install sets the
+// state folder's own rights.
+func (s *Service) Preflight() error { return nil }
