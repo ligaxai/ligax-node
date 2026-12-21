@@ -105,6 +105,8 @@ type Manager struct {
 	hw       string
 	hwAt     time.Time
 	box      *outbox
+	srv      *serving // the model server (serve.go)
+	smOnce   sync.Once
 	wake     chan struct{}
 	onceOK   sync.Once
 }
@@ -427,15 +429,17 @@ func (m *Manager) Forget() {
 		stop()
 	}
 	m.wg.Wait()
+	m.StopServing() // its files are open while it runs
 	ForgetFiles(m.Dir, false)
 }
 
-// ForgetFiles deletes the runs, the bases and the unpacked packs. The release archives the installer put in
+// ForgetFiles deletes the runs, the bases, the models and the unpacked packs. The release archives the installer put in
 // packs/ stay, since the program cannot fetch them again, unless archives too (uninstall, which must leave
 // the folder empty). An unpacked pack is read-only, so it is made writable first.
 func ForgetFiles(stateDir string, archives bool) {
 	_ = os.RemoveAll(filepath.Join(stateDir, "runs"))
 	_ = os.RemoveAll(filepath.Join(stateDir, "bases"))
+	_ = os.RemoveAll(filepath.Join(stateDir, "models")) // adapters loaded for chat, and what was served
 	n := &Native{Dir: filepath.Join(stateDir, "packs")}
 	if archives {
 		n.removeTree(n.Dir)

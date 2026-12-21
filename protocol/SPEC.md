@@ -300,8 +300,13 @@ The machine keeps a WebSocket to **each** relay in `relays`, at `GET {relay}/v1/
   token, gets `removed`, and stops (R2.3).
 - The machine's `error` codes: `not_serving` (it runs no model for chat), `no_chat` (its own policy file says
   so, or cannot be read), `machine_paused` (paused at the machine), `busy` (16 chats already answering),
-  `model_error` (the local model server failed it). Each is sent at once, before any `chunk`, except
-  `model_error`, which may follow some.
+  `model_error` (the local model server failed it), `bad_request` (the body names no `model`). Each is sent
+  before any `chunk`, except `model_error`, which may follow some. `not_serving` also ends a chat for a model
+  this machine does not serve, or whose server did not come up within 10 minutes.
+- While its model server starts or restarts (a load restarts it), the machine holds a chat and sends
+  `{"t": "wait", "id"}` every 30 s. The relay only resets its 5 minutes of silence and passes nothing on: the
+  caller already gets the relay's keep-alives.
+- A `chunk`'s `data` is whole lines of the model server's answer (its server-sent events), newlines kept.
 - An answer stays on the socket its chat came on while that socket is open, which is kept until the answer
   ends; only when it closes do the remaining parts move to the newest socket to the same instance. The relay
   reads each socket on its own, so parts on two open sockets could reach the caller out of order.

@@ -337,11 +337,11 @@ func run() error {
 	}
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
 		PolicyPath: policy.Path(), Runs: mgr, OnMains: host.OnMains}
-	// Chats come down these sockets. This version runs no model for chat (M5c), so each chat is
-	// answered `not_serving` at once; the sockets already make the machine present and let a
-	// removal cut it off (4001 → the next token request is refused as removed).
+	// Chats come down these sockets and go to the model server on its local chat route only (M5c); the
+	// sockets also make the machine present and let a removal cut it off (4001 → the next token request is
+	// refused as removed).
 	rc := &relay.Client{Machine: m.MachineID, Allowed: relay.HostList(relayList()), Log: log,
-		Cut: client.Forget}
+		Cut: client.Forget, Chat: mgr}
 	rc.Start(ctx)
 	defer rc.Stop()
 	a.Relay = rc
@@ -365,12 +365,14 @@ func run() error {
 		}
 	}
 	mgr.Resume(ctx)
+	mgr.ServeResume(ctx) // the model server comes back with what it served (M5-D7)
 	go mgr.Send(ctx)
 	err = a.Run(ctx)
 	// Told to stop, or the agent itself ended (the machine was removed, or it failed): the run saves a
 	// checkpoint and waits on disk for the next start. Its context is ended here so Wait cannot hang.
 	told := ctx.Err() != nil
 	stop()
+	mgr.StopServing()
 	mgr.Wait()
 	if told {
 		log.Info("stopped")

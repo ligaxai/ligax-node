@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -104,6 +105,22 @@ func (d Docker) Command(image, name string, mounts []Mount) ([]string, error) {
 		cmd = append(cmd, "-v", v)
 	}
 	return append(cmd, image), nil
+}
+
+// ServeCommand is Command for a model server: vLLM's processes talk through shared memory, which Docker caps at
+// 64 MB, and its compiled kernels need more room than a trainer's. Still no network: it answers on a Unix
+// socket in a folder mounted for it.
+func (d Docker) ServeCommand(image, name string, mounts []Mount) ([]string, error) {
+	cmd, err := d.Command(image, name, mounts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(cmd)+2)
+	for _, a := range cmd[:len(cmd)-1] {
+		out = append(out, strings.Replace(a, "/var/cache/triton:rw,exec,nosuid,mode=1777,size=1g",
+			"/var/cache/triton:rw,exec,nosuid,mode=1777,size=4g", 1))
+	}
+	return append(out, "--shm-size", "2g", cmd[len(cmd)-1]), nil
 }
 
 // Prepare gives a run's folders to the pack's user when that is not the program's own (the program runs as

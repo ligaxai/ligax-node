@@ -95,7 +95,7 @@ func (m *Manager) Prune(ctx context.Context, keep []string) []string {
 		m.rmu.Unlock()
 		return nil
 	}
-	inUse := m.InUse()
+	inUse := append(m.InUse(), m.ServeInUse()...)
 	m.rmu.Unlock()
 	set := map[string]bool{}
 	for _, k := range append(keep, inUse...) {
