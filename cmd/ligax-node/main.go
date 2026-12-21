@@ -247,23 +247,48 @@ func join(args []string) error {
 	}
 	joined = true
 	store.SaveStatus(state.Status{State: "waiting_approval", At: time.Now().UTC(), MatchCode: match})
-	fmt.Printf("\nJoined. Waiting for approval.\nThe person approving should see this code on the LigaX screen: %s\n"+
-		"If the code there is different, they should reject this machine.\n\n", match)
+	fmt.Println("\nJoined. Waiting for approval.")
+	showMatch(os.Stdout, match, boldTerminal())
 
 	if *noService {
-		fmt.Println("Start it with: ligax-node run")
+		fmt.Println("\nStart it with: ligax-node run")
 		return nil
 	}
 	svc, err := service.Default(store.Dir)
 	if errors.Is(err, service.ErrUnsupported) {
-		fmt.Println("Start it with: ligax-node run")
+		fmt.Println("\nStart it with: ligax-node run")
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+
+	// The service is installed only once a person approves: a machine that is rejected, or never
+	// approved, is left with nothing of LigaX's on it (see awaitApproval).
+	fmt.Println("\nWaiting for approval on the LigaX screen. Nothing is installed until then. Press Ctrl-C to stop.")
+	sig, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+	wait, cancelWait := context.WithTimeout(sig, approveWithin)
+	defer cancelWait()
+	machineID := answer.MachineID
+	switch awaitApproval(wait, func(ctx context.Context) error {
+		_, err := client.Token(ctx, machineID, key)
+		return err
+	}, pollEvery(answer.PollSeconds), sleepCtx) {
+	case rejected:
+		unjoin(store)
+		return errors.New("this machine was not approved on the LigaX screen. Nothing was installed, and the files the join made are deleted")
+	case stopped:
+		unjoin(store)
+		return errors.New("stopped before approval. Nothing was installed, and the files the join made are deleted. " +
+			"If the machine still shows on the LigaX screen, choose \"Not this one\" there; LigaX drops it within the hour anyway")
+	case timedOut:
+		unjoin(store)
+		return errors.New("nobody approved this machine within an hour. Nothing was installed. Make a new command on the LigaX screen to try again")
+	}
+	fmt.Println("Approved. This machine is now part of LigaX.")
 	if err := svc.Install(); err != nil {
-		return fmt.Errorf("joined, but the service did not start (%w); start it with `ligax-node run`", err)
+		return fmt.Errorf("approved, but the service did not start (%w); start it with `ligax-node run`", err)
 	}
 	fmt.Println(svc.Note())
 	return nil
@@ -719,6 +744,13 @@ func leave(uninstall bool) error {
 		return err
 	}
 	exe, _ := os.Executable()
+	home, _ := os.UserHomeDir()
+	if isInstalledProgram(runtime.GOOS, home, exe) {
+		// Where the Mac command put it: nothing else uses it, so it goes too, and nothing is left to find.
+		removeInstalledProgram()
+		fmt.Println("Uninstalled. The program and its files are deleted.")
+		return nil
+	}
 	fmt.Println("Uninstalled. Delete the program itself:", exe)
 	return nil
 }

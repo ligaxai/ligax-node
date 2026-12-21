@@ -1,17 +1,33 @@
 #!/bin/sh
-# Installs ligax-node on Linux or a Mac and joins this machine to a LigaX workspace:
+# LigaX: connect this computer to a LigaX workspace (Linux or a Mac).
 #
-#   curl -fsSL https://<LigaX>/install/machine | sudo LIGAX_JOIN=<code> sh     (Linux)
-#   curl -fsSL https://<LigaX>/install/machine | LIGAX_JOIN=<code> sh          (Mac)
+# What this script does, in order:
+#   1. Checks the computer: Linux or a Mac, with an Intel, AMD or Arm processor.
+#   2. Downloads the LigaX program, ligax-node, for it over HTTPS.
+#   3. Refuses the download unless its size and SHA-256 fingerprint match the values below. LigaX checked
+#      them against its signed list of releases before it served this script.
+#   4. Runs `ligax-node join`. That sends LigaX a public key made on this computer, the computer's name,
+#      its system, processor and graphics card, and whether it is a laptop; the workspace's managers see
+#      them. It then shows a match code and waits.
+#   5. Installs nothing until a manager of the workspace approves this computer on the LigaX screen. If
+#      they choose "Not this one", or nobody approves it within an hour, it deletes what it downloaded.
+#   6. Once approved, installs the background service: a system service on Linux, and on a Mac a login item
+#      for the person signed in.
 #
-# LigaX's platform serves this file from its own address and fills in the three values below from the release
-# list it checked itself against LigaX's release key (docs/release-list.md, "The install script"). This script
-# downloads the program for this machine, refuses it unless its size and SHA-256 are the ones listed, and runs
-# `ligax-node join`, which asks LigaX for approval and installs the service. From its first start the program
-# checks every later list and update against the release key built into it.
+# The code in the command only lets this computer ask to join: it cannot read any data. After approval the
+# program takes only orders and updates signed by LigaX, and runs a fixed list of actions: there is no
+# remote shell.
 #
-# Everything runs inside main, called on the last line: if the download of this script stops halfway, nothing
-# runs.
+# To remove it later, run on this computer:
+#   sudo /usr/local/lib/ligax-node/ligax-node uninstall                         (Linux)
+#   "$HOME/Library/Application Support/LigaX/bin/ligax-node" uninstall          (Mac)
+#
+# Run it as the LigaX screen shows it:
+#   curl -fsSL https://<LigaX>/install/machine | sudo LIGAX_JOIN=<code> sh      (Linux)
+#   curl -fsSL https://<LigaX>/install/machine | LIGAX_JOIN=<code> sh           (Mac)
+#
+# Everything runs inside main, called on the last line: if the download of this script stops halfway,
+# nothing runs.
 set -eu
 
 ADDRESS='@@LIGAX_RELEASE_ADDRESS@@'
@@ -93,7 +109,7 @@ main() {
     program=$home/ligax-node
   fi
 
-  say "Joining LigaX. Compare the match code below with the one on the LigaX screen, then approve it there."
+  say "Joining LigaX…"
   # The program may ask questions (`check` offers missing tools): give it the terminal, not this script's input.
   if (: </dev/tty) 2>/dev/null; then
     "$program" join "$code" </dev/tty

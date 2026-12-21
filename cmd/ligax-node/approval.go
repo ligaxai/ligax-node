@@ -1,0 +1,155 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/ligaxai/ligax-node/internal/runs"
+	"github.com/ligaxai/ligax-node/internal/state"
+	"github.com/ligaxai/ligax-node/internal/wedge"
+	"github.com/ligaxai/ligax-node/protocol"
+)
+
+// approveWithin is how long `join` waits for a person to approve the machine: Wedge drops a machine
+// still waiting after an hour (APPROVE_WITHIN), so waiting longer could only end in a refusal.
+const approveWithin = time.Hour
+
+// decision is how the wait for approval ended.
+type decision int
+
+const (
+	approved decision = iota
+	rejected          // "Not this one" on the LigaX screen, or the machine was removed while waiting
+	stopped           // Ctrl-C, or the program was told to stop
+	timedOut          // nobody decided within approveWithin
+)
+
+// awaitApproval asks Wedge for a token until it gives one (approved) or refuses the machine for good.
+//
+// **Nothing is installed before a person approves** (owner, live pass on a Mac 2026-12-21). `join` used to
+// install the service straight after joining and leave it to wait. Wedge gave that service nothing before
+// approval (INDEX rule 6), but a rejected machine still had a program set to start at every sign-in until
+// it heard the answer, and the person at the machine was told "Started" before anyone had said yes.
+// A token is the only thing a waiting machine can ask for, so it is also how it hears the decision.
+// A lost connection or a server error is not a decision: the wait goes on, so a blip does not throw away
+// a join the person is about to approve.
+func awaitApproval(ctx context.Context, token func(context.Context) error, every time.Duration,
+	sleep func(context.Context, time.Duration) error) decision {
+	for {
+		err := token(ctx)
+		switch wedge.Code(err) {
+		case "":
+			if err == nil {
+				return approved
+			}
+		case protocol.CodeRejected, protocol.CodeRemoved:
+			return rejected
+		}
+		if err := sleep(ctx, every); err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return timedOut
+			}
+			return stopped
+		}
+	}
+}
+
+// pollEvery is the wait between asks: Wedge's own poll time, kept between 2 and 30 seconds so the
+// terminal answers soon after the click and a bad value cannot hammer Wedge or stall the wait.
+func pollEvery(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 5 * time.Second
+	}
+	return min(max(time.Duration(seconds)*time.Second, 2*time.Second), 30*time.Second)
+}
+
+// sleepCtx waits d, or returns ctx's error as soon as ctx ends.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// showMatch prints the match code so it cannot be missed among the other lines: on its own, between two
+// rules, and bold where the terminal shows bold (live pass 2026-12-21: the code was hard to find).
+func showMatch(w io.Writer, code string, bold bool) {
+	on, off := "", ""
+	if bold {
+		on, off = "\x1b[1m", "\x1b[0m"
+	}
+	rule := strings.Repeat("=", len(code)+18)
+	fmt.Fprintf(w, "\n  %s\n    Match code:   %s%s%s\n  %s\n\n", rule, on, code, off, rule)
+	fmt.Fprintln(w, "Approve this machine on the LigaX screen only if it shows this same code.")
+	fmt.Fprintln(w, "If the code there is different, choose \"Not this one\".")
+}
+
+// boldTerminal says whether stdout is a terminal that shows bold. Windows PowerShell's console prints the
+// escape codes as text unless asked otherwise, so it gets the rules alone; so does output into a file or a
+// pipe, and anyone who sets NO_COLOR.
+func boldTerminal() bool {
+	if runtime.GOOS == "windows" || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	info, err := os.Stdout.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+// unjoin deletes everything a join that was not approved left behind: the machine's key and state, any
+// files of its own in the state folder, and the program itself where the Mac command put it. Each step is
+// local and quick, so it finishes even when Ctrl-C has also stopped the install script around it. Errors
+// are not returned: the person is already being told the join ended, and what is left is said instead.
+func unjoin(store *state.Store) {
+	if err := store.Forget(); err != nil {
+		fmt.Fprintln(os.Stderr, "ligax-node: could not delete the machine key:", err)
+	}
+	runs.ForgetFiles(store.Dir, true)
+	_ = removeOwnFiles(store.Dir) // a folder holding someone else's files is left, as `uninstall` leaves it
+	removeInstalledProgram()
+}
+
+// removeInstalledProgram deletes this program when it runs from the folder the Mac command installs it in,
+// then that folder and its parent if they are empty. On Linux and Windows the install command runs it from
+// a temporary folder it deletes itself, and the service copies it into place only once approved.
+func removeInstalledProgram() {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	home, _ := os.UserHomeDir()
+	if !isInstalledProgram(runtime.GOOS, home, exe) {
+		return
+	}
+	if err := os.Remove(exe); err != nil {
+		fmt.Fprintln(os.Stderr, "ligax-node: could not delete the program:", exe)
+		return
+	}
+	bin := filepath.Dir(exe)
+	_ = os.Remove(bin)               // only when empty
+	_ = os.Remove(filepath.Dir(bin)) // the LigaX folder, only when empty
+}
+
+// isInstalledProgram says whether exe is the program the Mac install command put in place, which only
+// this program would delete: never a copy someone built or keeps elsewhere.
+func isInstalledProgram(goos, home, exe string) bool {
+	if goos != "darwin" || home == "" {
+		return false
+	}
+	return filepath.Clean(exe) == macProgramPath(home)
+}
+
+// macProgramPath is where install/machine.sh puts the program on a Mac.
+func macProgramPath(home string) string {
+	return filepath.Join(home, "Library", "Application Support", "LigaX", "bin", "ligax-node")
+}

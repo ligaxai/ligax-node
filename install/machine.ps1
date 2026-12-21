@@ -1,14 +1,26 @@
-# Installs ligax-node on Windows and joins this machine to a LigaX workspace, from PowerShell run as
-# administrator:
+# LigaX: connect this Windows computer to a LigaX workspace.
 #
+# What this script does, in order:
+#   1. Checks it runs as an administrator, which installing a Windows service needs, and finds the processor.
+#   2. Downloads the LigaX program, ligax-node, for it over HTTPS.
+#   3. Refuses the download unless its size and SHA-256 fingerprint match the values below. LigaX checked
+#      them against its signed list of releases before it served this script.
+#   4. Runs `ligax-node join`. That sends LigaX a public key made on this computer, the computer's name,
+#      its system, processor and graphics card, and whether it is a laptop; the workspace's managers see
+#      them. It then shows a match code and waits.
+#   5. Installs nothing until a manager of the workspace approves this computer on the LigaX screen. If
+#      they choose "Not this one", or nobody approves it within an hour, it deletes what it downloaded.
+#   6. Once approved, copies the program to Program Files and installs it as a Windows service.
+#
+# The code in the command only lets this computer ask to join: it cannot read any data. After approval the
+# program takes only orders and updates signed by LigaX, and runs a fixed list of actions: there is no
+# remote shell.
+#
+# To remove it later, run in PowerShell as administrator:
+#   & "$env:ProgramFiles\LigaX\ligax-node\ligax-node.exe" uninstall
+#
+# Run it as the LigaX screen shows it, in PowerShell as administrator:
 #   $env:LIGAX_JOIN='<code>'; irm https://<LigaX>/install/machine.ps1 | iex
-#
-# LigaX's platform serves this file from its own address and fills in the three values below from the release
-# list it checked itself against LigaX's release key (docs/release-list.md, "The install script"). This script
-# downloads the program for this machine, refuses it unless its size and SHA-256 are the ones listed, and runs
-# `ligax-node join`, which asks LigaX for approval and installs the service (it copies the program to Program
-# Files itself). From its first start the program checks every later list and update against the release key
-# built into it.
 #
 # Everything runs inside one script block, called on the last line: if the download of this script stops
 # halfway, nothing runs. It never calls `exit`, which would close the window `iex` runs in.
@@ -67,7 +79,7 @@
     }
     Expand-Archive -Path $file -DestinationPath (Join-Path $work 'x')
     $program = Join-Path $work 'x\ligax-node.exe'
-    Write-Host 'Joining LigaX. Compare the match code below with the one on the LigaX screen, then approve it there.'
+    Write-Host 'Joining LigaX...'
     & $program join $code
     if ($LASTEXITCODE -ne 0) { Stop-Install 'joining did not finish; the lines above say why.'; return }
   } finally {

@@ -1,0 +1,111 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ligaxai/ligax-node/internal/wedge"
+	"github.com/ligaxai/ligax-node/protocol"
+)
+
+// answers plays Wedge's token answers in order, then keeps giving the last one.
+func answers(errs ...error) (func(context.Context) error, *int) {
+	asked := 0
+	return func(context.Context) error {
+		e := errs[min(asked, len(errs)-1)]
+		asked++
+		return e
+	}, &asked
+}
+
+func refused(code string) error { return &wedge.Error{Status: 403, Code: code} }
+
+func noSleep(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+
+func TestAwaitApprovalWaitsThroughBlipsUntilApproved(t *testing.T) {
+	token, asked := answers(refused(protocol.CodeWaitingApproval), errors.New("connection reset"),
+		&wedge.Error{Status: 503, Code: "http_503"}, nil)
+	if got := awaitApproval(context.Background(), token, time.Second, noSleep); got != approved {
+		t.Fatalf("got %v, want approved", got)
+	}
+	if *asked != 4 {
+		t.Fatalf("asked %d times, want 4: a lost connection or a 5xx is not a decision", *asked)
+	}
+}
+
+func TestAwaitApprovalStopsAtRejectionOrRemoval(t *testing.T) {
+	for _, code := range []string{protocol.CodeRejected, protocol.CodeRemoved} {
+		token, _ := answers(refused(protocol.CodeWaitingApproval), refused(code))
+		if got := awaitApproval(context.Background(), token, time.Second, noSleep); got != rejected {
+			t.Fatalf("%s: got %v, want rejected", code, got)
+		}
+	}
+}
+
+func TestAwaitApprovalTellsCtrlCFromTheHourRunningOut(t *testing.T) {
+	waiting, _ := answers(refused(protocol.CodeWaitingApproval))
+
+	stop, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := awaitApproval(stop, waiting, time.Second, noSleep); got != stopped {
+		t.Fatalf("cancelled: got %v, want stopped", got)
+	}
+
+	late, cancel2 := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel2()
+	<-late.Done()
+	if got := awaitApproval(late, waiting, time.Second, noSleep); got != timedOut {
+		t.Fatalf("deadline: got %v, want timedOut", got)
+	}
+}
+
+func TestPollEveryStaysInBounds(t *testing.T) {
+	for seconds, want := range map[int]time.Duration{0: 5 * time.Second, -3: 5 * time.Second, 1: 2 * time.Second,
+		10: 10 * time.Second, 3600: 30 * time.Second} {
+		if got := pollEvery(seconds); got != want {
+			t.Errorf("pollEvery(%d) = %v, want %v", seconds, got, want)
+		}
+	}
+}
+
+func TestShowMatchStandsOutAndIsBoldOnlyOnATerminal(t *testing.T) {
+	var plain, bold bytes.Buffer
+	showMatch(&plain, "4LTV-WZQE-UOQH-YLPM", false)
+	showMatch(&bold, "4LTV-WZQE-UOQH-YLPM", true)
+	if !strings.Contains(plain.String(), "Match code:   4LTV-WZQE-UOQH-YLPM\n") || strings.Contains(plain.String(), "\x1b") {
+		t.Fatalf("plain output should hold the code on its own line and no escape codes:\n%s", plain.String())
+	}
+	if !strings.Contains(bold.String(), "\x1b[1m4LTV-WZQE-UOQH-YLPM\x1b[0m") {
+		t.Fatalf("terminal output should show the code bold:\n%q", bold.String())
+	}
+	if !strings.Contains(plain.String(), "=====") || !strings.Contains(plain.String(), "Not this one") {
+		t.Fatalf("the code should sit between rules, with what to do if it differs:\n%s", plain.String())
+	}
+}
+
+func TestOnlyTheMacInstalledProgramIsEverDeleted(t *testing.T) {
+	home := "/Users/someone"
+	cases := []struct {
+		goos, exe string
+		want      bool
+	}{
+		{"darwin", home + "/Library/Application Support/LigaX/bin/ligax-node", true},
+		{"darwin", home + "/Library/Application Support/LigaX/bin/../bin/ligax-node", true},
+		{"darwin", home + "/Downloads/ligax-node", false},
+		{"darwin", "/usr/local/bin/ligax-node", false},
+		{"linux", home + "/Library/Application Support/LigaX/bin/ligax-node", false},
+		{"windows", `C:\Program Files\LigaX\ligax-node\ligax-node.exe`, false},
+	}
+	for _, c := range cases {
+		if got := isInstalledProgram(c.goos, home, c.exe); got != c.want {
+			t.Errorf("isInstalledProgram(%s, %s) = %v, want %v", c.goos, c.exe, got, c.want)
+		}
+	}
+	if isInstalledProgram("darwin", "", "/Library/Application Support/LigaX/bin/ligax-node") {
+		t.Error("with no home folder known, nothing is deleted")
+	}
+}

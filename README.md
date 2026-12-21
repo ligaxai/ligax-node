@@ -31,7 +31,7 @@ ligax-node pause         # take no new work here; running work finishes
 ligax-node resume
 ligax-node logs
 ligax-node leave         # stop, and delete this machine's key
-ligax-node uninstall     # leave, and remove the service and the program's folder
+ligax-node uninstall     # leave, and remove the service and the program's folder (on a Mac, the program too)
 ```
 
 Type the code when asked rather than after `join` on the command line: other users of the machine can see a
@@ -43,8 +43,11 @@ when the machine has an NVIDIA GPU. It shows the steps first (the ones Docker an
 with `sudo` only after a yes, and never installs or changes the GPU driver. The training engine needs driver
 580 or newer; `check` names an older one.
 
-After `join` the machine waits until a person approves it in LigaX, comparing the code the program prints
-with the one on the screen. `join` then installs a service, so the program starts on its own and comes back after a crash:
+After `join` the program prints a match code and waits, in the terminal, until a person approves the machine
+in LigaX, comparing that code with the one on the screen. **Nothing is installed before that.** If they choose
+"Not this one", nobody approves it within the hour, or you press Ctrl-C, `join` deletes the key and every file
+it made (on a Mac, the program too) and says so. Once approved, `join` installs a service, so the program starts
+on its own and comes back after a crash:
 
 - **Linux:** a systemd service. As root, a system service that runs a copy of the program kept in
   `/usr/local/lib/ligax-node`; otherwise the user's own.
