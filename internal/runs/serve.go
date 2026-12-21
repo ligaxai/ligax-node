@@ -576,6 +576,9 @@ func (m *Manager) apply() bool {
 	if l := m.limits(); l != nil && l.NoChat {
 		run = false
 	}
+	if m.barred() {
+		run = false // started again by ServePolicy once the list allows work
+	}
 	if !run {
 		s.notify()
 		s.mu.Unlock()
@@ -811,21 +814,29 @@ func (m *Manager) filesHeld(dir string, files []protocol.File) bool {
 	return len(files) > 0
 }
 
-// ServePolicy follows the machine's policy file, read each heartbeat: no chat stops the server; chat allowed
-// again starts it, when it should run and nothing else is starting it.
+// ServePolicy follows the machine's policy file and its release list, read each heartbeat. No chat, or a
+// list that no longer lets this program take work (update_needed, an expired list: Standing), stops the
+// server; allowed again, it starts, when it should run and nothing else is starting it. A server whose pack
+// the list no longer names (pulled, or replaced by a fixed one) is restarted with the list's: the signed list
+// is the only remote fix for a pack, so it must take effect on what already runs, not only on what starts.
 func (m *Manager) ServePolicy() {
 	s := m.sv()
 	noChat := false
 	if l := m.limits(); l != nil {
 		noChat = l.NoChat
 	}
+	barred := m.barred()
 	s.mu.Lock()
-	stop := noChat && s.cur != nil
-	start := !noChat && s.cur == nil && s.ctx != nil && s.crashes == 0 &&
+	stop := (noChat || barred) && s.cur != nil
+	start := !noChat && !barred && s.cur == nil && s.ctx != nil && s.crashes == 0 &&
 		s.set != nil && !s.set.Stopped && len(s.set.Adapters) > 0
+	swap := !stop && s.cur != nil && !s.draining && s.set != nil && m.pack(s.set.Engine) != s.cur.ref
 	s.mu.Unlock()
-	if !stop && !start {
+	if !stop && !start && !swap {
 		return
+	}
+	if swap {
+		m.Log.Warn("model server restarting: the release list names another pack", "engine", s.set.Engine)
 	}
 	go func() {
 		if !s.opMu.TryLock() {
@@ -834,6 +845,11 @@ func (m *Manager) ServePolicy() {
 		defer s.opMu.Unlock()
 		m.reconcile()
 	}()
+}
+
+// barred says the release list no longer lets this program take work (Standing): no server runs then.
+func (m *Manager) barred() bool {
+	return m.Standing != nil && m.Standing() != ""
 }
 
 // ServeInUse is the pack the model server runs: Prune keeps it.
@@ -945,6 +961,10 @@ func (m *Manager) Chat(ctx context.Context, body json.RawMessage, send func(data
 		if l := m.limits(); l != nil && l.NoChat {
 			s.mu.Unlock()
 			return &Refused{Code: CodeNoChat}
+		}
+		if m.barred() {
+			s.mu.Unlock()
+			return &Refused{Code: "not_serving"} // a pulled program answers nothing (Standing)
 		}
 		if s.set == nil || s.set.Stopped || !s.set.answers(req.Model) {
 			s.mu.Unlock()
