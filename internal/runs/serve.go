@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -98,7 +99,6 @@ type modelServer struct {
 	ready  chan struct{} // closed once the pack said ready
 	done   chan struct{} // closed once it ended
 	client *http.Client  // to its socket
-	failed bool          // ended before it was ready
 }
 
 // serveLauncher is a launcher that can run a model server: Docker on Linux. A Mac's and a Windows machine's
@@ -117,8 +117,10 @@ type serving struct {
 	idle     *sync.Cond // signalled when inflight drops
 	changed  chan struct{}
 	crashes  int
-	ctx      context.Context // the program's, from ServeResume
-	opMu     sync.Mutex      // one change at a time: a load's fetch and restart, an unload, a delete
+	ctx      context.Context       // the program's, from ServeResume
+	opMu     sync.Mutex            // one change at a time: a load's fetch and restart, an unload, a delete
+	pending  map[protocol.Base]int // loads taken and not yet in the set, by base
+	deleting map[string]bool       // adapter.delete orders being carried out
 }
 
 func (m *Manager) modelsDir() string { return filepath.Join(m.Dir, "models") }
@@ -137,7 +139,7 @@ func (m *Manager) socketDir() string {
 func (m *Manager) sv() *serving {
 	m.init() // the outbox, the HTTP client and Sleep, whichever is called first
 	m.smOnce.Do(func() {
-		m.srv = &serving{changed: make(chan struct{})}
+		m.srv = &serving{changed: make(chan struct{}), pending: map[protocol.Base]int{}, deleting: map[string]bool{}}
 		m.srv.idle = sync.NewCond(&m.srv.mu)
 		var s modelSet
 		if b, err := os.ReadFile(m.setPath()); err == nil && json.Unmarshal(b, &s) == nil && s.Base.RepoID != "" {
@@ -167,7 +169,7 @@ func (m *Manager) ServeResume(ctx context.Context) {
 	go func() {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
-		m.apply()
+		m.reconcile()
 	}()
 }
 
@@ -201,6 +203,11 @@ func (m *Manager) LoadRefusal(a protocol.AdapterLoad) string {
 	if s.set != nil && len(s.set.Adapters) > 0 && s.set.Base != a.Base {
 		return CodeOtherBase
 	}
+	for b := range s.pending { // a load still fetching names the base this machine is about to serve
+		if b != a.Base {
+			return CodeOtherBase
+		}
+	}
 	return ""
 }
 
@@ -212,12 +219,47 @@ func (m *Manager) limits() *protocol.Limits {
 }
 
 // Load fetches an adapter's files, checks each by hash, adds it to what the machine serves and restarts the
-// server with it. Taken once LoadRefusal passed: the heartbeat's models[] says when it is loaded.
+// server with it. Taken once LoadRefusal passed: the heartbeat's models[] says when it is loaded. An adapter
+// the server cannot start with is taken out again, and the server comes back with what it had: one bad
+// adapter never takes the others down.
 func (m *Manager) Load(a protocol.AdapterLoad) {
 	s := m.sv()
+	s.mu.Lock()
+	s.pending[a.Base]++
+	s.mu.Unlock()
 	go func() {
+		defer func() {
+			s.mu.Lock()
+			if s.pending[a.Base]--; s.pending[a.Base] <= 0 {
+				delete(s.pending, a.Base)
+			}
+			s.mu.Unlock()
+		}()
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
+		want := make([]protocol.File, 0, len(a.Files))
+		for _, file := range a.Files {
+			want = append(want, protocol.File{Name: file.Name, SHA256: file.SHA256})
+		}
+		s.mu.Lock()
+		other := s.set != nil && len(s.set.Adapters) > 0 && s.set.Base != a.Base
+		// A name in the set with other files: fetching would write over the files the server has open, and a
+		// restart would serve them unchecked. Names are Wedge's model versions: unloaded or deleted first.
+		renamed := false
+		if s.set != nil {
+			for _, x := range s.set.Adapters {
+				renamed = renamed || x.Name == a.Name && !slices.Equal(x.Files, want)
+			}
+		}
+		s.mu.Unlock()
+		if other {
+			m.Log.Warn("adapter not loaded: this machine serves another base", "adapter", a.Name)
+			return
+		}
+		if renamed {
+			m.Log.Warn("adapter not loaded: one of that name is loaded with other files", "adapter", a.Name)
+			return
+		}
 		ctx := m.serveCtx()
 		dir := m.adapterDir(a.Name)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -234,14 +276,23 @@ func (m *Manager) Load(a protocol.AdapterLoad) {
 			files = append(files, protocol.File{Name: file.Name, SHA256: file.SHA256})
 		}
 		if err := checkAdapter(dir, a.Format); err != nil {
-			m.Log.Warn("adapter not loaded: its files are not a "+a.Format+" adapter", "adapter", a.Name, "error", err.Error())
+			m.Log.Warn("adapter not loaded: the model server cannot serve it", "adapter", a.Name, "error", err.Error())
 			_ = os.RemoveAll(dir)
 			return
 		}
 		s.mu.Lock()
+		if s.serves(a.Name, files) {
+			s.mu.Unlock()
+			return // loaded already, with these files: nothing to restart
+		}
+		var prev *modelSet
 		set := modelSet{Base: a.Base, Engine: serveEngine[a.Format]}
-		if s.set != nil && s.set.Base == a.Base {
-			set = *s.set
+		if s.set != nil {
+			cp := *s.set
+			cp.Adapters = append([]setAdapter(nil), s.set.Adapters...)
+			prev = &cp
+			set = cp
+			set.Adapters = append([]setAdapter(nil), cp.Adapters...)
 		}
 		kept := []setAdapter{}
 		for _, x := range set.Adapters {
@@ -257,12 +308,46 @@ func (m *Manager) Load(a protocol.AdapterLoad) {
 			return
 		}
 		m.Log.Info("adapter loading", "adapter", a.Name, "base", a.Base.RepoID)
-		m.apply()
+		if m.apply() {
+			return
+		}
+		// The server did not come up with it: back to what it served before, without this adapter.
+		m.Log.Warn("adapter not loaded: the model server could not start with it", "adapter", a.Name)
+		s.mu.Lock()
+		back := prev
+		if back == nil {
+			back = &modelSet{}
+		}
+		err = m.saveSet(back)
+		s.mu.Unlock()
+		if err != nil {
+			m.Log.Error("models list not written", "error", err.Error())
+		}
+		if prev == nil || !prev.has(a.Name) {
+			_ = os.RemoveAll(dir)
+		}
+		m.reconcile()
 	}()
 }
 
-// checkAdapter reads the adapter's config: a PEFT LoRA, so the server is never started with something it
-// cannot read (it would fail for every adapter it holds).
+// serves says whether the server is up (or starting) with name loaded from exactly these files; s.mu is held.
+func (s *serving) serves(name string, files []protocol.File) bool {
+	if s.set == nil || s.set.Stopped || s.cur == nil || s.draining || !s.cur.names[name] {
+		return false
+	}
+	for _, a := range s.set.Adapters {
+		if a.Name == name {
+			return slices.Equal(a.Files, files)
+		}
+	}
+	return false
+}
+
+// maxLoRARank is the largest rank vLLM serves (its --max-lora-rank choices end there).
+const maxLoRARank = 512
+
+// checkAdapter reads the adapter's config: a plain PEFT LoRA vLLM serves, so the shared server is never
+// restarted with something it would refuse at start.
 func checkAdapter(dir, format string) error {
 	if format != protocol.FormatPEFT {
 		return nil
@@ -274,12 +359,18 @@ func checkAdapter(dir, format string) error {
 	var c struct {
 		PeftType string `json:"peft_type"`
 		R        int    `json:"r"`
+		UseDoRA  bool   `json:"use_dora"`
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
 		return errors.New("adapter_config.json is not JSON")
 	}
-	if c.PeftType != "LORA" || c.R <= 0 {
+	switch {
+	case c.PeftType != "LORA" || c.R <= 0:
 		return errors.New("adapter_config.json is not a LoRA")
+	case c.R > maxLoRARank:
+		return fmt.Errorf("a LoRA rank of %d is more than vLLM serves", c.R)
+	case c.UseDoRA:
+		return errors.New("a DoRA adapter is not served")
 	}
 	return nil
 }
@@ -292,31 +383,51 @@ func (m *Manager) Unload(name string) {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
 		if m.drop(name) {
-			m.apply()
+			m.reconcile()
 		}
 	}()
 }
 
 // Delete takes an adapter off the server, deletes its files, and reports `deleted` with the order's id once
-// they are gone (R5.6). Deleting what this machine does not hold is deleted already.
+// they are gone (R5.6): as soon as the server that held them has ended, before the rest come back. Deleting
+// what this machine does not hold is deleted already. The same order again while it is carried out is
+// skipped: its report is on its way.
 func (m *Manager) Delete(orderID, name string) {
-	m.init()
+	s := m.sv()
+	s.mu.Lock()
+	if s.deleting[orderID] {
+		s.mu.Unlock()
+		return
+	}
+	s.deleting[orderID] = true
+	s.mu.Unlock()
 	go func() {
-		s := m.sv()
+		defer func() {
+			s.mu.Lock()
+			delete(s.deleting, orderID)
+			s.mu.Unlock()
+		}()
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
-		if m.drop(name) {
-			m.apply() // the server that held its files has ended before they go
+		held := m.drop(name)
+		if held {
+			m.stopCurrent() // its files are open while the server runs
 		}
 		if protocol.AdapterName.MatchString(name) {
 			if err := os.RemoveAll(m.adapterDir(name)); err != nil {
 				m.Log.Error("adapter files not deleted", "adapter", name, "error", err.Error())
+				if held {
+					m.reconcile()
+				}
 				return // not reported: Wedge sends the order again
 			}
 		}
 		m.Log.Info("adapter deleted", "adapter", name)
 		m.box.add(protocol.Report{OrderID: orderID, State: protocol.ReportDeleted})
 		m.poke()
+		if held {
+			m.reconcile() // the adapters that stay come back
+		}
 	}()
 }
 
@@ -342,7 +453,8 @@ func (m *Manager) drop(name string) bool {
 }
 
 // ModelAction carries out model.start, model.stop and model.restart for the server named by its base's
-// repo id. "" when done, else the refusal's code.
+// repo id. "" when done, else the refusal's code. A start of a server that runs, or a stop of one that is
+// stopped, changes nothing.
 func (m *Manager) ModelAction(action, name string) string {
 	s := m.sv()
 	s.mu.Lock()
@@ -356,9 +468,15 @@ func (m *Manager) ModelAction(action, name string) string {
 			return CodeNoChat
 		}
 	}
+	stopped := action == "model.stop"
+	if action != "model.restart" && s.set.Stopped == stopped && (stopped == (s.cur == nil)) {
+		s.mu.Unlock()
+		return ""
+	}
 	set := *s.set
-	set.Stopped = action == "model.stop"
+	set.Stopped = stopped
 	err := m.saveSet(&set)
+	s.crashes = 0 // asked for by name: tried at once, not after the last wait
 	s.mu.Unlock()
 	if err != nil {
 		m.Log.Error("models list not written", "error", err.Error())
@@ -366,7 +484,7 @@ func (m *Manager) ModelAction(action, name string) string {
 	go func() {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
-		m.apply()
+		m.reconcile()
 	}()
 	return ""
 }
@@ -402,9 +520,45 @@ func (m *Manager) serveCtx() context.Context {
 	return s.ctx
 }
 
+// reconcile is apply, and a server that did not come up is tried again after a wait. opMu is held.
+func (m *Manager) reconcile() {
+	if m.apply() {
+		return
+	}
+	s := m.sv()
+	s.mu.Lock()
+	set := s.set
+	s.mu.Unlock()
+	if set != nil {
+		m.later(set)
+	}
+}
+
 // apply makes what runs match the set: drain and stop the server, then start it with the set, unless the set
-// is empty, stopped, or the machine's policy allows no chat. opMu is held.
-func (m *Manager) apply() {
+// is empty, stopped, or the machine's policy allows no chat. False when a server should run and did not come
+// up. opMu is held.
+func (m *Manager) apply() bool {
+	m.stopCurrent()
+	s := m.sv()
+	s.mu.Lock()
+	set := s.set
+	run := set != nil && !set.Stopped && len(set.Adapters) > 0
+	if l := m.limits(); l != nil && l.NoChat {
+		run = false
+	}
+	if !run {
+		s.notify()
+		s.mu.Unlock()
+		return true
+	}
+	cp := *set
+	cp.Adapters = append([]setAdapter(nil), set.Adapters...)
+	s.mu.Unlock()
+	return m.startServer(&cp)
+}
+
+// stopCurrent drains the server (new chats wait, answers in flight get drainWait) and stops it. opMu is held.
+func (m *Manager) stopCurrent() {
 	s := m.sv()
 	s.mu.Lock()
 	old := s.cur
@@ -427,20 +581,9 @@ func (m *Manager) apply() {
 		m.stopServer(old)
 	}
 	s.mu.Lock()
-	set := s.set
 	s.draining = false
-	run := set != nil && !set.Stopped && len(set.Adapters) > 0
-	if l := m.limits(); l != nil && l.NoChat {
-		run = false
-	}
-	if !run {
-		s.notify()
-		s.mu.Unlock()
-		return
-	}
-	cp := *set
+	s.notify()
 	s.mu.Unlock()
-	m.startServer(&cp)
 }
 
 func (m *Manager) stopServer(ms *modelServer) {
@@ -449,33 +592,33 @@ func (m *Manager) stopServer(ms *modelServer) {
 	m.Launcher.Remove(ms.name)
 }
 
-// startServer starts the pack for set and waits for it to say ready. A server that ends by itself afterwards
-// is started again (watch).
-func (m *Manager) startServer(set *modelSet) {
+// startServer starts the pack for set and waits for it to say ready: true once it did. A server that ends by
+// itself afterwards is started again (ended).
+func (m *Manager) startServer(set *modelSet) bool {
 	s := m.sv()
 	ctx := m.serveCtx()
 	if ctx.Err() != nil {
-		return
+		return true // the program is stopping: nothing to try again
 	}
 	ref := m.pack(set.Engine)
-	if ref == "" {
-		m.Log.Warn("model not started: no pack for its engine", "engine", set.Engine)
-		return
+	sl, ok := m.Launcher.(serveLauncher)
+	if ref == "" || !ok {
+		m.Log.Warn("model not started: no pack for its engine here", "engine", set.Engine)
+		return false
 	}
 	if puller, ok := m.Launcher.(interface {
 		Pull(context.Context, string) error
 	}); ok && strings.Contains(ref, "@") {
 		if err := puller.Pull(ctx, ref); err != nil {
 			m.Log.Warn("model not started: pack image", "engine", set.Engine, "error", err.Error())
-			m.later(set)
-			return
+			return false
 		}
 	}
 	sock := m.socketDir()
 	_ = os.RemoveAll(sock) // a socket left by a server that was killed
 	if err := os.MkdirAll(sock, 0o700); err != nil {
 		m.Log.Error("socket folder", "error", err.Error())
-		return
+		return false
 	}
 	base := m.baseDir(set.Base.RepoID, set.Base.Revision)
 	mounts := []Mount{{Path: base}, {Path: sock, Write: true}}
@@ -499,14 +642,10 @@ func (m *Manager) startServer(set *modelSet) {
 		m.drop(n)
 	}
 	if len(adapters) == 0 {
-		return
+		return true // nothing left to serve
 	}
 	name := "ligax-serve"
 	m.Launcher.Remove(name)
-	sl, ok := m.Launcher.(serveLauncher)
-	if !ok {
-		return
-	}
 	cmd, err := sl.ServeCommand(ref, name, mounts)
 	if err == nil {
 		if p, ok := m.Launcher.(interface{ Prepare([]Mount) error }); ok {
@@ -515,7 +654,7 @@ func (m *Manager) startServer(set *modelSet) {
 	}
 	if err != nil {
 		m.Log.Error("model not started: pack command", "error", err.Error())
-		return
+		return false
 	}
 	socket := filepath.Join(sock, "chat.sock")
 	req := map[string]any{"v": 1, "base": map[string]any{"repo_id": set.Base.RepoID, "revision": set.Base.Revision,
@@ -526,8 +665,7 @@ func (m *Manager) startServer(set *modelSet) {
 	run, err := engine.Pack{Command: cmd}.Start(ctx, "serve", req)
 	if err != nil {
 		m.Log.Error("model not started", "error", err.Error())
-		m.later(set)
-		return
+		return false
 	}
 	ms := &modelServer{run: run, ref: ref, name: name, names: names, ready: make(chan struct{}),
 		done: make(chan struct{}), client: socketClient(socket)}
@@ -546,8 +684,20 @@ func (m *Manager) startServer(set *modelSet) {
 		select {
 		case e, ok := <-run.Events():
 			if !ok {
-				m.ended(ms, set)
-				return
+				// Ended before it was ready: the caller decides (a load takes its adapter out again; anything
+				// else is tried again after a wait).
+				<-ms.done
+				f := run.Final()
+				s.mu.Lock()
+				if s.cur == ms {
+					s.cur = nil
+					s.notify()
+				}
+				s.mu.Unlock()
+				m.Launcher.Remove(name)
+				m.Log.Warn("model did not start", "base", set.Base.RepoID, "end", f.T, "code", f.Code,
+					"stderr_tail", tail(run.Log(), 2048))
+				return ctx.Err() != nil
 			}
 			if e.T == "ready" {
 				run.Discard()
@@ -557,8 +707,8 @@ func (m *Manager) startServer(set *modelSet) {
 				s.notify()
 				s.mu.Unlock()
 				m.Log.Info("model ready", "base", set.Base.RepoID, "adapters", len(names))
-				go func() { <-ms.done; m.ended(ms, set) }()
-				return
+				go m.ended(ms, set)
+				return true
 			}
 		case <-timer.C:
 			m.Log.Warn("model did not say ready in time; stopped", "base", set.Base.RepoID)
@@ -567,28 +717,23 @@ func (m *Manager) startServer(set *modelSet) {
 	}
 }
 
-// ended runs once a server has ended. One that is still current ended by itself (it crashed, or was killed for
-// memory): it is started again after a wait that grows with each crash in a row.
+// ended waits for a server that was ready to end. One that is still current ended by itself (it crashed, or
+// was killed for memory): it is started again after a wait that grows with each crash in a row.
 func (m *Manager) ended(ms *modelServer, set *modelSet) {
 	s := m.sv()
 	<-ms.done
 	f := ms.run.Final()
 	s.mu.Lock()
-	select {
-	case <-ms.ready:
-	default:
-		ms.failed = true
-	}
 	current := s.cur == ms
 	if current {
 		s.cur = nil
 		s.notify()
 	}
 	s.mu.Unlock()
-	m.Launcher.Remove(ms.name)
 	if !current || m.serveCtx().Err() != nil {
 		return
 	}
+	m.Launcher.Remove(ms.name)
 	// The pack's standard error holds no prompt or answer (SPEC rule): its end says why it failed.
 	m.Log.Warn("model ended by itself", "base", set.Base.RepoID, "end", f.T, "code", f.Code,
 		"stderr_tail", tail(ms.run.Log(), 2048))
@@ -610,10 +755,10 @@ func (m *Manager) later(set *modelSet) {
 		s.opMu.Lock()
 		defer s.opMu.Unlock()
 		s.mu.Lock()
-		same := s.cur == nil && s.set != nil && s.set.Base == set.Base
+		same := s.cur == nil && s.set != nil && s.set.Base == set.Base && !s.set.Stopped
 		s.mu.Unlock()
 		if same {
-			m.apply()
+			m.reconcile()
 		}
 	}()
 }
@@ -656,7 +801,7 @@ func (m *Manager) ServePolicy() {
 			return // a change is being made; the next heartbeat looks again
 		}
 		defer s.opMu.Unlock()
-		m.apply()
+		m.reconcile()
 	}()
 }
 
@@ -736,12 +881,11 @@ func (r *Refused) Refusal() string { return r.Code }
 // the body as it came; the answer goes back line by line, as the server wrote it. A chat that comes while the
 // server starts or restarts waits up to ChatWait.
 func (m *Manager) Chat(ctx context.Context, body json.RawMessage, send func(data string) error) error {
-	var req struct {
-		Model string `json:"model"`
-	}
-	if json.Unmarshal(body, &req) != nil || req.Model == "" {
+	model, ok := chatModel(body)
+	if !ok {
 		return &Refused{Code: "bad_request"}
 	}
+	req := struct{ Model string }{model}
 	s := m.sv()
 	wait := time.NewTimer(ChatWait)
 	defer wait.Stop()
@@ -794,6 +938,26 @@ func (m *Manager) Chat(ctx context.Context, body json.RawMessage, send func(data
 		s.mu.Unlock()
 	}()
 	return chatThrough(ctx, ms.client, body, send)
+}
+
+// chatModel reads the exact key "model", as the model server does. A body with another key that differs
+// only in case is refused: Go's decoder would match it too, so the check and the server could read two models.
+func chatModel(body json.RawMessage) (string, bool) {
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(body, &keys) != nil {
+		return "", false
+	}
+	n := 0
+	for k := range keys {
+		if strings.EqualFold(k, "model") {
+			n++
+		}
+	}
+	var model string
+	if n != 1 || json.Unmarshal(keys["model"], &model) != nil || model == "" {
+		return "", false
+	}
+	return model, true
 }
 
 // chatThrough posts the chat to the server's chat route and sends its answer one server-sent event at a time

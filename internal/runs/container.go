@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -78,6 +77,12 @@ func (d Docker) bin() string {
 }
 
 func (d Docker) Command(image, name string, mounts []Mount) ([]string, error) {
+	return d.command(image, name, mounts, "1g", nil)
+}
+
+// command is a pack's `docker run`: cache is the size of the folder compiled kernels are written to, extra
+// what one kind of pack needs besides.
+func (d Docker) command(image, name string, mounts []Mount, cache string, extra []string) ([]string, error) {
 	if err := CheckImage(image); err != nil {
 		return nil, err
 	}
@@ -89,8 +94,9 @@ func (d Docker) Command(image, name string, mounts []Mount) ([]string, error) {
 		"--read-only", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--pids-limit", "4096", "--ipc", "private",
 		"--tmpfs", "/tmp:rw,noexec,nosuid,size=4g",
-		"--tmpfs", "/var/cache/triton:rw,exec,nosuid,mode=1777,size=1g",
+		"--tmpfs", "/var/cache/triton:rw,exec,nosuid,mode=1777,size=" + cache,
 	}
+	cmd = append(cmd, extra...)
 	if d.GPUs {
 		cmd = append(cmd, "--gpus", "all")
 	}
@@ -111,16 +117,7 @@ func (d Docker) Command(image, name string, mounts []Mount) ([]string, error) {
 // 64 MB, and its compiled kernels need more room than a trainer's. Still no network: it answers on a Unix
 // socket in a folder mounted for it.
 func (d Docker) ServeCommand(image, name string, mounts []Mount) ([]string, error) {
-	cmd, err := d.Command(image, name, mounts)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(cmd)+2)
-	for _, a := range cmd[:len(cmd)-1] {
-		out = append(out, strings.Replace(a, "/var/cache/triton:rw,exec,nosuid,mode=1777,size=1g",
-			"/var/cache/triton:rw,exec,nosuid,mode=1777,size=4g", 1))
-	}
-	return append(out, "--shm-size", "2g", cmd[len(cmd)-1]), nil
+	return d.command(image, name, mounts, "4g", []string{"--shm-size", "2g"})
 }
 
 // Prepare gives a run's folders to the pack's user when that is not the program's own (the program runs as

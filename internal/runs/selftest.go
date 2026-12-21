@@ -237,7 +237,7 @@ func (m *Manager) Recheck(ctx context.Context) {
 // kept awake while it goes.
 func (m *Manager) Due(ctx context.Context) {
 	m.init()
-	if m.Launcher == nil || len(m.testPacks()) == 0 || len(m.held()) == 0 {
+	if m.Launcher == nil || len(m.testPacks()) == 0 && m.carriedRun() == nil || len(m.held()) == 0 {
 		return
 	}
 	if m.Paused != nil && m.Paused() || m.onBattery() {
@@ -341,6 +341,25 @@ func (m *Manager) testPacks() []string {
 	return out
 }
 
+// carriedRun is the run proof the stored result holds, when a serve pack would be tested but for the
+// model server answering now (testPacks leaves it out): the server running is the pack running. Nil when
+// nothing is served, when the policy now refuses chat, or when nothing proved run before.
+func (m *Manager) carriedRun() *SelfTest {
+	if _, serves := m.Launcher.(serveLauncher); !serves || len(m.ServeInUse()) == 0 {
+		return nil
+	}
+	if m.Limits != nil {
+		if l := m.Limits(); l != nil && l.NoChat {
+			return nil
+		}
+	}
+	s, ok := m.saved()
+	if !ok || !slices.Contains(s.Result.Proved, "run") || s.Result.RunUpToB == nil || s.Result.FirstWordMS == nil {
+		return nil
+	}
+	return &s.Result
+}
+
 // selftest runs each pack's self-test, one held base at a time from the smallest, and joins what they
 // proved: a machine has passed when any pack proved something. It fails, with the first pack's reason,
 // when none did. One base at a time, because the largest may not fit in what the machine has free while a
@@ -412,6 +431,12 @@ func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut
 			proved["train"] = true
 			out.TrainUpToB = maxSize(out.TrainUpToB, best, math.Inf(1))
 		}
+	}
+	// A server that is answering now is not stopped to be tested (testPacks): the proof it gave before
+	// stands, or an update of the program would cost a serving machine its run until nobody chats.
+	if c := m.carriedRun(); c != nil && !proved["run"] {
+		proved["run"] = true
+		out.RunUpToB, out.FirstWordMS = c.RunUpToB, c.FirstWordMS
 	}
 	for _, p := range []string{"run", "train"} {
 		if proved[p] {

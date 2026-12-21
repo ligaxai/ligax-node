@@ -24,6 +24,11 @@ MAX_MODEL_LEN = 16384
 # GPU memory left to everything else on the card, and the most vLLM may take of it.
 GPU_MARGIN = GIB
 MAX_UTILIZATION = 0.92
+# Adapters held on the GPU at once; more wait in CPU memory (--max-cpu-loras) and are swapped in by request.
+MAX_GPU_LORAS = 4
+# vLLM's tool-call parsers by the base's model_type (vLLM's tool-calling guide): Qwen2.5 and Qwen3 write
+# Hermes-style <tool_call> blocks; Llama 3.1/3.2 write JSON. A family not here is refused (tool_parser).
+TOOL_PARSERS = {"qwen2": "hermes", "qwen3": "hermes", "qwen3_moe": "hermes", "llama": "llama3_json"}
 READY_WAIT = 20 * 60
 STOP_WAIT = 25  # inside SPEC's 30 s
 TAIL = 64 * 1024
@@ -64,8 +69,27 @@ def gpu_memory() -> tuple[int, int] | None:
     try:
         total, free = (int(x.strip()) * (1 << 20) for x in first[0].split(","))
     except ValueError:
-        return None
+        # A GPU that shares the machine's memory (DGX Spark's GB10) has no memory of its own to report:
+        # the driver prints [N/A], and what the GPU may use is what the machine has.
+        return shared_memory() if "N/A" in first[0] else None
     return total, free
+
+
+def shared_memory() -> tuple[int, int] | None:
+    """(total, available) bytes of the machine's memory, from /proc/meminfo; None when it cannot be read."""
+    try:
+        lines = Path(os.environ.get("LIGAX_MEMINFO", "/proc/meminfo")).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    kib = {}
+    for line in lines:
+        key, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts and parts[0].isdigit():
+            kib[key] = int(parts[0]) * 1024
+    if not kib.get("MemTotal") or "MemAvailable" not in kib:
+        return None
+    return kib["MemTotal"], kib["MemAvailable"]
 
 
 def utilization(cap: int | None, total: int, free: int) -> float:
@@ -98,6 +122,8 @@ def lora_rank(dirs: list[Path]) -> int:
             raise Failure("bad_request", f"an adapter's config cannot be read: {e.__class__.__name__}") from None
         if cfg.get("peft_type") != "LORA" or not isinstance(cfg.get("r"), int):
             raise Failure("bad_request", "an adapter is not a PEFT LoRA")
+        if cfg.get("use_dora"):
+            raise Failure("bad_request", "vLLM does not serve DoRA adapters")
         rank = max(rank, cfg["r"])
     for r in LORA_RANKS:
         if r >= rank:
@@ -130,6 +156,20 @@ def vllm_env() -> dict[str, str]:
     return env
 
 
+def tool_parser(base: Path) -> str:
+    """vLLM's tool-call parser for the base's family: without one, a chat that carries tools is refused (400),
+    and agents chat with tools. A family with no parser here is refused rather than served half-working."""
+    try:
+        cfg = json.loads((base / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise Failure("bad_request", f"the base's config cannot be read: {e.__class__.__name__}") from None
+    kind = cfg.get("model_type") if isinstance(cfg, dict) else None
+    parser = TOOL_PARSERS.get(kind) if isinstance(kind, str) else None
+    if parser is None:
+        raise Failure("bad_request", f"serve-vllm cannot read tool calls from a {str(kind)[:40]} model")
+    return parser
+
+
 def command(
     base: Path, served: str, listen: dict, util: float, adapters: list[tuple[str, Path]], max_len: int
 ) -> list[str]:
@@ -141,13 +181,17 @@ def command(
         "--served-model-name", served,
         "--max-model-len", str(max_len),
         "--gpu-memory-utilization", str(util),
+        "--enable-auto-tool-choice", "--tool-call-parser", tool_parser(base),
     ]  # fmt: skip
     if "socket" in listen:
         cmd += ["--uds", listen["socket"]]
     else:
         cmd += ["--host", "127.0.0.1", "--port", str(listen["port"])]
     if adapters:
-        cmd += ["--enable-lora", "--max-loras", str(len(adapters))]
+        # A batch mixes at most MAX_GPU_LORAS adapters on the GPU (each takes memory sized by the rank, set
+        # aside at start-up); the rest wait in CPU memory, so a set of many does not grow the GPU's share.
+        cmd += ["--enable-lora", "--max-loras", str(min(len(adapters), MAX_GPU_LORAS))]
+        cmd += ["--max-cpu-loras", str(len(adapters))]
         cmd += ["--max-lora-rank", str(lora_rank([d for _, d in adapters]))]
         cmd += ["--lora-modules", *[f"{name}={d}" for name, d in adapters]]
     return cmd

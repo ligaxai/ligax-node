@@ -57,17 +57,17 @@ class Pack:
         return self.p.wait(30)
 
 
-def make_base(root: Path, max_len: int = 40960) -> Path:
-    b = root / "base"
+def make_base(root: Path, max_len: int = 40960, kind: str = "qwen3", name: str = "base") -> Path:
+    b = root / name
     b.mkdir()
-    (b / "config.json").write_text(json.dumps({"max_position_embeddings": max_len}))
+    (b / "config.json").write_text(json.dumps({"model_type": kind, "max_position_embeddings": max_len}))
     return b
 
 
-def make_adapter(root: Path, name: str, r: int = 16, peft: str = "LORA") -> dict:
+def make_adapter(root: Path, name: str, r: int = 16, peft: str = "LORA", dora: bool = False) -> dict:
     d = root / name
     d.mkdir()
-    (d / "adapter_config.json").write_text(json.dumps({"peft_type": peft, "r": r}))
+    (d / "adapter_config.json").write_text(json.dumps({"peft_type": peft, "r": r, "use_dora": dora}))
     (d / "adapter_model.safetensors").write_bytes(b"x")
     return {"name": name, "format": "peft-safetensors", "dir": str(d)}
 
@@ -82,7 +82,8 @@ def unix_chat(sock: str, model: str) -> tuple[int, str]:
             self.sock.connect(sock)
 
     c = C("model", timeout=10)
-    c.request("POST", "/v1/chat/completions", body=json.dumps({"model": model, "messages": []}),
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    c.request("POST", "/v1/chat/completions", body=json.dumps({"model": model, "messages": [], "tools": tools}),
               headers={"Content-Type": "application/json"})  # fmt: skip
     r = c.getresponse()
     return r.status, r.read().decode()
@@ -123,6 +124,9 @@ class TestServe(unittest.TestCase):
         self.assertNotIn("--port", argv)
         self.assertEqual(opt("--served-model-name"), "Qwen/Qwen3-1.7B")
         self.assertEqual(opt("--max-loras"), "2")
+        self.assertEqual(opt("--max-cpu-loras"), "2")
+        self.assertIn("--enable-auto-tool-choice", argv)
+        self.assertEqual(opt("--tool-call-parser"), "hermes")  # a Qwen3 base
         self.assertEqual(opt("--max-lora-rank"), "64")  # the smallest vLLM rank that holds r=40
         self.assertEqual(opt("--max-model-len"), "16384")  # the base allows 40960; agents need less
         # 8 GiB of a 24 GiB card: within the program's cap.
@@ -132,6 +136,27 @@ class TestServe(unittest.TestCase):
         self.assertEqual(env["VLLM_ALLOW_RUNTIME_LORA_UPDATING"], "False")
         self.assertEqual(env["HF_HUB_OFFLINE"], "1")
         self.assertEqual(env["VLLM_NO_USAGE_STATS"], "1")
+
+    def test_many_adapters_hold_four_on_the_gpu_and_the_rest_in_cpu_memory(self) -> None:
+        adapters = [make_adapter(self.root, f"m-{i}") for i in range(6)]
+        p = Pack("serve", {"v": 1, "base": {"repo_id": "b", "path": str(self.base)}, "adapters": adapters})
+        self.assertEqual(p.event()["t"], "ready")
+        self.assertEqual(p.stop(), 0)
+        argv = self.args()["argv"]
+        self.assertEqual(argv[argv.index("--max-loras") + 1], "4")
+        self.assertEqual(argv[argv.index("--max-cpu-loras") + 1], "6")
+
+    def test_a_gpu_that_shares_the_machines_memory_is_sized_from_meminfo(self) -> None:
+        # DGX Spark: nvidia-smi prints [N/A] for the GPU's memory; the machine's memory is the GPU's.
+        meminfo = self.root / "meminfo"
+        meminfo.write_text("MemTotal:       125829120 kB\nMemFree:  1 kB\nMemAvailable:   104857600 kB\n")
+        p = Pack("serve", {"v": 1, "base": {"repo_id": "b", "path": str(self.base)}, "adapters": [],
+                           "memory_cap_bytes": 30 << 30},
+                 env={"FAKE_GPU": "[N/A], [N/A]", "LIGAX_MEMINFO": str(meminfo)})  # fmt: skip
+        self.assertEqual(p.event()["t"], "ready")
+        self.assertEqual(p.stop(), 0)
+        argv = self.args()["argv"]
+        self.assertAlmostEqual(float(argv[argv.index("--gpu-memory-utilization") + 1]), 30 / 120, places=2)
 
     def test_without_a_socket_it_answers_on_a_local_port(self) -> None:
         p = Pack("serve", {"v": 1, "base": {"repo_id": "b", "path": str(self.base)}, "adapters": []})
@@ -161,6 +186,10 @@ class TestServe(unittest.TestCase):
               "adapters": [make_adapter(self.root, "big", r=1024)]}, {}, True, "bad_request"),
             ({"base": {"repo_id": "b", "path": str(self.base)},
               "adapters": [make_adapter(self.root, "ia3", peft="IA3")]}, {}, True, "bad_request"),
+            ({"base": {"repo_id": "b", "path": str(self.base)},
+              "adapters": [make_adapter(self.root, "dora", dora=True)]}, {}, True, "bad_request"),
+            ({"base": {"repo_id": "b", "path": str(make_base(self.root, kind="gemma3", name="g3"))}},
+             {}, True, "bad_request"),
             ({"base": {"repo_id": "b", "path": str(self.base)},
               "adapters": [{"name": "g", "format": "gguf-lora", "dir": str(self.root)}]}, {}, True, "bad_request"),
         ]  # fmt: skip

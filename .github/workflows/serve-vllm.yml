@@ -33,7 +33,7 @@ jobs:
         run: python3.12 -m unittest discover -s tests -t . -v
       - name: Conformance (engine/SPEC.md), socket mode
         run: |
-          base=$(mktemp -d /tmp/cbXXXX) && echo '{"max_position_embeddings":4096}' > "$base/config.json"
+          base=$(mktemp -d /tmp/cbXXXX) && echo '{"model_type":"qwen3","max_position_embeddings":4096}' > "$base/config.json"
           sock=$(mktemp -d /tmp/ckXXXX)
           LIGAX_PACK='["python3.12","-B","-m","serve_vllm"]' \
           LIGAX_PACK_BASE="{\"repo_id\":\"t/tiny\",\"revision\":\"0000000000000000000000000000000000000000\",\"path\":\"$base\",\"params_b\":0.001}" \

@@ -166,7 +166,9 @@ binds no port, and prints `{"v":1,"t":"ready","socket":"/…/chat.sock"}`. A ser
 `socket` and measures through it. Each adapter's `dir` is mounted read-only; the pack serves those adapters and
 no others, each as `model` = its `name`, and the base as its `repo_id`. It serves the OpenAI chat route
 `POST /v1/chat/completions` (streaming, tool calls) on `127.0.0.1:<port>` and nothing the program does not need: no
-route that loads an adapter from a path a caller names. On stop it lets running answers finish, up to the 30 s.
+route that loads an adapter from a path a caller names. A chat that carries `tools` is answered, never refused: agents
+chat with tools, and the conformance suite's chat carries one. A base whose tool calls the pack cannot read is
+refused at start (`bad_request`), not served half-working. On stop it lets running answers finish, up to the 30 s.
 
 ## Adapter formats
 

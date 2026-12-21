@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -56,6 +57,12 @@ func fakeServer() {
 		}
 	}
 	dir := req.Base.Path
+	for _, a := range req.Adapters { // a pack that cannot start with this adapter (vLLM refusing it)
+		if exists(filepath.Join(dir, "refuse-"+a.Name)) {
+			emit(map[string]any{"t": "error", "code": "failed", "message": "refused " + a.Name})
+			os.Exit(1)
+		}
+	}
 	slow := exists(filepath.Join(dir, "slow"))
 	ln, err := net.Listen("unix", req.Socket)
 	if err != nil {
@@ -565,9 +572,139 @@ func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *te
 		s.FirstWordMS == nil || *s.FirstWordMS != 850 || s.TrainUpToB != nil {
 		t.Fatalf("got %+v", s)
 	}
-	// No chat allowed: the server is not tested.
+
+	// The program is updated while the server answers: the server is not stopped to be tested, and the run
+	// it proved stands (the machine would otherwise stop being sent chats until nobody chatted).
+	sv := r.m.sv()
+	sv.mu.Lock()
+	sv.cur = &modelServer{ref: vllmPack}
+	sv.mu.Unlock()
+	t.Cleanup(func() { sv.mu.Lock(); sv.cur = nil; sv.mu.Unlock() })
+	r.m.Version = "next"
+	if got := selftestOf(t, r.m); got != nil {
+		t.Fatalf("a result proved by the program before was sent: %+v", got)
+	}
+	r.m.Due(context.Background())
+	until(t, r.m, "the self-test after the update", func() bool { s := selftestOf(t, r.m); return s != nil && s.State != "running" })
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s.State != "passed" || !slices.Contains(s.Proved, "run") || s.RunUpToB == nil ||
+		*s.RunUpToB != 1.7 || s.FirstWordMS == nil || *s.FirstWordMS != 850 {
+		t.Fatalf("after the update: %+v", s)
+	}
+
+	// No chat allowed: the server is not tested, and nothing it proved is carried.
 	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{NoChat: true} }
-	if got := r.m.testPacks(); len(got) != 0 {
-		t.Fatalf("tested under no_chat: %v", got)
+	if got := r.m.testPacks(); len(got) != 0 || r.m.carriedRun() != nil {
+		t.Fatalf("tested or carried under no_chat: %v", got)
+	}
+}
+
+// adapterWith stores an adapter whose config is cfg.
+func (r *serveRig) adapterWith(name, cfg string) protocol.AdapterLoad {
+	a := r.adapter(name)
+	link, sum := r.st.put("/ligax-test/adapters/"+name+"/adapter_config.json", []byte(cfg))
+	a.Files[0].Link, a.Files[0].SHA256 = link, sum
+	return a
+}
+
+func TestALoadTheServerCannotTakeNeverCostsTheAdaptersItServes(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	starts := r.l.starts()
+
+	// Read before the restart: a rank vLLM does not serve, and DoRA, are never put in the set.
+	for _, cfg := range []string{`{"peft_type":"LORA","r":1024}`, `{"peft_type":"LORA","r":8,"use_dora":true}`, `{"peft_type":"IA3"}`} {
+		r.m.Load(r.adapterWith("m-bad", cfg))
+	}
+	time.Sleep(500 * time.Millisecond)
+	if r.l.starts() != starts || exists(r.m.adapterDir("m-bad")) {
+		t.Fatalf("an adapter the server cannot take restarted it (%d starts) or was kept", r.l.starts()-starts)
+	}
+	r.running(t, "m-1")
+
+	// The pack refuses it at start: the server comes back with what it served, and the files go.
+	if err := os.WriteFile(filepath.Join(r.baseDir(), "refuse-m-2"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.m.Load(r.adapter("m-2"))
+	until(t, r.m, "back without m-2", func() bool {
+		var set modelSet
+		b, err := os.ReadFile(r.m.setPath())
+		return err == nil && json.Unmarshal(b, &set) == nil && len(set.Adapters) == 1 && r.l.starts() >= starts+2
+	})
+	r.running(t, "m-1")
+	if exists(r.m.adapterDir("m-2")) {
+		t.Fatal("an adapter the server refused was kept")
+	}
+	if _, _, err := r.chat(context.Background(), "m-1"); err != nil {
+		t.Fatalf("m-1 after the failed load: %v", err)
+	}
+
+	// The same name with other files is not written over the files the server has open.
+	again := r.adapterWith("m-1", `{"peft_type":"LORA","r":16}`)
+	starts = r.l.starts()
+	r.m.Load(again)
+	time.Sleep(500 * time.Millisecond)
+	if r.l.starts() != starts {
+		t.Fatal("a load of another m-1 restarted the server")
+	}
+	b, _ := os.ReadFile(filepath.Join(r.m.adapterDir("m-1"), "adapter_config.json"))
+	if string(b) != `{"peft_type":"LORA","r":8}` {
+		t.Fatalf("the served adapter's files were written over: %s", b)
+	}
+}
+
+func TestAStartOrLoadOfWhatRunsAlreadyRestartsNothingAndADeleteSentTwiceIsCarriedOutOnce(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	starts := r.l.starts()
+	if code := r.m.ModelAction("model.start", r.base.RepoID); code != "" {
+		t.Fatal(code)
+	}
+	r.m.Load(r.adapter("m-1"))
+	time.Sleep(500 * time.Millisecond)
+	if r.l.starts() != starts {
+		t.Fatalf("restarted %d times for what ran already", r.l.starts()-starts)
+	}
+	if code := r.m.ModelAction("model.start", "Qwen/other"); code != CodeNoSuchModel {
+		t.Fatalf("a model not here: %q", code)
+	}
+
+	r.m.Delete("o-1", "m-1")
+	r.m.Delete("o-1", "m-1")
+	until(t, r.m, "deleted", func() bool { return !exists(r.m.adapterDir("m-1")) })
+	time.Sleep(300 * time.Millisecond)
+	n := 0
+	for _, rep := range r.w.all() {
+		if rep.OrderID == "o-1" && rep.State == protocol.ReportDeleted {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d deleted reports for one order", n)
+	}
+}
+
+func TestAChatNamesItsModelOnce(t *testing.T) {
+	for body, ok := range map[string]bool{
+		`{"model":"m-1"}`:               true,
+		`{"model":"m-1","Model":"m-2"}`: false, // which one the server reads is not ours to guess
+		`{"MODEL":"m-1"}`:               false,
+		`{"model":""}`:                  false,
+		`{"model":7}`:                   false,
+		`["model"]`:                     false,
+	} {
+		if _, got := chatModel(json.RawMessage(body)); got != ok {
+			t.Errorf("%s: %v", body, got)
+		}
+	}
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	err := r.m.Chat(context.Background(), json.RawMessage(`{"model":"m-1","Model":"m-9","messages":[]}`), func(string) error { return nil })
+	if refusal(err) != "bad_request" {
+		t.Fatalf("two model keys: %v", err)
 	}
 }

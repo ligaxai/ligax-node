@@ -572,8 +572,13 @@ func (c *checker) serve(ctx context.Context) {
 }
 
 func (c *checker) chat(ctx context.Context, port int) error {
+	// With a tool, as agents chat: a server that cannot read tool calls refuses such a chat (vLLM: 400).
 	body, _ := json.Marshal(map[string]any{"model": c.o.Base.RepoID, "stream": true, "max_tokens": 8,
-		"messages": []map[string]string{{"role": "user", "content": "Say hi. " + c.canary}}})
+		"messages": []map[string]string{{"role": "user", "content": "Say hi. " + c.canary}},
+		"tools": []any{map[string]any{"type": "function", "function": map[string]any{
+			"name": "lookup", "description": "Looks a word up.",
+			"parameters": map[string]any{"type": "object", "properties": map[string]any{"word": map[string]string{"type": "string"}}},
+		}}}})
 	u := url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port), Path: "/v1/chat/completions"}
 	client := http.DefaultClient
 	if c.o.Socket != "" {
