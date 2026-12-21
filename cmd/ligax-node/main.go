@@ -327,13 +327,10 @@ func run() error {
 		fmt.Fprintln(os.Stderr, "ligax-node:", err)
 		return agent.ErrRemoved
 	}
-	client, err := wedge.New(m.Wedge, version)
+	st, _ := store.Status()
+	client, err := runClient(m, st)
 	if err != nil {
 		return err
-	}
-	if m.MatchNonce != "" {
-		// Still waiting, maybe: reveal the nonce this machine saved at join. Approved, Wedge ignores it.
-		client.RevealMatch(m.MatchNonce)
 	}
 	logFile := &rotating{path: filepath.Join(store.Dir, state.LogFile)}
 	defer logFile.Close()

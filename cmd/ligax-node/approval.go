@@ -226,3 +226,19 @@ func shownMatch(pub ed25519.PublicKey, answer *protocol.JoinAnswer, nonce []byte
 	}
 	return protocol.MatchCodeV3(pub, salt, nonce)
 }
+
+// runClient is the Wedge client `run` starts with. A machine that has never had a heartbeat in was never
+// approved: it may still be waiting, so its first token requests reveal the match v3 nonce it saved at join
+// (a `--no-service` join, or a restart while it waits). One that has beaten was approved, and its nonce is
+// spent: not sent again. The nonce itself stays in machine.json, since without it the waiting code would
+// be worked out as v2 (SPEC "Identity", rule 1).
+func runClient(m *state.Machine, st *state.Status) (*wedge.Client, error) {
+	client, err := wedge.New(m.Wedge, version)
+	if err != nil {
+		return nil, err
+	}
+	if m.MatchNonce != "" && (st == nil || st.LastBeatAt.IsZero()) {
+		client.RevealMatch(m.MatchNonce)
+	}
+	return client, nil
+}

@@ -102,7 +102,7 @@ after `poll_seconds`, which it keeps from this answer.
 ```
 
 `match_nonce` is the match v3 nonce, sent by a machine that committed at join, in every token request while it
-waits and not after a token is granted. Wedge checks the first one against the commit and ignores the rest. It is
+waits and not after a token is granted, nor after a restart of a machine that has sent a heartbeat. Wedge checks the first one against the commit and ignores the rest. It is
 not covered by the signature: the commit already binds it. Before Wedge has it, no code exists, and an approval
 is refused `409 match_not_ready`.
 

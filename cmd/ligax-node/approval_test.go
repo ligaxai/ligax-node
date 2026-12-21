@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ligaxai/ligax-node/internal/state"
 	"github.com/ligaxai/ligax-node/internal/wedge"
 	"github.com/ligaxai/ligax-node/protocol"
 )
@@ -197,4 +201,49 @@ func TestJoinShowsTheV3CodeWhateverTheAnswerHolds(t *testing.T) {
 	if _, err := shownMatch(pub, &protocol.JoinAnswer{MatchSalt: "!!"}, nonce); err == nil {
 		t.Fatal("a damaged salt made a code")
 	}
+}
+
+// `run` reveals the nonce saved at join while the machine may still wait (a --no-service join, a restart
+// before approval), and never for one that has beaten: its code is spent.
+func TestRunRevealsTheSavedNonceOnlyBeforeApproval(t *testing.T) {
+	_, key, _ := ed25519.GenerateKey(nil)
+	cases := []struct {
+		name string
+		st   *state.Status
+		want any
+	}{
+		{"no status yet", nil, "saved-nonce"},
+		{"waiting", &state.Status{State: "waiting_approval"}, "saved-nonce"},
+		{"approved before, now offline", &state.Status{State: "offline", LastBeatAt: time.Now()}, nil},
+		{"approved, online", &state.Status{State: "online", LastBeatAt: time.Now()}, nil},
+	}
+	for _, c := range cases {
+		var got map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&got)
+			w.WriteHeader(403)
+			_, _ = w.Write([]byte(`{"error":{"code":"waiting_approval","message":"m"}}`))
+		}))
+		client, err := runClient(&state.Machine{Wedge: srv.URL, MatchNonce: "saved-nonce"}, c.st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = client.Token(context.Background(), "m-1", key)
+		srv.Close()
+		if got["match_nonce"] != c.want {
+			t.Errorf("%s: match_nonce %v, want %v", c.name, got["match_nonce"], c.want)
+		}
+	}
+	// A machine an older program joined has no nonce: nothing is revealed.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, has := body["match_nonce"]; has {
+			t.Error("a machine without a nonce revealed one")
+		}
+		w.WriteHeader(403)
+	}))
+	defer srv.Close()
+	client, _ := runClient(&state.Machine{Wedge: srv.URL}, nil)
+	_, _ = client.Token(context.Background(), "m-1", key)
 }
