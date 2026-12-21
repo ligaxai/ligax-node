@@ -121,6 +121,7 @@ type serving struct {
 	opMu     sync.Mutex            // one change at a time: a load's fetch and restart, an unload, a delete
 	pending  map[protocol.Base]int // loads taken and not yet in the set, by base
 	deleting map[string]bool       // adapter.delete orders being carried out
+	closed   bool                  // StopServing ran: the program is stopping or the machine left
 }
 
 func (m *Manager) modelsDir() string { return filepath.Join(m.Dir, "models") }
@@ -281,6 +282,11 @@ func (m *Manager) Load(a protocol.AdapterLoad) {
 			return
 		}
 		s.mu.Lock()
+		if s.closed { // left meanwhile: its files go with the rest
+			s.mu.Unlock()
+			_ = os.RemoveAll(dir)
+			return
+		}
 		if s.serves(a.Name, files) {
 			s.mu.Unlock()
 			return // loaded already, with these files: nothing to restart
@@ -313,17 +319,29 @@ func (m *Manager) Load(a protocol.AdapterLoad) {
 		}
 		// The server did not come up with it: back to what it served before, without this adapter.
 		m.Log.Warn("adapter not loaded: the model server could not start with it", "adapter", a.Name)
+		// From the set as it is now, not as it was: an order taken meanwhile (model.stop) stands.
+		had := prev != nil && prev.has(a.Name)
 		s.mu.Lock()
-		back := prev
-		if back == nil {
-			back = &modelSet{}
+		if s.closed {
+			s.mu.Unlock()
+			return
 		}
-		err = m.saveSet(back)
+		back := modelSet{}
+		if s.set != nil {
+			back = *s.set
+			back.Adapters = nil
+			for _, x := range s.set.Adapters {
+				if x.Name != a.Name || had {
+					back.Adapters = append(back.Adapters, x)
+				}
+			}
+		}
+		err = m.saveSet(&back)
 		s.mu.Unlock()
 		if err != nil {
 			m.Log.Error("models list not written", "error", err.Error())
 		}
-		if prev == nil || !prev.has(a.Name) {
+		if !had {
 			_ = os.RemoveAll(dir)
 		}
 		m.reconcile()
@@ -542,7 +560,7 @@ func (m *Manager) apply() bool {
 	s := m.sv()
 	s.mu.Lock()
 	set := s.set
-	run := set != nil && !set.Stopped && len(set.Adapters) > 0
+	run := set != nil && !set.Stopped && len(set.Adapters) > 0 && !s.closed
 	if l := m.limits(); l != nil && l.NoChat {
 		run = false
 	}
@@ -689,7 +707,8 @@ func (m *Manager) startServer(set *modelSet) bool {
 				<-ms.done
 				f := run.Final()
 				s.mu.Lock()
-				if s.cur == ms {
+				ours := s.cur == ms // else it was stopped (StopServing): not a failed start
+				if ours {
 					s.cur = nil
 					s.notify()
 				}
@@ -697,7 +716,7 @@ func (m *Manager) startServer(set *modelSet) bool {
 				m.Launcher.Remove(name)
 				m.Log.Warn("model did not start", "base", set.Base.RepoID, "end", f.T, "code", f.Code,
 					"stderr_tail", tail(run.Log(), 2048))
-				return ctx.Err() != nil
+				return ctx.Err() != nil || !ours
 			}
 			if e.T == "ready" {
 				run.Discard()
@@ -822,6 +841,7 @@ func (m *Manager) StopServing() {
 	s.mu.Lock()
 	cur := s.cur
 	s.cur = nil
+	s.closed = true // the program is stopping or the machine is leaving: nothing starts again
 	s.notify()
 	s.mu.Unlock()
 	if cur != nil {

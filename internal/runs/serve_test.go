@@ -96,6 +96,9 @@ func fakeServer() {
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	})}
 	go func() { _ = srv.Serve(ln) }()
+	if exists(filepath.Join(dir, "slow-start")) {
+		time.Sleep(1500 * time.Millisecond)
+	}
 	emit(map[string]any{"t": "ready"})
 	if os.Remove(filepath.Join(dir, "crash-once")) == nil {
 		time.Sleep(100 * time.Millisecond)
@@ -576,20 +579,48 @@ func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *te
 	// The program is updated while the server answers: the server is not stopped to be tested, and the run
 	// it proved stands (the machine would otherwise stop being sent chats until nobody chatted).
 	sv := r.m.sv()
+	starting := &modelServer{ref: vllmPack, ready: make(chan struct{})}
 	sv.mu.Lock()
-	sv.cur = &modelServer{ref: vllmPack}
+	sv.cur = starting
 	sv.mu.Unlock()
 	t.Cleanup(func() { sv.mu.Lock(); sv.cur = nil; sv.mu.Unlock() })
 	r.m.Version = "next"
 	if got := selftestOf(t, r.m); got != nil {
 		t.Fatalf("a result proved by the program before was sent: %+v", got)
 	}
+	// Still starting, or another pack's: it may never answer, so nothing is carried.
+	if r.m.carriedRun() != nil {
+		t.Fatal("carried from a server still starting")
+	}
+	close(starting.ready)
+	sv.mu.Lock()
+	sv.cur = &modelServer{ref: "sha256:" + strings.Repeat("c", 64), ready: starting.ready}
+	sv.mu.Unlock()
+	if r.m.carriedRun() != nil {
+		t.Fatal("carried from a server of another pack")
+	}
+	sv.mu.Lock()
+	sv.cur = starting
+	sv.mu.Unlock()
 	r.m.Due(context.Background())
 	until(t, r.m, "the self-test after the update", func() bool { s := selftestOf(t, r.m); return s != nil && s.State != "running" })
 	r.m.Wait()
 	if s := selftestOf(t, r.m); s.State != "passed" || !slices.Contains(s.Proved, "run") || s.RunUpToB == nil ||
 		*s.RunUpToB != 1.7 || s.FirstWordMS == nil || *s.FirstWordMS != 850 {
 		t.Fatalf("after the update: %+v", s)
+	}
+	if saved, _ := r.m.saved(); !saved.Carried {
+		t.Fatal("a carried run was saved as tested")
+	}
+	// The server is free again: the serve pack is tested for itself, and the result is its own.
+	sv.mu.Lock()
+	sv.cur = nil
+	sv.mu.Unlock()
+	r.m.Due(context.Background())
+	until(t, r.m, "the serve pack tested once free", func() bool { s, _ := r.m.saved(); return !s.Carried })
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s.State != "passed" || !slices.Contains(s.Proved, "run") {
+		t.Fatalf("after the server was free: %+v", s)
 	}
 
 	// No chat allowed: the server is not tested, and nothing it proved is carried.
@@ -706,5 +737,23 @@ func TestAChatNamesItsModelOnce(t *testing.T) {
 	err := r.m.Chat(context.Background(), json.RawMessage(`{"model":"m-1","Model":"m-9","messages":[]}`), func(string) error { return nil })
 	if refusal(err) != "bad_request" {
 		t.Fatalf("two model keys: %v", err)
+	}
+}
+
+func TestStoppingServingWhileTheServerStartsIsNotAFailedLoadAndStartsNothingAgain(t *testing.T) {
+	r := newServeRig(t)
+	if err := os.WriteFile(filepath.Join(r.baseDir(), "slow-start"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.m.Load(r.adapter("m-1"))
+	until(t, r.m, "the server starting", func() bool { return len(r.m.ServeInUse()) == 1 })
+	r.m.StopServing() // the machine is leaving
+	time.Sleep(2 * time.Second)
+	if n := r.l.starts(); n != 1 || len(r.m.ServeInUse()) != 0 {
+		t.Fatalf("started %d times; serving %v", n, r.m.ServeInUse())
+	}
+	var set modelSet
+	if b, err := os.ReadFile(r.m.setPath()); err != nil || json.Unmarshal(b, &set) != nil || len(set.Adapters) != 1 {
+		t.Fatalf("the load was rolled back as if it failed: %s %v", b, err)
 	}
 }
