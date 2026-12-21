@@ -11,6 +11,9 @@
 #   5. Installs nothing until a manager of the workspace approves this computer on the LigaX screen. If
 #      they choose "Not this one", or nobody approves it within an hour, it deletes what it downloaded.
 #   6. Once approved, copies the program to Program Files and installs it as a Windows service.
+#   7. While it runs, it reports the computer's load about every 20 seconds (processor, graphics and memory
+#      use, temperature, power draw, free disk space, whether it is on battery) and which LigaX models it
+#      runs. It does not open anyone's files on the computer.
 #
 # The code in the command only lets this computer ask to join: it cannot read any data. After approval the
 # program takes only orders and updates signed by LigaX, and runs a fixed list of actions: there is no

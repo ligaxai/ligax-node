@@ -62,6 +62,31 @@ func awaitApproval(ctx context.Context, token func(context.Context) error, every
 	}
 }
 
+// settle decides what a wait leaves behind. It says whether to install the service; otherwise the
+// sentence join ends with. A refused machine is deleted. One stopped or out of time is withdrawn first,
+// while its key exists to sign that, so an approval cannot land on a machine that has gone; if a person
+// approved it at that very moment (409 approved), they did say yes, so it is installed. Any other
+// answer, or none (a Wedge without the route, no connection), deletes it anyway: Wedge drops a waiting
+// machine within the hour.
+func settle(outcome decision, withdraw func() error, forget func()) (install bool, err error) {
+	switch outcome {
+	case approved:
+		return true, nil
+	case rejected:
+		forget()
+		return false, errors.New("this machine was not approved on the LigaX screen. Nothing was installed, and the files the join made are deleted")
+	}
+	if wedge.Code(withdraw()) == protocol.CodeApproved {
+		return true, nil
+	}
+	forget()
+	if outcome == timedOut {
+		return false, errors.New("nobody approved this machine within an hour. Nothing was installed, and the files the join made are deleted. " +
+			"Make a new command on the LigaX screen to try again")
+	}
+	return false, errors.New("stopped before approval. Nothing was installed, and the files the join made are deleted")
+}
+
 // pollEvery is the wait between asks: Wedge's own poll time, kept between 2 and 30 seconds so the
 // terminal answers soon after the click and a bad value cannot hammer Wedge or stall the wait.
 func pollEvery(seconds int) time.Duration {

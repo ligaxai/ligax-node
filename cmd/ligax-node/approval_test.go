@@ -109,3 +109,39 @@ func TestOnlyTheMacInstalledProgramIsEverDeleted(t *testing.T) {
 		t.Error("with no home folder known, nothing is deleted")
 	}
 }
+
+func TestSettleKeepsOnlyWhatAPersonApproved(t *testing.T) {
+	cases := []struct {
+		name        string
+		outcome     decision
+		withdrawErr error
+		install     bool
+		forgot      bool
+		said        string
+	}{
+		{"approved", approved, nil, true, false, ""},
+		{"rejected", rejected, nil, false, true, "not approved on the LigaX screen"},
+		{"Ctrl-C, withdrawn", stopped, nil, false, true, "stopped before approval"},
+		{"Ctrl-C, approved that moment", stopped, &wedge.Error{Status: 409, Code: protocol.CodeApproved}, true, false, ""},
+		{"Ctrl-C, Wedge has no route", stopped, &wedge.Error{Status: 404, Code: "http_404"}, false, true, "stopped before approval"},
+		{"Ctrl-C, no connection", stopped, errors.New("dial tcp: timeout"), false, true, "stopped before approval"},
+		{"the hour ran out", timedOut, nil, false, true, "within an hour"},
+		{"the hour ran out, approved that moment", timedOut, &wedge.Error{Status: 409, Code: protocol.CodeApproved}, true, false, ""},
+	}
+	for _, c := range cases {
+		forgot, asked := false, false
+		install, err := settle(c.outcome, func() error { asked = true; return c.withdrawErr }, func() { forgot = true })
+		if install != c.install || forgot != c.forgot {
+			t.Errorf("%s: install=%v forgot=%v, want %v %v", c.name, install, forgot, c.install, c.forgot)
+		}
+		if c.said != "" && (err == nil || !strings.Contains(err.Error(), c.said)) {
+			t.Errorf("%s: said %v, want %q", c.name, err, c.said)
+		}
+		if c.install && err != nil {
+			t.Errorf("%s: an installed machine ends with no error, got %v", c.name, err)
+		}
+		if asked != (c.outcome == stopped || c.outcome == timedOut) {
+			t.Errorf("%s: withdraw asked=%v; only a machine that stopped waiting withdraws", c.name, asked)
+		}
+	}
+}

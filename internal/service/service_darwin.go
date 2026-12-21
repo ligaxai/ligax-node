@@ -155,3 +155,6 @@ func command(name string, args ...string) error {
 	}
 	return nil
 }
+
+// Preflight has nothing to check on a Mac: the program stays in the folder of the person who joined.
+func (s *Service) Preflight() error { return nil }

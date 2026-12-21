@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -20,10 +22,10 @@ type Service struct {
 	UnitDir  string
 	// BinDir, for a system service, is where the program is copied before the unit points at it.
 	BinDir string
-	// Owner reads a folder's owner and mode for the check that only root can change BinDir and the folders
-	// above it; nil skips it (tests, whose folders are their own).
-	Owner fileOwner
-	Run   Runner
+	// FS reads folders for the check that only root can change BinDir and the folders above it; nil skips
+	// it (tests, whose folders are their own).
+	FS  *chainFS
+	Run Runner
 }
 
 // Default is the service for this program, as this user.
@@ -40,7 +42,7 @@ func Default(stateDir string) (*Service, error) {
 	}
 	s := &Service{System: os.Geteuid() == 0, Exe: exe, StateDir: stateDir, Run: systemctl}
 	if s.System {
-		s.UnitDir, s.BinDir, s.Owner = "/etc/systemd/system", SystemBin, lstatOwner
+		s.UnitDir, s.BinDir, s.FS = "/etc/systemd/system", SystemBin, &hostFS
 	} else {
 		dir := os.Getenv("XDG_CONFIG_HOME")
 		if dir == "" {
@@ -121,13 +123,17 @@ func (s *Service) Install() error {
 		// The unit runs as root whatever file sits at ExecStart. One started from a user's download
 		// folder would let that user swap it and be root at the next restart, so a system service
 		// runs a copy in a folder only root can write.
+		// Checked before root writes, changes or deletes anything there: a folder a user swapped for a
+		// link would otherwise take root's chmod and copy wherever it points.
+		if err := s.Preflight(); err != nil {
+			return err
+		}
 		exe, err := install(s.Exe, s.BinDir)
 		if err != nil {
 			return fmt.Errorf("copying the program to %s: %w", s.BinDir, err)
 		}
-		if s.Owner != nil {
-			if err := chainProblem(s.BinDir, s.Owner); err != nil {
-				os.Remove(exe) // never left where a user could swap it for the unit to run
+		if s.FS != nil {
+			if err := s.FS.binProblem(s.BinDir); err != nil {
 				return fmt.Errorf("the service was not installed: %w", err)
 			}
 		}
@@ -191,15 +197,37 @@ func systemctl(name string, args ...string) error {
 	return nil
 }
 
-// lstatOwner is fileOwner from the file system, never following a final link.
-func lstatOwner(path string) (uint32, os.FileMode, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return 0, 0, err
+// Preflight says why the service could not be installed safely, before anything is written: `join`
+// asks it before asking LigaX, so a machine is never approved only to be refused afterwards.
+func (s *Service) Preflight() error {
+	if !s.System || s.FS == nil {
+		return nil
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, 0, fmt.Errorf("%s: the owner cannot be read", path)
+	if err := s.FS.binProblem(s.BinDir); err != nil {
+		return fmt.Errorf("the program cannot be kept safely: %w. Ask the machine's administrator to make it root's and writable by root only, then run the command again", err)
 	}
-	return st.Uid, info.Mode(), nil
+	return nil
+}
+
+// hostFS is chainFS on this machine.
+var hostFS = chainFS{
+	Lstat: func(path string) (pathFacts, error) {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return pathFacts{}, err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return pathFacts{}, fmt.Errorf("%s: the owner cannot be read", path)
+		}
+		return pathFacts{UID: st.Uid, GID: st.Gid, Mode: info.Mode()}, nil
+	},
+	Resolve: filepath.EvalSymlinks,
+	Group: func(gid uint32) string {
+		g, err := user.LookupGroupId(strconv.FormatUint(uint64(gid), 10))
+		if err != nil {
+			return ""
+		}
+		return g.Name
+	},
 }

@@ -191,8 +191,21 @@ func join(args []string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	// One signal context from here to the end: Ctrl-C, a closed terminal (SIGHUP) or a stop during the
+	// join request or the wait ends this function normally, so what the join made is cleaned up.
+	sig, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stopSig()
+	ctx, cancel := context.WithTimeout(sig, 2*time.Minute)
 	defer cancel()
+
+	// The service is checked before LigaX is asked: a machine whose program could not be kept safely
+	// is refused here, never after a person approved it.
+	svc, svcErr := service.Default(store.Dir)
+	if !*noService && svcErr == nil {
+		if err := svc.Preflight(); err != nil {
+			return err
+		}
+	}
 
 	problems := check.Run(ctx, checkEnv(store.Dir, client.Base))
 	for _, p := range problems {
@@ -255,24 +268,17 @@ func join(args []string) error {
 	fmt.Println("\nJoined. Waiting for approval.")
 	showMatch(os.Stdout, match, boldTerminal())
 
-	if *noService {
+	if *noService || errors.Is(svcErr, service.ErrUnsupported) {
 		fmt.Println("\nStart it with: ligax-node run")
 		return nil
 	}
-	svc, err := service.Default(store.Dir)
-	if errors.Is(err, service.ErrUnsupported) {
-		fmt.Println("\nStart it with: ligax-node run")
-		return nil
-	}
-	if err != nil {
-		return err
+	if svcErr != nil {
+		return svcErr
 	}
 
 	// The service is installed only once a person approves: a machine that is rejected, or never
 	// approved, is left with nothing of LigaX's on it (see awaitApproval).
 	fmt.Println("\nWaiting for approval on the LigaX screen. Nothing is installed until then. Press Ctrl-C to stop.")
-	sig, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stopSig()
 	wait, cancelWait := context.WithTimeout(sig, approveWithin)
 	defer cancelWait()
 	machineID := answer.MachineID
@@ -280,27 +286,17 @@ func join(args []string) error {
 		_, err := client.Token(ctx, machineID, key)
 		return err
 	}, pollEvery(answer.PollSeconds), sleepCtx)
-	switch outcome {
-	case rejected:
-		unjoin(store)
-		return errors.New("this machine was not approved on the LigaX screen. Nothing was installed, and the files the join made are deleted")
-	case stopped, timedOut:
-		// Taken back at Wedge first, while the key still exists to sign it, so an approval cannot land
-		// on a machine that has gone. Best effort: without an answer, Wedge drops it within the hour.
-		if err := withdraw(client, machineID, key); wedge.Code(err) == protocol.CodeApproved {
-			return errors.New("this machine was approved at the same moment, so it was kept. " +
-				"Start it with `ligax-node run`, or remove it on the LigaX screen and run `ligax-node uninstall`")
-		}
-		unjoin(store)
-		if outcome == timedOut {
-			return errors.New("nobody approved this machine within an hour. Nothing was installed, and the files the join made are deleted. " +
-				"Make a new command on the LigaX screen to try again")
-		}
-		return errors.New("stopped before approval. Nothing was installed, and the files the join made are deleted")
+	install, err := settle(outcome, func() error { return withdraw(client, machineID, key) }, func() { unjoin(store) })
+	if !install {
+		return err
 	}
 	fmt.Println("Approved. This machine is now part of LigaX.")
 	if err := svc.Install(); err != nil {
-		return fmt.Errorf("approved, but the service did not start (%w); start it with `ligax-node run`", err)
+		// Approved, but nothing runs: deleted rather than left with a key no service uses. On Linux and
+		// Windows the program ran from the install command's temporary folder, gone by now.
+		unjoin(store)
+		return fmt.Errorf("approved, but the service could not be installed (%w). "+
+			"Remove the machine on the LigaX screen, then run the install command again", err)
 	}
 	fmt.Println(svc.Note())
 	return nil

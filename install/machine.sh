@@ -12,7 +12,10 @@
 #   5. Installs nothing until a manager of the workspace approves this computer on the LigaX screen. If
 #      they choose "Not this one", or nobody approves it within an hour, it deletes what it downloaded.
 #   6. Once approved, installs the background service: a system service on Linux, and on a Mac a login item
-#      for the person signed in.
+#      for the person who ran this command.
+#   7. While it runs, it reports the computer's load about every 20 seconds (processor, graphics and memory
+#      use, temperature, power draw, free disk space, whether it is on battery) and which LigaX models it
+#      runs. It does not open anyone's files on the computer.
 #
 # The code in the command only lets this computer ask to join: it cannot read any data. After approval the
 # program takes only orders and updates signed by LigaX, and runs a fixed list of actions: there is no
@@ -37,6 +40,27 @@ BUILDS='@@LIGAX_BUILDS@@'
 
 say() { printf '%s\n' "$*"; }
 stop() { printf 'LigaX: %s\n' "$*" >&2; exit 1; }
+
+# root_only succeeds when only root can change $1 and every folder above it: owned by root, writable by no
+# other user, and writable by the group only for root's group or Debian's "staff" (root's equal there).
+# A link counts when root made it; check where it leads separately. Root runs the program from the folder
+# below, so a user who could change any of these could swap it before it runs (security review 2026-12-21).
+root_only() {
+  p=$1
+  while :; do
+    facts=$(stat -c '%u %a %G' "$p" 2>/dev/null) || return 1
+    set -- $facts
+    [ "$1" = 0 ] || return 1
+    if [ ! -L "$p" ]; then
+      others=${2#"${2%?}"}
+      group=${2%?}; group=${group#"${group%?}"}
+      case $others in 2 | 3 | 6 | 7) return 1 ;; esac
+      case $group in 2 | 3 | 6 | 7) [ "$3" = root ] || [ "$3" = staff ] || return 1 ;; esac
+    fi
+    [ "$p" = / ] && return 0
+    p=$(dirname "$p")
+  done
+}
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
@@ -82,6 +106,9 @@ main() {
   # /tmp noexec, and the program runs from here before join copies it.
   if [ "$os" = linux ]; then
     mkdir -p /usr/local/lib
+    if ! root_only /usr/local/lib || ! root_only "$(readlink -f /usr/local/lib)"; then
+      stop "/usr/local/lib, or a folder above it, can be changed by users other than root, so the program cannot be kept there safely. Ask the machine's administrator to make it root's and writable by root only, then run the command again."
+    fi
     work=$(mktemp -d /usr/local/lib/ligax-node-install.XXXXXX)
   else
     work=$(mktemp -d)
