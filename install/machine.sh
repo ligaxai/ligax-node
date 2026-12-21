@@ -9,7 +9,7 @@
 #   4. Runs `ligax-node join`. That sends LigaX a public key made on this computer, the computer's name,
 #      its system, processor and graphics card, and whether it is a laptop; the workspace's managers see
 #      them. It then shows a match code and waits.
-#   5. Installs nothing until a manager of the workspace approves this computer on the LigaX screen. If
+#   5. Installs nothing until a manager of the workspace types that code on the LigaX screen. If
 #      they choose "Not this one", or nobody approves it within an hour, it deletes what it downloaded.
 #   6. Once approved, installs the background service: a system service on Linux, and on a Mac a login item
 #      for the person who ran this command.

@@ -8,7 +8,7 @@
 #   4. Runs `ligax-node join`. That sends LigaX a public key made on this computer, the computer's name,
 #      its system, processor and graphics card, and whether it is a laptop; the workspace's managers see
 #      them. It then shows a match code and waits.
-#   5. Installs nothing until a manager of the workspace approves this computer on the LigaX screen. If
+#   5. Installs nothing until a manager of the workspace types that code on the LigaX screen. If
 #      they choose "Not this one", or nobody approves it within an hour, it deletes what it downloaded.
 #   6. Once approved, copies the program to Program Files and installs it as a Windows service.
 #   7. While it runs, it reports the computer's load about every 20 seconds (processor, graphics and memory

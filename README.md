@@ -44,7 +44,8 @@ with `sudo` only after a yes, and never installs or changes the GPU driver. The 
 580 or newer; `check` names an older one.
 
 After `join` the program prints a match code and waits, in the terminal, until a person approves the machine
-in LigaX, comparing that code with the one on the screen. **Nothing is installed before that.** If they choose
+in LigaX by typing that code there: the LigaX screen never shows it, so only someone who can see this terminal
+can approve the machine. **Nothing is installed before that.** If they choose
 "Not this one", nobody approves it within the hour, or you press Ctrl-C, `join` deletes the key and every file
 it made (on a Mac, the program too) and says so. Once approved, `join` installs a service, so the program starts
 on its own and comes back after a crash:

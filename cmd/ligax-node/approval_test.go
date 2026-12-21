@@ -82,8 +82,8 @@ func TestShowMatchStandsOutAndIsBoldOnlyOnATerminal(t *testing.T) {
 	if !strings.Contains(bold.String(), "\x1b[1m4LTV-WZQE-UOQH-YLPM\x1b[0m") {
 		t.Fatalf("terminal output should show the code bold:\n%q", bold.String())
 	}
-	if !strings.Contains(plain.String(), "=====") || !strings.Contains(plain.String(), "Not this one") {
-		t.Fatalf("the code should sit between rules, with what to do if it differs:\n%s", plain.String())
+	if !strings.Contains(plain.String(), "=====") || !strings.Contains(plain.String(), "types this code on the LigaX screen") {
+		t.Fatalf("the code should sit between rules, with where to type it:\n%s", plain.String())
 	}
 }
 

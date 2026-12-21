@@ -122,7 +122,9 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 // showMatch prints the match code so it cannot be missed among the other lines: on its own, between two
-// rules, and bold where the terminal shows bold (live pass 2026-12-21: the code was hard to find).
+// rules, and bold where the terminal shows bold (live pass 2026-12-21: the code was hard to find). The LigaX
+// screen does not show the code: a manager types it there (owner's decision, 2026-12-22), so only someone who
+// can see this terminal can approve this machine.
 func showMatch(w io.Writer, code string, bold bool) {
 	on, off := "", ""
 	if bold {
@@ -130,8 +132,8 @@ func showMatch(w io.Writer, code string, bold bool) {
 	}
 	rule := strings.Repeat("=", len(code)+18)
 	fmt.Fprintf(w, "\n  %s\n    Match code:   %s%s%s\n  %s\n\n", rule, on, code, off, rule)
-	fmt.Fprintln(w, "Approve this machine on the LigaX screen only if it shows this same code.")
-	fmt.Fprintln(w, "If the code there is different, choose \"Not this one\".")
+	fmt.Fprintln(w, "To approve this machine, a manager of the workspace types this code on the LigaX screen.")
+	fmt.Fprintln(w, "Nothing is installed until then. Press Ctrl-C to stop, or choose \"Not this one\" there.")
 }
 
 // boldTerminal says whether stdout is a terminal that shows bold. Windows PowerShell's console prints the
