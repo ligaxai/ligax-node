@@ -10,6 +10,7 @@ name: serve-llamacpp
 on:
   pull_request:
     paths: ["engines/serve-llamacpp/**", "engine/**", ".github/workflows/serve-llamacpp.yml"]
+  workflow_dispatch:
   push:
     branches: [main]
     paths: ["engines/serve-llamacpp/**", "engine/**", ".github/workflows/serve-llamacpp.yml"]
@@ -97,3 +98,14 @@ jobs:
           go-version-file: go.mod
       - name: Package
         run: engines/serve-llamacpp/package/package.sh "${{ matrix.target }}" "$RUNNER_TEMP/out"
+      - name: Keep the pack for the release (docs/release-list.md; release/publish.sh signs only what CI built)
+        # Native packs only: a Linux build is a folder for the image, which ships by digest.
+        if: github.event_name != 'pull_request' && !startsWith(matrix.target, 'linux-')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pack-serve-llamacpp-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/out/serve-llamacpp-*.tar.gz
+            ${{ runner.temp }}/out/serve-llamacpp-*.zip
+          if-no-files-found: error
+          retention-days: 30

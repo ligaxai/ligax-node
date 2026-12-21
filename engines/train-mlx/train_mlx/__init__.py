@@ -6,4 +6,4 @@ converter (`adapters/` in this repository) turns it into PEFT for Wedge and GGUF
 """
 
 NAME = "train-mlx"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
