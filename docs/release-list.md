@@ -22,7 +22,8 @@ made for something else (an order, a package) from ever passing as a list. `key_
 SHA-256 of the 32-byte public key, in hex. It is worked out from the key, never chosen, so a signature cannot name
 one key and be checked against another.
 
-**Keys.** Release builds carry up to two public keys (`-X main.releaseKeys=<base64url>,<base64url>`). A list is
+**Keys.** Release builds carry up to two public keys (`-X main.releaseKeys=<base64url>,<base64url>`), and the
+chat relays' host names (`-X main.relayHosts=<host>,<host>`; protocol SPEC "Chat relays"). A list is
 taken when at least one of its signatures is by a built-in key and checks out. A signature by a key the build does
 not carry is passed over; a signature by a key it does carry that does not check out refuses the whole list, even
 when the other one holds, because it means the file was changed. The private keys stay offline or in a KMS key

@@ -30,6 +30,7 @@ import (
 	"github.com/ligaxai/ligax-node/internal/guard"
 	"github.com/ligaxai/ligax-node/internal/host"
 	"github.com/ligaxai/ligax-node/internal/policy"
+	"github.com/ligaxai/ligax-node/internal/relay"
 	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/service"
 	"github.com/ligaxai/ligax-node/internal/state"
@@ -336,6 +337,14 @@ func run() error {
 	}
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
 		PolicyPath: policy.Path(), Runs: mgr, OnMains: host.OnMains}
+	// Chats come down these sockets. This version runs no model for chat (M5c), so each chat is
+	// answered `not_serving` at once; the sockets already make the machine present and let a
+	// removal cut it off (4001 → the next token request is refused as removed).
+	rc := &relay.Client{Machine: m.MachineID, Allowed: relay.HostList(relayList()), Log: log,
+		Cut: client.Forget}
+	rc.Start(ctx)
+	defer rc.Stop()
+	a.Relay = rc
 	h, err := newHolder(store.Dir)
 	if err != nil {
 		return err

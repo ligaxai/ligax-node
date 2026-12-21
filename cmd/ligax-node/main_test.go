@@ -103,3 +103,18 @@ func TestCheckWithNoListHeldDoesNotSpeakOfAListOnTheMachine(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestOnlyABuildWithoutReleaseKeysTakesTestRelays(t *testing.T) {
+	oldKeys, oldHosts := releaseKeys, relayHosts
+	defer func() { releaseKeys, relayHosts = oldKeys, oldHosts }()
+	relayHosts = "relay-a.example,relay-b.example"
+	t.Setenv(testRelayHosts, "relay.test")
+	releaseKeys = "x"
+	if got := strings.Join(relayList(), ","); got != "relay-a.example,relay-b.example" {
+		t.Fatalf("release build = %s", got)
+	}
+	releaseKeys = ""
+	if got := strings.Join(relayList(), ","); got != "relay-a.example,relay-b.example,relay.test" {
+		t.Fatalf("test build = %s", got)
+	}
+}

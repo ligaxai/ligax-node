@@ -4,7 +4,8 @@
 //
 // Orders are checked against the key pinned at join, the storage list and the order log (protocol
 // v2). This version carries out `recheck`, `remove`, `train.start` and `train.stop` (M4c, through
-// Runs); every other action is reported refused as "not in this version". Serving comes with M5.
+// Runs); every other action is reported refused as "not in this version". After each heartbeat it hands the
+// relay client (M5b) the relays and relay token Wedge gave; serving a model for chat comes with M5c.
 package agent
 
 import (
@@ -20,6 +21,7 @@ import (
 
 	"github.com/ligaxai/ligax-node/internal/host"
 	"github.com/ligaxai/ligax-node/internal/policy"
+	"github.com/ligaxai/ligax-node/internal/relay"
 	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/state"
 	"github.com/ligaxai/ligax-node/internal/wedge"
@@ -67,6 +69,9 @@ type Agent struct {
 	// Storage is where order links may point now (runs.Manager.CurrentStorage, from the release list).
 	// Nil: the storage kept at join.
 	Storage func() protocol.Storage
+	// Relay keeps the sockets chats come down (M5b). Each heartbeat hands it the relays and relay
+	// token Wedge gave, and whether chat is allowed. Nil: no sockets.
+	Relay interface{ Update(relay.State) }
 
 	window  host.Window
 	status  state.Status
@@ -156,6 +161,11 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 	}
 	a.status.LastBeatAt = time.Now().UTC()
 	a.save("online", nil)
+	if a.Relay != nil {
+		relays, rt := a.Client.Relay()
+		a.Relay.Update(relay.State{Relays: relays, Token: rt,
+			NoChat: hb.Limits != nil && hb.Limits.NoChat, Paused: hb.Paused})
+	}
 	if err := a.orders(ctx, token, orderKey, answer.Orders); err != nil {
 		return 0, err
 	}
@@ -248,6 +258,9 @@ func (a *Agent) waiting() {
 
 func (a *Agent) removed(code string) error {
 	a.Log.Warn("machine left LigaX", "reason", code)
+	if a.Relay != nil {
+		a.Relay.Update(relay.State{}) // every socket closed: no chat reaches a removed machine
+	}
 	if a.Runs != nil {
 		a.Runs.Forget() // stops the run and deletes LigaX's files: data, checkpoints, bases
 	}

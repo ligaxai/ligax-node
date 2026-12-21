@@ -223,6 +223,14 @@ func (c *Client) token1(ctx context.Context, machineID string, key ed25519.Priva
 	return c.token, nil
 }
 
+// Relay is the relay addresses and relay token from Wedge's last token answer. The relay token is
+// minted with the access token and lives as long, so it is renewed whenever Token renews.
+func (c *Client) Relay() ([]string, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.relays...), c.relayT
+}
+
 // Forget drops the token, after Wedge refused it.
 func (c *Client) Forget() {
 	c.mu.Lock()

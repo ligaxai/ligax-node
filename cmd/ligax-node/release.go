@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -22,7 +23,24 @@ var (
 	releaseKeys    = ""
 	releaseAddress = ""
 	packRegistry   = ""
+	// relayHosts are the chat relays' host names, comma-separated (-X main.relayHosts=…). The program
+	// connects to no other relay, whatever Wedge names: someone who takes over Wedge cannot point a
+	// machine's chats elsewhere (M5-D5). A build without them opens no relay socket.
+	relayHosts = ""
 )
+
+// testRelayHosts adds relays for a build without release keys (the lane's own test machines),
+// as `join --packs` and `--storage` stand in for the list. A release build never reads it.
+const testRelayHosts = "LIGAX_TEST_RELAY_HOSTS"
+
+// relayList is the relay hosts this build may connect to.
+func relayList() []string {
+	hosts := strings.Split(relayHosts, ",")
+	if !usesReleaseList() {
+		hosts = append(hosts, strings.Split(os.Getenv(testRelayHosts), ",")...)
+	}
+	return hosts
+}
 
 // specs are the engine SPEC versions this program speaks (engine/SPEC.md).
 var specs = []int{1}
