@@ -169,7 +169,7 @@ The order itself, every field required, no others allowed:
 | `train.stop` | `{"job_id", "attempt"}` |
 | `prepare` | `{"base": Base}`: fetch and check a base ahead of a run, a self-test or a model |
 | `model.start`, `model.stop`, `model.restart` | `{"name"}` |
-| `adapter.load` | `{"name", "base": {"repo_id", "revision"}, "format", "link", "sha256"}` |
+| `adapter.load` | `{"name", "base": {"repo_id", "revision"}, "format", "files": [{"name", "link", "sha256"}]}`: exactly the files of its format (`peft-safetensors`: `adapter_config.json`, `adapter_model.safetensors`; `mlx-lora`: `adapter_config.json`, `adapters.safetensors`; `gguf-lora`: one `.gguf` file). `name` is what a chat asks for (`model`): letters, digits, `.`, `_`, `-`, at most 128 |
 | `adapter.unload` | `{"name"}` |
 | `adapter.delete` | `{"name"}`: unload it if loaded, delete its files, and report `deleted` |
 | `recheck` | `{}` |
