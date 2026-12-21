@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -164,8 +165,19 @@ type serveRig struct {
 
 var vllmPack = "sha256:" + strings.Repeat("b", 64)
 
+// socketTemp is a short folder for the server's socket (a Unix socket path is limited to about 100 bytes).
+// Serving through serve.go is Linux's (Docker) until a Mac and Windows serve through it too (stage 3, with
+// Native.ServeCommand): on Windows these tests are skipped, not run against a socket layout it never uses.
+func socketTemp(t *testing.T) (string, error) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("serve.go serves on Linux and Mac hosts with Unix sockets; Windows serving joins in stage 3")
+	}
+	return os.MkdirTemp("/tmp", "lx")
+}
+
 func newServeRig(t *testing.T) *serveRig {
-	sock, err := os.MkdirTemp("/tmp", "lx")
+	sock, err := socketTemp(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,7 +570,7 @@ func TestLeavingLigaXStopsTheServerAndDeletesItsModels(t *testing.T) {
 
 func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *testing.T) {
 	r := newRig(t, "ok")
-	sock, err := os.MkdirTemp("/tmp", "lx")
+	sock, err := socketTemp(t)
 	if err != nil {
 		t.Fatal(err)
 	}
