@@ -434,3 +434,72 @@ func TestNoTokenOrNoRelaysClosesEverySocket(t *testing.T) {
 		t.Fatal("still connected")
 	}
 }
+
+// refusing waits (sending wait frames), then refuses with code, or with code after one word.
+type refusing struct {
+	code      string
+	afterWord bool
+}
+
+type refused string
+
+func (r refused) Error() string   { return string(r) }
+func (r refused) Refusal() string { return string(r) }
+
+func (r *refusing) Chat(ctx context.Context, body json.RawMessage, sendPart func(string) error) error {
+	for i := 0; i < 2; i++ {
+		if err := sendPart(""); err != nil { // the model server is starting
+			return err
+		}
+	}
+	if r.afterWord {
+		if err := sendPart("one"); err != nil {
+			return err
+		}
+	}
+	return refused(r.code)
+}
+
+func TestWaitFramesKeepAChatAliveAndARefusalCarriesItsOwnCode(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		chat  *refusing
+		parts int
+		code  string
+	}{
+		{"not served here", &refusing{code: CodeNotServing}, 0, CodeNotServing},
+		{"a body with no model", &refusing{code: CodeBadRequest}, 0, CodeBadRequest},
+		{"a code the relay does not know", &refusing{code: "weird"}, 0, CodeModel},
+		{"after a word it is the model's failure", &refusing{code: CodeNotServing, afterWord: true}, 1, CodeModel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRelay(t, "rev-1", "relay-tok")
+			c := client(t, tc.chat)
+			c.Update(State{Relays: []string{r.addr()}, Token: "relay-tok"})
+			ws := r.next(t)
+			send(t, ws, Frame{T: "chat", ID: "c1", Body: json.RawMessage(`{"model":"m"}`)})
+			waits, parts := 0, 0
+			for {
+				f := recv(t, ws)
+				switch f.T {
+				case "wait":
+					if f.ID != "c1" || f.Data != "" {
+						t.Fatalf("wait frame = %+v", f)
+					}
+					waits++
+					continue
+				case "chunk":
+					parts++
+					continue
+				}
+				if f.T != "error" || f.Msg != tc.code {
+					t.Fatalf("frame = %+v, want error %s", f, tc.code)
+				}
+				break
+			}
+			if waits != 2 || parts != tc.parts {
+				t.Fatalf("waits %d, parts %d", waits, parts)
+			}
+		})
+	}
+}

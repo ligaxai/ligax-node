@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -47,12 +48,6 @@ const (
 	// serveReadyWait is how long a server has to say ready: vLLM reads the base and profiles the GPU, which
 	// on a large base takes minutes.
 	serveReadyWait = 20 * time.Minute
-	// ChatWait is how long a chat waits for the server to be ready (starting, or restarting for a load). The
-	// relay's caller keeps the chat alive meanwhile (`: loading`, M5d).
-	ChatWait = 10 * time.Minute
-	// WaitEvery is how often a chat waiting for the server tells the relay it is alive: well inside the
-	// relay's 5 minutes of silence.
-	WaitEvery = 30 * time.Second
 	// drainWait is how long answers in flight get to finish before a restart, as long as a pack gets to stop.
 	drainWait = engine.StopGrace
 	// restartMin and restartMax bound the wait before a server that ended by itself is started again.
@@ -60,6 +55,14 @@ const (
 	restartMax = 5 * time.Minute
 	// maxChatLine is the longest line read from the model server's answer.
 	maxChatLine = 4 << 20
+)
+
+// ChatWait is how long a chat waits for the server to be ready (starting, or restarting for a load), and
+// WaitEvery how often it tells the relay meanwhile that it is alive: well inside the relay's 5 minutes of
+// silence. Variables for tests.
+var (
+	ChatWait  = 10 * time.Minute
+	WaitEvery = 30 * time.Second
 )
 
 // modelSet is what the machine serves, kept across restarts.
@@ -118,10 +121,6 @@ type serving struct {
 	opMu     sync.Mutex      // one change at a time: a load's fetch and restart, an unload, a delete
 }
 
-// SocketDir, when set, is where the model server's socket folder goes instead of the state folder (tests:
-// a Unix socket's path is limited to about 100 bytes).
-var SocketDir string
-
 func (m *Manager) modelsDir() string { return filepath.Join(m.Dir, "models") }
 func (m *Manager) setPath() string   { return filepath.Join(m.modelsDir(), "set.json") }
 func (m *Manager) adapterDir(n string) string {
@@ -129,13 +128,14 @@ func (m *Manager) adapterDir(n string) string {
 }
 
 func (m *Manager) socketDir() string {
-	if SocketDir != "" {
-		return SocketDir
+	if m.SocketDir != "" {
+		return m.SocketDir
 	}
 	return filepath.Join(m.modelsDir(), "serve")
 }
 
 func (m *Manager) sv() *serving {
+	m.init() // the outbox, the HTTP client and Sleep, whichever is called first
 	m.smOnce.Do(func() {
 		m.srv = &serving{changed: make(chan struct{})}
 		m.srv.idle = sync.NewCond(&m.srv.mu)
@@ -714,6 +714,7 @@ func (m *Manager) Models() json.RawMessage {
 	if adapters == nil {
 		adapters = []string{}
 	}
+	sort.Strings(adapters)
 	b, _ := json.Marshal([]map[string]any{{
 		"name": s.set.Base.RepoID, "kind": "lora_server", "base_repo": s.set.Base.RepoID,
 		"revision": s.set.Base.Revision, "state": state, "started_by_ligax": true, "adapters": adapters,
@@ -795,8 +796,9 @@ func (m *Manager) Chat(ctx context.Context, body json.RawMessage, send func(data
 	return chatThrough(ctx, ms.client, body, send)
 }
 
-// chatThrough posts the chat to the server's chat route and sends its answer line by line, newline kept: a
-// part is whole lines, so it is always valid text (a byte cut could split a character).
+// chatThrough posts the chat to the server's chat route and sends its answer one server-sent event at a time
+// (its lines up to the blank line that ends it), newlines kept: a part is whole lines, so it is always valid
+// text (a byte cut could split a character), and the caller can pass each event on whole.
 func chatThrough(ctx context.Context, c *http.Client, body json.RawMessage, send func(string) error) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://model/v1/chat/completions",
 		strings.NewReader(string(body)))
@@ -815,15 +817,18 @@ func chatThrough(ctx context.Context, c *http.Client, body json.RawMessage, send
 		return fmt.Errorf("the model server answered %d", res.StatusCode)
 	}
 	r := bufio.NewReaderSize(res.Body, 64<<10)
+	var event strings.Builder
 	for {
 		line, err := r.ReadString('\n')
-		if len(line) > maxChatLine {
-			return errors.New("an answer line is too long")
+		event.WriteString(line)
+		if event.Len() > maxChatLine {
+			return errors.New("an answer event is too long")
 		}
-		if line != "" {
-			if e := send(line); e != nil {
+		if (line == "\n" || line == "\r\n" || err != nil) && event.Len() > 0 {
+			if e := send(event.String()); e != nil {
 				return e
 			}
+			event.Reset()
 		}
 		if err == io.EOF {
 			return nil

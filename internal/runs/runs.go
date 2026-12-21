@@ -74,6 +74,9 @@ type Manager struct {
 	// OnMains says whether the machine runs on mains power (host.OnMains): nil when it cannot tell, which
 	// counts as mains (a desktop). Nil func: never checked.
 	OnMains func() *bool
+	// SocketDir, when set, is where the model server's socket folder goes instead of the state folder (tests:
+	// a Unix socket's path is limited to about 100 bytes).
+	SocketDir string
 	// PowerEvery overrides powerEvery (tests only).
 	PowerEvery time.Duration
 	// Version is the program's own version: a self-test proved with another one is not sent (selftest.go).

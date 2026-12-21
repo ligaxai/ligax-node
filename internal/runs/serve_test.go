@@ -1,0 +1,527 @@
+package runs
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ligaxai/ligax-node/protocol"
+)
+
+// fakeServer speaks engine/SPEC.md's serve verb on the Unix socket it is given: each chat for an adapter it
+// was started with is answered with three SSE events and [DONE]; any other model is a 404. Flags in the base
+// folder change it (the socket folder is cleared at each start): "crash-once" ends it just after ready
+// (once); "slow" waits 400 ms between words.
+func fakeServer() {
+	in := bufio.NewReader(os.Stdin)
+	line, _ := in.ReadString('\n')
+	var req struct {
+		Base struct {
+			Path string `json:"path"`
+		} `json:"base"`
+		Socket   string `json:"socket"`
+		Adapters []struct {
+			Name string `json:"name"`
+			Dir  string `json:"dir"`
+		} `json:"adapters"`
+	}
+	emit := func(v map[string]any) {
+		v["v"] = 1
+		b, _ := json.Marshal(v)
+		fmt.Println(string(b))
+	}
+	if json.Unmarshal([]byte(line), &req) != nil || req.Socket == "" {
+		emit(map[string]any{"t": "error", "code": "bad_request", "message": "no socket"})
+		os.Exit(1)
+	}
+	names := map[string]bool{}
+	for _, a := range req.Adapters {
+		if _, err := os.Stat(filepath.Join(a.Dir, "adapter_config.json")); err == nil {
+			names[a.Name] = true
+		}
+	}
+	dir := req.Base.Path
+	slow := exists(filepath.Join(dir, "slow"))
+	ln, err := net.Listen("unix", req.Socket)
+	if err != nil {
+		emit(map[string]any{"t": "error", "code": "failed", "message": err.Error()})
+		os.Exit(1)
+	}
+	var running sync.WaitGroup
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		running.Add(1)
+		defer running.Done()
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !names[body.Model] {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for i := 1; i <= 3; i++ {
+			fmt.Fprintf(w, "data: {\"model\":%q,\"word\":%d}\n\n", body.Model, i)
+			w.(http.Flusher).Flush()
+			if slow {
+				time.Sleep(400 * time.Millisecond)
+			}
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	emit(map[string]any{"t": "ready"})
+	if os.Remove(filepath.Join(dir, "crash-once")) == nil {
+		time.Sleep(100 * time.Millisecond)
+		os.Exit(2)
+	}
+	for {
+		l, err := in.ReadString('\n')
+		if err != nil || strings.Contains(l, `"stop"`) {
+			break
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx) // answers in flight finish first, as SPEC asks
+	running.Wait()
+}
+
+func exists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+// serveLauncherFake runs fakeServer for a serve pack.
+type serveLauncherFake struct {
+	fakeLauncher
+	serves int
+}
+
+func (f *serveLauncherFake) ServeCommand(image, name string, mounts []Mount) ([]string, error) {
+	f.mu.Lock()
+	f.serves++
+	f.mu.Unlock()
+	return []string{os.Args[0], "fake-server"}, nil
+}
+
+func (f *serveLauncherFake) starts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.serves
+}
+
+type serveRig struct {
+	m    *Manager
+	st   *storage
+	w    *fakeWedge
+	l    *serveLauncherFake
+	base protocol.Base
+	sock string
+}
+
+var vllmPack = "sha256:" + strings.Repeat("b", 64)
+
+func newServeRig(t *testing.T) *serveRig {
+	sock, err := os.MkdirTemp("/tmp", "lx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sock) })
+	r := &serveRig{st: newStorage(t), w: &fakeWedge{}, l: &serveLauncherFake{},
+		base: protocol.Base{RepoID: "Qwen/Qwen3-1.7B", Revision: "abc"}, sock: filepath.Join(sock, "s")}
+	r.m = r.manager(t.TempDir())
+	r.hold(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancel(); r.m.StopServing() })
+	r.m.ServeResume(ctx)
+	old, oldEvery := ChatWait, WaitEvery
+	ChatWait, WaitEvery = 15*time.Second, 50*time.Millisecond
+	t.Cleanup(func() { ChatWait, WaitEvery = old, oldEvery })
+	return r
+}
+
+func (r *serveRig) manager(dir string) *Manager {
+	return &Manager{
+		Dir: dir, Storage: bucket, Packs: map[string]string{"serve-vllm": vllmPack},
+		Launcher: r.l, Wedge: r.w, HTTP: r.st.client(), SocketDir: r.sock,
+		Token:  func(context.Context) (string, error) { return "t", nil },
+		Log:    slog.New(slog.NewTextHandler(logOut(), nil)),
+		Memory: func() (uint64, uint64, bool) { return 100 << 30, 80 << 30, true },
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			select { // a short wait, so a restart after a crash is quick but not a spin
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+				return nil
+			}
+		},
+	}
+}
+
+func (r *serveRig) baseDir() string { return r.m.baseDir(r.base.RepoID, r.base.Revision) }
+
+// hold puts the base on the machine as a fetched one is.
+func (r *serveRig) hold(t *testing.T) {
+	if err := os.MkdirAll(r.m.baseDir(r.base.RepoID, r.base.Revision), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(r.m.basesPath(), []heldBase{{RepoID: r.base.RepoID, Revision: r.base.Revision, ParamsB: 1.7}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// adapter stores a PEFT adapter's two files and returns its load order.
+func (r *serveRig) adapter(name string) protocol.AdapterLoad {
+	cfg, csum := r.st.put("/ligax-test/adapters/"+name+"/adapter_config.json", []byte(`{"peft_type":"LORA","r":8}`))
+	w, wsum := r.st.put("/ligax-test/adapters/"+name+"/adapter_model.safetensors", []byte("weights of "+name))
+	return protocol.AdapterLoad{Name: name, Base: r.base, Format: protocol.FormatPEFT, Files: []protocol.File{
+		{Name: "adapter_config.json", Link: cfg, SHA256: csum}, {Name: "adapter_model.safetensors", Link: w, SHA256: wsum}}}
+}
+
+type served struct {
+	Name     string   `json:"name"`
+	State    *string  `json:"state"`
+	Adapters []string `json:"adapters"`
+}
+
+func (r *serveRig) models(t *testing.T) []served {
+	var out []served
+	if err := json.Unmarshal(r.m.Models(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// running waits until the server runs exactly these adapters.
+func (r *serveRig) running(t *testing.T, names ...string) {
+	t.Helper()
+	want := strings.Join(names, ",")
+	until(t, r.m, "the server running "+want, func() bool {
+		ms := r.models(t)
+		return len(ms) == 1 && ms[0].State != nil && *ms[0].State == "running" && strings.Join(ms[0].Adapters, ",") == want
+	})
+}
+
+// chat sends one chat and returns its parts, and the wait frames it sent.
+func (r *serveRig) chat(ctx context.Context, model string) (parts []string, waits int, err error) {
+	err = r.m.Chat(ctx, json.RawMessage(`{"model":"`+model+`","stream":true,"messages":[]}`), func(d string) error {
+		if d == "" {
+			waits++
+		} else {
+			parts = append(parts, d)
+		}
+		return nil
+	})
+	return parts, waits, err
+}
+
+func refusal(err error) string {
+	var r *Refused
+	if errors.As(err, &r) {
+		return r.Code
+	}
+	return ""
+}
+
+func TestALoadedAdapterAnswersAChatLineByLineThroughTheSocket(t *testing.T) {
+	r := newServeRig(t)
+	if code := r.m.LoadRefusal(r.adapter("m-1")); code != "" {
+		t.Fatalf("refused: %s", code)
+	}
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	parts, _, err := r.chat(context.Background(), "m-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(parts, "")
+	want := "data: {\"model\":\"m-1\",\"word\":1}\n\ndata: {\"model\":\"m-1\",\"word\":2}\n\ndata: {\"model\":\"m-1\",\"word\":3}\n\ndata: [DONE]\n\n"
+	if got != want {
+		t.Fatalf("answer:\n%q\nwant\n%q", got, want)
+	}
+	for _, p := range parts {
+		if !strings.HasSuffix(p, "\n") {
+			t.Fatalf("a part is not whole lines: %q", p)
+		}
+	}
+	if _, _, err := r.chat(context.Background(), "m-2"); refusal(err) != "not_serving" {
+		t.Fatalf("a model not served here: %v", err)
+	}
+	ms := r.models(t)
+	if ms[0].Name != r.base.RepoID {
+		t.Fatalf("the server is named for its base: %+v", ms)
+	}
+}
+
+func TestALoadIsRefusedByNameWhenItCannotBeServedHere(t *testing.T) {
+	r := newServeRig(t)
+	a := r.adapter("m-1")
+
+	other := a
+	other.Base = protocol.Base{RepoID: "Qwen/Qwen3-4B", Revision: "x"}
+	if code := r.m.LoadRefusal(other); code != CodeBaseMissing {
+		t.Fatalf("base not held: %q", code)
+	}
+	mlx := a
+	mlx.Format = protocol.FormatMLX
+	if code := r.m.LoadRefusal(mlx); code != CodeNoEngine {
+		t.Fatalf("mlx-lora: %q", code)
+	}
+	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{NoChat: true} }
+	if code := r.m.LoadRefusal(a); code != CodeNoChat {
+		t.Fatalf("no_chat: %q", code)
+	}
+	r.m.Limits = nil
+	r.m.Paused = func() bool { return true }
+	if code := r.m.LoadRefusal(a); code != CodePaused {
+		t.Fatalf("paused: %q", code)
+	}
+	r.m.Paused = nil
+	r.m.Packs = map[string]string{}
+	if code := r.m.LoadRefusal(a); code != CodeNoEngine {
+		t.Fatalf("no serve pack: %q", code)
+	}
+	r.m.Packs = map[string]string{"serve-vllm": vllmPack}
+
+	r.m.Load(a)
+	r.running(t, "m-1")
+	r.base = other.Base
+	r.hold(t)
+	if code := r.m.LoadRefusal(r.adapter("m-9")); code != CodeOtherBase {
+		t.Fatalf("another base while one is served: %q", code)
+	}
+}
+
+func TestAnAdapterWhoseFileIsNotItsHashIsNeverServed(t *testing.T) {
+	r := newServeRig(t)
+	a := r.adapter("m-1")
+	a.Files[1].SHA256 = strings.Repeat("0", 64)
+	r.m.Load(a)
+	time.Sleep(500 * time.Millisecond)
+	if ms := r.models(t); len(ms) != 0 || r.l.starts() != 0 {
+		t.Fatalf("served an adapter that failed its hash: %+v, %d starts", ms, r.l.starts())
+	}
+	if exists(filepath.Join(r.m.adapterDir("m-1"), "adapter_model.safetensors")) {
+		t.Fatal("a file that failed its hash was kept")
+	}
+}
+
+func TestUnloadRestartsWithoutItAndDeleteReportsDeletedOnceTheFilesAreGone(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.m.Load(r.adapter("m-2"))
+	r.running(t, "m-1", "m-2")
+
+	r.m.Unload("m-1")
+	r.running(t, "m-2")
+	if !exists(filepath.Join(r.m.adapterDir("m-1"), "adapter_model.safetensors")) {
+		t.Fatal("unload deleted the files")
+	}
+	if _, _, err := r.chat(context.Background(), "m-1"); refusal(err) != "not_serving" {
+		t.Fatalf("an unloaded adapter answered: %v", err)
+	}
+
+	r.m.Delete("o-del", "m-2")
+	until(t, r.m, "deleted reported", func() bool {
+		for _, rep := range r.w.all() {
+			if rep.OrderID == "o-del" && rep.State == protocol.ReportDeleted {
+				return true
+			}
+		}
+		return false
+	})
+	if exists(r.m.adapterDir("m-2")) {
+		t.Fatal("deleted, but the files are there")
+	}
+	if ms := r.models(t); len(ms) != 0 {
+		t.Fatalf("nothing is served once the last adapter is deleted: %+v", ms)
+	}
+	if exists(r.m.setPath()) {
+		t.Fatal("the models list outlived its last adapter")
+	}
+
+	r.m.Delete("o-again", "never-here")
+	until(t, r.m, "deleting what is not here", func() bool {
+		for _, rep := range r.w.all() {
+			if rep.OrderID == "o-again" && rep.State == protocol.ReportDeleted {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestTheServerComesBackAfterACrashAndAfterTheProgramStartsAgain(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	before := r.l.starts()
+
+	// The pack is killed (AT-8): it comes back without anyone acting.
+	if err := os.WriteFile(filepath.Join(r.baseDir(), "crash-once"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.m.ModelAction("model.restart", r.base.RepoID)
+	until(t, r.m, "started again after the crash", func() bool { return r.l.starts() >= before+2 })
+	r.running(t, "m-1")
+	if _, _, err := r.chat(context.Background(), "m-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The program stops and starts again: the same adapters are served.
+	r.m.StopServing()
+	m2 := r.manager(r.m.Dir)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); m2.StopServing() }()
+	m2.ServeResume(ctx)
+	r.m = m2
+	r.running(t, "m-1")
+}
+
+func TestAChatWaitsForTheServerToStartAndKeepsTheRelayAwake(t *testing.T) {
+	r := newServeRig(t)
+	// m-2 is in the list but the server that runs still lacks it: its chat waits for the restart.
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	if err := os.WriteFile(filepath.Join(r.baseDir(), "slow"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.m.Load(r.adapter("m-2"))
+	until(t, r.m, "m-2 in the list", func() bool {
+		s := r.m.sv()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.set != nil && s.set.has("m-2")
+	})
+	parts, _, err := r.chat(context.Background(), "m-2")
+	if err != nil {
+		t.Fatalf("a chat during a load: %v", err)
+	}
+	if len(parts) != 4 {
+		t.Fatalf("parts: %q", parts)
+	}
+
+	// Stopped: a chat waits, sending wait frames, then is refused when nothing comes up.
+	ChatWait = 400 * time.Millisecond
+	if code := r.m.ModelAction("model.stop", r.base.RepoID); code != "" {
+		t.Fatal(code)
+	}
+	until(t, r.m, "stopped", func() bool {
+		ms := r.models(t)
+		return len(ms) == 1 && ms[0].State != nil && *ms[0].State == "stopped"
+	})
+	if _, _, err := r.chat(context.Background(), "m-2"); refusal(err) != "not_serving" {
+		t.Fatalf("a stopped server answered: %v", err)
+	}
+	if code := r.m.ModelAction("model.start", "Qwen/Other"); code != CodeNoSuchModel {
+		t.Fatalf("model.start for another server: %q", code)
+	}
+}
+
+func TestAChatThatArrivesWhileTheServerStartsSendsWaitFrames(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	// Hold the change lock, as a long start would, and mark it draining: the chat must wait.
+	s := r.m.sv()
+	s.opMu.Lock()
+	s.mu.Lock()
+	s.draining = true
+	s.mu.Unlock()
+	done := make(chan struct{})
+	var waits int
+	var err error
+	go func() {
+		_, waits, err = r.chat(context.Background(), "m-1")
+		close(done)
+	}()
+	time.Sleep(300 * time.Millisecond)
+	s.mu.Lock()
+	s.draining = false
+	s.notify()
+	s.mu.Unlock()
+	s.opMu.Unlock()
+	<-done
+	if err != nil || waits == 0 {
+		t.Fatalf("waited without wait frames: waits %d, err %v", waits, err)
+	}
+}
+
+func TestAnAnswerInFlightFinishesBeforeARestart(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	// The next start is slow to answer; this answer, on the running server, must still end whole.
+	if err := os.WriteFile(filepath.Join(r.baseDir(), "slow"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.m.ModelAction("model.restart", r.base.RepoID)
+	r.running(t, "m-1")
+	got := make(chan []string, 1)
+	go func() {
+		parts, _, _ := r.chat(context.Background(), "m-1")
+		got <- parts
+	}()
+	time.Sleep(200 * time.Millisecond) // the chat is answering, slowly
+	r.m.Load(r.adapter("m-2"))         // a load restarts the server
+	parts := <-got
+	if len(parts) != 4 || parts[3] != "data: [DONE]\n\n" {
+		t.Fatalf("the answer in flight was cut by the restart: %q", parts)
+	}
+	r.running(t, "m-1", "m-2")
+}
+
+func TestTheServerStopsWhenThePolicySaysNoChatAndStartsWhenItAllowsChatAgain(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	var mu sync.Mutex
+	noChat := true
+	r.m.Limits = func() *protocol.Limits {
+		mu.Lock()
+		defer mu.Unlock()
+		return &protocol.Limits{NoChat: noChat}
+	}
+	until(t, r.m, "stopped for no_chat", func() bool {
+		r.m.ServePolicy()
+		ms := r.models(t)
+		return len(ms) == 1 && ms[0].State == nil
+	})
+	if _, _, err := r.chat(context.Background(), "m-1"); refusal(err) != CodeNoChat {
+		t.Fatalf("a chat under no_chat: %v", err)
+	}
+	mu.Lock()
+	noChat = false
+	mu.Unlock()
+	until(t, r.m, "started again", func() bool {
+		r.m.ServePolicy()
+		ms := r.models(t)
+		return len(ms) == 1 && ms[0].State != nil && *ms[0].State == "running"
+	})
+}
+
+func TestLeavingLigaXStopsTheServerAndDeletesItsModels(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	r.m.Forget()
+	if exists(r.m.modelsDir()) {
+		t.Fatal("the models outlived the machine's removal")
+	}
+	if ms := r.m.ServeInUse(); len(ms) != 0 {
+		t.Fatalf("still serving: %v", ms)
+	}
+}

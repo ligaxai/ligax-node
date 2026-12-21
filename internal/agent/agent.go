@@ -196,7 +196,7 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 	readings, _ := json.Marshal(r)
 	bases, selfTest, models := json.RawMessage("[]"), json.RawMessage("null"), json.RawMessage("[]")
 	if a.Runs != nil {
-		a.Runs.Due(ctx) // owed after joining, an update, a new base or a recheck; returns at once
+		a.Runs.Due(ctx)      // owed after joining, an update, a new base or a recheck; returns at once
 		a.Runs.ServePolicy() // the policy file now says no chat, or allows it again
 		bases, selfTest, models = a.Runs.Bases(), a.Runs.SelfTestReport(), a.Runs.Models()
 	}
