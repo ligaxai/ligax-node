@@ -185,8 +185,8 @@ code. That lasts 45 days past the expiry (`MaxStale`); after that the machine ta
 
 **Serving follows the list too.** Training work already running finishes as above, but the model server is
 different, because it runs for as long as the machine is connected. When the program may take no work
-(`update_needed`, `release_list_stale`), the server stops and chats are refused with `not_serving`. It also
-fetches and self-tests no base, and refuses a `model.start`. Once a list allows work again, the server
+(any code it reports for that: `update_needed`, `release_list_stale`, `no_release_list`), the server stops and chats are refused with `not_serving`. It also
+fetches and self-tests no base, and refuses a `model.start` or `model.restart`. Once a list allows work again, the server
 starts by itself. While the server runs, a list that names a different pack for its engine (one pulled, or
 replaced by a fixed one) restarts the server on that pack. The signed list is the only remote fix for a pack,
 so it applies to what is already running, not only to what starts next (`runs.Manager.ServePolicy`).
