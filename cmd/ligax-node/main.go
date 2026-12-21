@@ -235,8 +235,13 @@ func join(args []string) error {
 		*name, _ = os.Hostname()
 	}
 	pub := key.Public().(ed25519.PublicKey)
+	matchNonce, commit, err := newMatch()
+	if err != nil {
+		return err
+	}
 	answer, err := client.Join(ctx, protocol.JoinRequest{
 		JoinCode: code, PublicKey: protocol.B64.EncodeToString(pub), Name: *name, System: host.System(ctx),
+		MatchCommit: commit,
 	})
 	switch wedge.Code(err) {
 	case protocol.CodeJoinCodeInvalid:
@@ -249,11 +254,7 @@ func join(args []string) error {
 	if err != nil {
 		return err
 	}
-	salt, err := protocol.B64.DecodeString(answer.MatchSalt)
-	if err != nil {
-		return errors.New("LigaX's answer held a damaged match salt")
-	}
-	match, err := protocol.MatchCode(pub, salt)
+	match, err := shownMatch(pub, answer, matchNonce)
 	if err != nil {
 		return err
 	}
@@ -262,11 +263,12 @@ func join(args []string) error {
 			"Install ligax-node from LigaX's screen and join again")
 	}
 	if err := store.SaveMachine(state.Machine{Wedge: client.Base, MachineID: answer.MachineID,
-		MatchSalt: answer.MatchSalt, OrderKey: protocol.B64.EncodeToString(pinned), JoinedAt: time.Now().UTC(),
+		MatchSalt: answer.MatchSalt, MatchNonce: protocol.B64.EncodeToString(matchNonce), OrderKey: protocol.B64.EncodeToString(pinned), JoinedAt: time.Now().UTC(),
 		PollSeconds: answer.PollSeconds, Storage: buckets, Packs: packs}); err != nil {
 		return err
 	}
 	joined = true
+	client.RevealMatch(protocol.B64.EncodeToString(matchNonce)) // the salt is in: now it may be revealed
 	store.SaveStatus(state.Status{State: "waiting_approval", At: time.Now().UTC(), MatchCode: match})
 	fmt.Println("\nJoined. Waiting for approval.")
 	showMatch(os.Stdout, match, boldTerminal())
@@ -328,6 +330,10 @@ func run() error {
 	client, err := wedge.New(m.Wedge, version)
 	if err != nil {
 		return err
+	}
+	if m.MatchNonce != "" {
+		// Still waiting, maybe: reveal the nonce this machine saved at join. Approved, Wedge ignores it.
+		client.RevealMatch(m.MatchNonce)
 	}
 	logFile := &rotating{path: filepath.Join(store.Dir, state.LogFile)}
 	defer logFile.Close()

@@ -53,11 +53,14 @@ func Dir() (string, error) {
 
 // Machine is what Wedge said when this machine joined.
 type Machine struct {
-	Wedge     string    `json:"wedge"`
-	MachineID string    `json:"machine_id"`
-	MatchSalt string    `json:"match_salt"`
-	OrderKey  string    `json:"order_key"` // pinned at join; no other key is ever trusted (SPEC "Joining")
-	JoinedAt  time.Time `json:"joined_at"`
+	Wedge     string `json:"wedge"`
+	MachineID string `json:"machine_id"`
+	MatchSalt string `json:"match_salt"`
+	// MatchNonce is the match v3 nonce this machine committed to at join (SPEC "Identity"); empty for a
+	// machine that joined with an older program. It goes when the machine is forgotten.
+	MatchNonce string    `json:"match_nonce,omitempty"`
+	OrderKey   string    `json:"order_key"` // pinned at join; no other key is ever trusted (SPEC "Joining")
+	JoinedAt   time.Time `json:"joined_at"`
 	// PollSeconds is how often to ask while waiting for approval, as Wedge said at join.
 	PollSeconds int `json:"poll_seconds,omitempty"`
 	// Storage is where order links may point, for a test build only: `join --storage` writes it. A release

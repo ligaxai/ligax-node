@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"strings"
 	"testing"
@@ -127,6 +128,7 @@ func TestSettleKeepsOnlyWhatAPersonApproved(t *testing.T) {
 		{"Ctrl-C, no connection", stopped, errors.New("dial tcp: timeout"), false, true, "stopped before approval"},
 		{"the hour ran out", timedOut, nil, false, true, "within an hour"},
 		{"the hour ran out, approved that moment", timedOut, &wedge.Error{Status: 409, Code: protocol.CodeApproved}, true, false, ""},
+		{"a wrong reveal", revealWrong, nil, false, true, "could not check this machine's match code"},
 	}
 	for _, c := range cases {
 		forgot, asked := false, false
@@ -143,5 +145,56 @@ func TestSettleKeepsOnlyWhatAPersonApproved(t *testing.T) {
 		if asked != (c.outcome == stopped || c.outcome == timedOut) {
 			t.Errorf("%s: withdraw asked=%v; only a machine that stopped waiting withdraws", c.name, asked)
 		}
+	}
+}
+
+// Match v3 rule (d): a wrong reveal ends the wait at once, never asked again; settle then deletes the key
+// and nonce without a withdraw (Wedge removed the machine already).
+func TestAWrongRevealEndsTheWaitWithoutRetrying(t *testing.T) {
+	wrong := &wedge.Error{Status: 422, Code: protocol.CodeMatchRevealWrong}
+	token, asked := answers(refused(protocol.CodeWaitingApproval), wrong, nil)
+	if got := awaitApproval(context.Background(), token, time.Second, noSleep); got != revealWrong {
+		t.Fatalf("got %v, want revealWrong", got)
+	}
+	if *asked != 2 {
+		t.Fatalf("asked %d times, want 2: nothing is asked after a wrong reveal", *asked)
+	}
+}
+
+// Match v3 rule (b): every join attempt has a nonce of its own, of the full size, and its commit opens
+// with it alone.
+func TestEveryJoinAttemptHasAFreshNonce(t *testing.T) {
+	seen := map[string]bool{}
+	for range 50 {
+		nonce, commit, err := newMatch()
+		if err != nil || len(nonce) != protocol.MatchNonceSize {
+			t.Fatalf("nonce %d bytes, %v", len(nonce), err)
+		}
+		if want, _ := protocol.MatchCommit(nonce); commit != want {
+			t.Fatal("the commit is not this nonce's")
+		}
+		if seen[string(nonce)] {
+			t.Fatal("a nonce came twice")
+		}
+		seen[string(nonce)] = true
+	}
+}
+
+// Match v3 rule (a): what join prints is the v3 code from this machine's own nonce, whatever the answer
+// holds, including a match_code a v2 Wedge (or a taken-over one acting as v2) would send.
+func TestJoinShowsTheV3CodeWhateverTheAnswerHolds(t *testing.T) {
+	pub := ed25519.NewKeyFromSeed(make([]byte, 32)).Public().(ed25519.PublicKey)
+	nonce, _, _ := newMatch()
+	salt := []byte("0123456789abcdef")
+	v2, _ := protocol.MatchCode(pub, salt)
+	v3, _ := protocol.MatchCodeV3(pub, salt, nonce)
+	for _, wedgeCode := range []string{"", v2, v3, "AAAA-AAAA-AAAA-AAAA"} {
+		got, err := shownMatch(pub, &protocol.JoinAnswer{MatchSalt: protocol.B64.EncodeToString(salt), MatchCode: wedgeCode}, nonce)
+		if err != nil || got != v3 {
+			t.Fatalf("answer with match_code %q: shown %q, %v; want the v3 code %q", wedgeCode, got, err, v3)
+		}
+	}
+	if _, err := shownMatch(pub, &protocol.JoinAnswer{MatchSalt: "!!"}, nonce); err == nil {
+		t.Fatal("a damaged salt made a code")
 	}
 }

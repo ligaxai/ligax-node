@@ -58,6 +58,8 @@ func (f *fakeWedge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			refuse(403, "waiting_approval")
 		case "removed":
 			refuse(403, "removed")
+		case "reveal_wrong":
+			refuse(422, protocol.CodeMatchRevealWrong)
 		default:
 			json.NewEncoder(w).Encode(protocol.TokenAnswer{Protocol: 1, AccessToken: "a", RelayToken: "r",
 				Relays: []string{"wss://relay-a.test"}, ExpiresIn: 3600, Now: time.Now().UTC().Format(time.RFC3339)})
@@ -596,4 +598,40 @@ func timeoutCtx(d time.Duration) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	_ = cancel // ends with its timeout
 	return ctx
+}
+
+// A machine that committed at join shows the v3 code from the nonce it saved, never the v2 one.
+func TestAMachineThatCommittedWaitsWithItsV3Code(t *testing.T) {
+	r := newRig(t)
+	nonce := make([]byte, protocol.MatchNonceSize)
+	rand.Read(nonce)
+	r.agent.Machine.MatchNonce = protocol.B64.EncodeToString(nonce)
+	if err := r.run(2); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	salt, _ := protocol.B64.DecodeString(r.agent.Machine.MatchSalt)
+	pub := r.agent.Key.Public().(ed25519.PublicKey)
+	v3, _ := protocol.MatchCodeV3(pub, salt, nonce)
+	v2, _ := protocol.MatchCode(pub, salt)
+	if !strings.Contains(r.out.String(), v3) || strings.Contains(r.out.String(), v2) {
+		t.Fatalf("printed %q; want the v3 code %s and never the v2 one", r.out.String(), v3)
+	}
+	if st, _ := r.agent.Store.Status(); st.MatchCode != v3 {
+		t.Fatalf("status code %q, want %s", st.MatchCode, v3)
+	}
+}
+
+// Match v3 rule (d): a wrong reveal removes the machine here too: key and nonce deleted, the loop ends.
+func TestAWrongRevealDeletesTheKeyAndStops(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("reveal_wrong")
+	if err := r.run(5); !errors.Is(err, ErrRemoved) {
+		t.Fatalf("err = %v", err)
+	}
+	if r.agent.Store.HasKey() {
+		t.Fatal("key kept")
+	}
+	if _, err := r.agent.Store.Machine(); err == nil {
+		t.Fatal("machine (and its nonce) kept")
+	}
 }

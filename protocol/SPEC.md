@@ -24,18 +24,39 @@ Every connection is opened **by the machine**. A machine never listens on a publ
 
 - The machine makes its own **Ed25519** key pair on first start and keeps the private half on its disk, readable
   by the program's own user only. Wedge keeps only the public half.
-- **Match code.** People compare a short code on the screen with the one the machine prints, before they approve
-  it. It is made from the public key, so a different machine cannot show the same code:
+- **Match code.** The machine prints a short code; a workspace manager types it on the LigaX screen to approve
+  the machine (the screen never shows it), and Wedge and the signer each work it out again and compare. It is made
+  from the public key, so a different machine cannot show the same code. This program uses **match v3**:
 
-  `match_code = first 16 characters of base32(SHA-256("ligax-node match v2\n" ‖ salt ‖ public key))`, upper
-  case, RFC 4648 alphabet, shown as `ABCD-EFGH-JKLM-NPQR`. The 32 raw key bytes are hashed, not their base64 text.
-  `salt` is at least 16 random bytes Wedge makes **after** it has stored the key from the join request, so nobody
-  can search in advance for a key that shows a chosen code. Sixteen characters (80 bits): no key can be found for a
-  code fixed in advance. **Known limit:** a taken-over Wedge chooses the salt for the real machine and for a key of
-  its own, so it needs only a collision, about 2^40 SHA-256, and must find it inside the join answer's 30 seconds.
-  A commit step closes this (the machine sends `SHA-256(nonce)` in the join request and reveals `nonce` only after
-  the salt arrived; the code covers both). It lands before any customer machine joins with the signer on. Format 1
-  (`match v1`, eight characters) is gone with order format 1.
+  ```
+  match_commit = base64url-nopad(SHA-256("ligax-node match commit v3\n" ‖ nonce))
+  match_code   = first 16 characters of base32(SHA-256("ligax-node match v3\n" ‖ salt ‖ nonce ‖ public key))
+  ```
+
+  Upper case, RFC 4648 alphabet, shown as `ABCD-EFGH-JKLM-NPQR`. `nonce` is 32 random bytes the machine makes for
+  this join; `salt` is at least 16 random bytes Wedge makes **after** it has stored the key and the commit from the
+  join request; the 32 raw key bytes are hashed, not their base64 text. Sixteen characters (80 bits). The commit
+  fixes the nonce before the machine knows the salt, and Wedge chooses the salt before it knows the nonce, so
+  neither can steer the code: a taken-over Wedge cannot pick the salt for a key of its own to collide with the
+  real machine's code, which under v2 needed only about 2^40 hashes. Vector: `testdata/vectors/match-v3.json`
+  (Wedge's tests read the same file).
+
+  **Rules for the machine.** v3 is only safe if the machine keeps all four:
+  1. **No downgrade.** A program that sent `match_commit` always prints the v3 code and never a v2 one, whatever
+     the answer holds: it never reads the answer's `match_code`, and never retries a failed join without a commit.
+  2. **Fresh nonce.** A new nonce for every join attempt, never reused once revealed, including after
+     `already_joined` or with a new key.
+  3. **Order.** `match_nonce` is sent only in a token request after the join answer with the salt has arrived,
+     never in the join request.
+  4. **Wrong reveal.** On `422 match_reveal_wrong` the machine deletes its key and nonce and does not try again.
+
+  `WEDGE_MATCH_COMMIT_REQUIRED=true` makes an honest Wedge refuse a join without a commit (`400
+  version_too_old`). It is no defence against a taken-over Wedge, which can simply accept an old program's v2
+  join: that protection comes when 0.1.x leaves the signed release list's `supported`.
+
+  v2 (`"ligax-node match v2\n" ‖ salt ‖ public key`, no nonce) is what programs before match v3 join with; this
+  program shows it only for a machine that such a program joined, from its own saved state. Format 1 (`match v1`,
+  eight characters) is gone with order format 1.
 
 - **Join code.** Made by Wedge from at least 128 random bits, shown once, works once, lasts an hour, stored only
   as a hash. To the machine it is an opaque string of at most 128 characters. Wedge limits how often join and
@@ -47,16 +68,18 @@ Every connection is opened **by the machine**. A machine never listens on a publ
 `POST {wedge}/machines/agent/v1/join`
 
 ```json
-{"protocol": 1, "join_code": "…", "public_key": "<base64url, 32 bytes>", "version": "0.1.0",
+{"protocol": 1, "join_code": "…", "public_key": "<base64url, 32 bytes>", "version": "0.1.3",
  "name": "workstation-7", "system": {"os": "linux", "os_name": "Ubuntu 24.04", "arch": "arm64", "gpu": "…",
- "shared_memory": true, "is_laptop": false}}
+ "shared_memory": true, "is_laptop": false}, "match_commit": "<base64url, 32 bytes>"}
 ```
 
-`201` → `{"protocol": 1, "machine_id": "…", "match_salt": "<base64url>", "match_code": "ABCD-EFGH-JKLM-NPQR",
-"state": "waiting_approval", "order_key": "<base64url>", "poll_seconds": 10}`
+`201` → `{"protocol": 1, "machine_id": "…", "match_salt": "<base64url>", "state": "waiting_approval",
+"order_key": "<base64url>", "poll_seconds": 10}`. A join without `match_commit` (an older program) also gets
+`"match_code"`, Wedge's v2 copy.
 
-The machine works the match code out itself from `match_salt` and prints its own, never the one in the answer:
-a code copied from the answer would prove nothing.
+The machine works the match code out itself from `match_salt` and its own nonce and prints its own, never one from
+the answer: a code copied from the answer would prove nothing, and reading it would let Wedge choose v2 (rule 1
+above).
 
 `order_key` is the public half of the key only LigaX's signer holds. The program **comes with** this key (set in
 the build; the signed release list from M8) and checks that the answer names the same key. An answer with another
@@ -75,8 +98,13 @@ after `poll_seconds`, which it keeps from this answer.
 
 ```json
 {"protocol": 1, "machine_id": "…", "at": "2026-12-17T10:00:00Z", "nonce": "<base64url, 16 bytes>",
- "signature": "<base64url>"}
+ "signature": "<base64url>", "match_nonce": "<base64url, 32 bytes>"}
 ```
+
+`match_nonce` is the match v3 nonce, sent by a machine that committed at join, in every token request while it
+waits and not after a token is granted. Wedge checks the first one against the commit and ignores the rest. It is
+not covered by the signature: the commit already binds it. Before Wedge has it, no code exists, and an approval
+is refused `409 match_not_ready`.
 
 The signature is Ed25519 over the UTF-8 bytes of
 
@@ -104,6 +132,7 @@ Refusals:
 | Status | `code` | The machine |
 |---|---|---|
 | `403` | `waiting_approval` | asks again after `poll_seconds` |
+| `422` | `match_reveal_wrong` | the nonce does not open the commit; Wedge has removed the machine. Deletes its key and nonce and does not try again |
 | `403` | `removed` | stops asking and deletes its key. A rejected machine gets `removed` too; `rejected` is reserved and is treated the same |
 | `401` | `clock_skew` | takes Wedge's time from the answer's `Date` header and proves once more |
 | `401` | `bad_proof` | unreadable proof, wrong signature or a nonce already used: waits and tries again |
