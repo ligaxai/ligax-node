@@ -653,3 +653,44 @@ func TestALowMemoryVerdictIsTriedAgainAfterADay(t *testing.T) {
 		t.Fatal("a fresh low-memory verdict went stale")
 	}
 }
+
+// A program the list no longer allows (update_needed) fetches no base and runs no self-test: both run packs
+// or take work, which Standing gates like a run.
+func TestABarredProgramPreparesNothingAndTestsNothing(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Standing = func() string { return "update_needed" }
+	p := r.prepare(t, "t/barred", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), p); code != "update_needed" {
+		t.Fatalf("prepare while barred: %q", code)
+	}
+	r.m.Due(context.Background())
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a self-test ran while barred: %+v", s)
+	}
+}
+
+// A base held from before the bar, its test owed: Due tests nothing while barred, and tests it once allowed.
+func TestABarredProgramDoesNotTestABaseItHolds(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{NoTraining: true} } // held, not tested yet
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the base", func() bool { return string(r.m.Bases()) != "[]" })
+	r.m.Wait()
+	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{} }
+	var standing atomic.Value
+	standing.Store("update_needed")
+	r.m.Standing = func() string { return standing.Load().(string) }
+	r.m.Due(context.Background())
+	r.m.Wait()
+	if started, _ := r.l.counts(); started != 0 || selftestOf(t, r.m) != nil {
+		t.Fatalf("a self-test ran while barred: %d", started)
+	}
+	standing.Store("")
+	r.m.Due(context.Background())
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}

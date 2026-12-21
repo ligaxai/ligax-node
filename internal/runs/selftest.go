@@ -115,6 +115,11 @@ func (m *Manager) selftestPath() string { return filepath.Join(m.Dir, "runs", "s
 // the base has arrived, so a fetch that failed is simply sent again by Wedge.
 func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 	m.init()
+	if m.Standing != nil {
+		if s := m.Standing(); s != "" {
+			return s // a program the list no longer allows takes no work, a fetch included
+		}
+	}
 	if m.Launcher == nil || len(m.packs()) == 0 {
 		return CodeNoEngine
 	}
@@ -267,6 +272,9 @@ func (m *Manager) Due(ctx context.Context) {
 	m.init()
 	if m.Launcher == nil || len(m.testPacks()) == 0 && m.carriedRun() == nil || len(m.held()) == 0 {
 		return
+	}
+	if m.barred() {
+		return // a self-test runs packs: not while the list allows this program no work
 	}
 	if m.Paused != nil && m.Paused() || m.onBattery() {
 		return

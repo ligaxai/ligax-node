@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -811,4 +812,105 @@ func TestStoppingServingWhileTheServerStartsIsNotAFailedLoadAndStartsNothingAgai
 	if b, err := os.ReadFile(r.m.setPath()); err != nil || json.Unmarshal(b, &set) != nil || len(set.Adapters) != 1 {
 		t.Fatalf("the load was rolled back as if it failed: %s %v", b, err)
 	}
+}
+
+// A pack the signed list no longer names is not kept running: the list is the only remote fix for a pack,
+// so a server started with the old one restarts with the list's.
+func TestAServerRestartsWithThePackTheListNamesNow(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	if got := r.m.ServeInUse(); len(got) != 1 || got[0] != vllmPack {
+		t.Fatalf("in use: %v", got)
+	}
+	fixed := vllmPack + "-fixed"
+	r.m.SetRelease(map[string]string{"serve-vllm": fixed}, bucket)
+	r.m.ServePolicy()
+	until(t, r.m, "the server on the list's pack", func() bool {
+		got := r.m.ServeInUse()
+		return len(got) == 1 && got[0] == fixed
+	})
+	r.running(t, "m-1")
+	// Once on the list's pack, the next heartbeats restart nothing.
+	n := r.l.starts()
+	for i := 0; i < 5; i++ {
+		r.m.ServePolicy()
+	}
+	time.Sleep(300 * time.Millisecond)
+	if r.l.starts() != n {
+		t.Fatalf("restarted again on the same pack: %d starts, want %d", r.l.starts(), n)
+	}
+}
+
+// pruningServe is the serve launcher with a Prune, so Manager.Prune takes its locks as on a real machine.
+type pruningServe struct{ *serveLauncherFake }
+
+func (pruningServe) Prune(context.Context, map[string]bool) []string { return nil }
+
+// The heartbeat's policy and a list's prune run at once on a real machine, each taking the serve lock and the
+// release lock: neither may hold one while it waits for the other, or both hang and the machine goes silent.
+func TestThePolicyAndAPruneNeverWaitOnEachOther(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Launcher = pruningServe{r.l}
+	r.m.Standing = func() string { return "" }
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stop := time.Now().Add(time.Second)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(stop) {
+				r.m.ServePolicy()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(stop) {
+				r.m.Prune(context.Background(), nil)
+			}
+		}()
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the policy and a prune hung on each other's locks")
+	}
+}
+
+// A list that no longer lets this program take work (update_needed, expired) stops the server and refuses
+// chats; allowed again, it starts by itself.
+func TestAProgramTheListNoLongerAllowsServesNothing(t *testing.T) {
+	r := newServeRig(t)
+	var standing atomic.Value
+	standing.Store("")
+	r.m.Standing = func() string { return standing.Load().(string) }
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	standing.Store("update_needed")
+	r.m.ServePolicy()
+	until(t, r.m, "the server stopped", func() bool { return len(r.m.ServeInUse()) == 0 })
+	// Refused at once, not after ChatWait (10 minutes on a machine).
+	at := time.Now()
+	if _, _, err := r.chat(context.Background(), "m-1"); refusal(err) != "not_serving" || time.Since(at) > time.Second {
+		t.Fatalf("a chat while barred: %v after %s", err, time.Since(at))
+	}
+	if code := r.m.ModelAction("model.start", r.base.RepoID); code != "update_needed" {
+		t.Fatalf("model.start while barred: %q", code)
+	}
+	// A crash's restart that wakes while barred starts nothing, and leaves the restart to the policy.
+	s := r.m.sv()
+	s.mu.Lock()
+	s.crashes = 1
+	s.mu.Unlock()
+	s.opMu.Lock()
+	r.m.reconcile()
+	s.opMu.Unlock()
+	standing.Store("")
+	r.m.ServePolicy()
+	r.running(t, "m-1")
 }

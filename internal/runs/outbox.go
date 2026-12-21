@@ -94,7 +94,7 @@ func (o *outbox) holds(job string, attempt int) bool {
 	return false
 }
 
-// drop removes every report of one run attempt (it moved to another machine).
+// drop removes every report of one run attempt (it is no longer on this machine).
 func (o *outbox) drop(job string, attempt int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

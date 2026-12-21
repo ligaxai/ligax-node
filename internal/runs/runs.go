@@ -396,7 +396,7 @@ func (m *Manager) taken(r protocol.Report) {
 
 // superseded: the run is on another machine now. Stop it and delete its files; its reports are dropped.
 func (m *Manager) superseded(job string, attempt int) {
-	m.Log.Info("run moved to another machine; stopped and deleted here", "job_id", job, "attempt", attempt)
+	m.Log.Info("run no longer on this machine (finished, or moved); stopped and deleted here", "job_id", job, "attempt", attempt)
 	m.mu.Lock()
 	cur := m.cur
 	m.mu.Unlock()

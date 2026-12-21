@@ -487,6 +487,10 @@ func (m *Manager) drop(name string) bool {
 // stopped, changes nothing.
 func (m *Manager) ModelAction(action, name string) string {
 	s := m.sv()
+	standing := ""
+	if action != "model.stop" && m.Standing != nil {
+		standing = m.Standing() // before s.mu: see apply
+	}
 	s.mu.Lock()
 	if s.set == nil || s.set.Base.RepoID != name {
 		s.mu.Unlock()
@@ -496,6 +500,10 @@ func (m *Manager) ModelAction(action, name string) string {
 		if l := m.limits(); l != nil && l.NoChat {
 			s.mu.Unlock()
 			return CodeNoChat
+		}
+		if standing != "" {
+			s.mu.Unlock()
+			return standing // a start the list does not allow is refused, not taken and left undone
 		}
 	}
 	stopped := action == "model.stop"
@@ -570,11 +578,21 @@ func (m *Manager) reconcile() {
 func (m *Manager) apply() bool {
 	m.stopCurrent()
 	s := m.sv()
+	// Asked before s.mu: Standing takes the holder's lock, which a list being taken holds while it takes
+	// rmu, and Prune holds rmu while it takes s.mu. Nothing reads another lock while s.mu is held.
+	barred := m.barred()
 	s.mu.Lock()
 	set := s.set
 	run := set != nil && !set.Stopped && len(set.Adapters) > 0 && !s.closed
+	withheld := barred
 	if l := m.limits(); l != nil && l.NoChat {
+		withheld = true
+	}
+	if withheld {
+		// Started again by ServePolicy once the policy and the list allow it; a crash count left from
+		// before would keep it from ever doing so (it waits for crashes == 0, which only a start resets).
 		run = false
+		s.crashes = 0
 	}
 	if !run {
 		s.notify()
@@ -811,21 +829,36 @@ func (m *Manager) filesHeld(dir string, files []protocol.File) bool {
 	return len(files) > 0
 }
 
-// ServePolicy follows the machine's policy file, read each heartbeat: no chat stops the server; chat allowed
-// again starts it, when it should run and nothing else is starting it.
+// ServePolicy follows the machine's policy file and its release list, read each heartbeat. No chat, or a
+// list that no longer lets this program take work (update_needed, an expired list: Standing), stops the
+// server; allowed again, it starts, when it should run and nothing else is starting it. A server whose pack
+// the list no longer names (pulled, or replaced by a fixed one) is restarted with the list's: the signed list
+// is the only remote fix for a pack, so it must take effect on what already runs, not only on what starts.
 func (m *Manager) ServePolicy() {
 	s := m.sv()
 	noChat := false
 	if l := m.limits(); l != nil {
 		noChat = l.NoChat
 	}
+	barred := m.barred()
 	s.mu.Lock()
-	stop := noChat && s.cur != nil
-	start := !noChat && s.cur == nil && s.ctx != nil && s.crashes == 0 &&
+	stop := (noChat || barred) && s.cur != nil
+	start := !noChat && !barred && s.cur == nil && s.ctx != nil && s.crashes == 0 &&
 		s.set != nil && !s.set.Stopped && len(s.set.Adapters) > 0
+	// What the pack is compared with is copied here and compared after the unlock: m.pack takes rmu, and
+	// Prune holds rmu while it takes s.mu (ServeInUse). Both locks at once, in this order, would hang both.
+	engine, ref := "", ""
+	running := !stop && s.cur != nil && !s.draining && s.set != nil
+	if running {
+		engine, ref = s.set.Engine, s.cur.ref
+	}
 	s.mu.Unlock()
-	if !stop && !start {
+	swap := running && m.pack(engine) != ref
+	if !stop && !start && !swap {
 		return
+	}
+	if swap {
+		m.Log.Warn("model server restarting: the release list names another pack", "engine", engine)
 	}
 	go func() {
 		if !s.opMu.TryLock() {
@@ -834,6 +867,11 @@ func (m *Manager) ServePolicy() {
 		defer s.opMu.Unlock()
 		m.reconcile()
 	}()
+}
+
+// barred says the release list no longer lets this program take work (Standing): no server runs then.
+func (m *Manager) barred() bool {
+	return m.Standing != nil && m.Standing() != ""
 }
 
 // ServeInUse is the pack the model server runs: Prune keeps it.
@@ -940,8 +978,12 @@ func (m *Manager) Chat(ctx context.Context, body json.RawMessage, send func(data
 	keep := time.NewTicker(WaitEvery)
 	defer keep.Stop()
 	var ms *modelServer
-	s.mu.Lock()
 	for {
+		// Asked before s.mu, each time round: see apply.
+		if m.barred() {
+			return &Refused{Code: "not_serving"} // a pulled program answers nothing (Standing)
+		}
+		s.mu.Lock()
 		if l := m.limits(); l != nil && l.NoChat {
 			s.mu.Unlock()
 			return &Refused{Code: CodeNoChat}
@@ -975,7 +1017,6 @@ func (m *Manager) Chat(ctx context.Context, body json.RawMessage, send func(data
 		case <-wait.C:
 			return &Refused{Code: "not_serving"}
 		}
-		s.mu.Lock()
 	}
 	s.inflight++
 	s.mu.Unlock()
