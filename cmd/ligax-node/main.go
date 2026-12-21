@@ -201,6 +201,9 @@ func join(args []string) error {
 	// The service is checked before LigaX is asked: a machine whose program could not be kept safely
 	// is refused here, never after a person approved it.
 	svc, svcErr := service.Default(store.Dir)
+	if !*noService && svcErr != nil && !errors.Is(svcErr, service.ErrUnsupported) {
+		return svcErr // known now: never join a machine nothing could start
+	}
 	if !*noService && svcErr == nil {
 		if err := svc.Preflight(); err != nil {
 			return err
