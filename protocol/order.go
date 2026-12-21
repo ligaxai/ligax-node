@@ -125,13 +125,32 @@ type Prepare struct {
 	Base BaseFiles `json:"base"`
 }
 
+// AdapterLoad puts a trained adapter on the machine's model server for its base (M5c). Every file is named with
+// its hash, as a base's are (M5-D1): the machine fetches each, checks it, and keeps only what matches. Name is
+// what a chat asks for (`model`), and the folder the files are kept in, so it is a plain name, never a path.
 type AdapterLoad struct {
 	Name   string `json:"name"`
 	Base   Base   `json:"base"`
 	Format string `json:"format"`
-	Link   string `json:"link"`
-	SHA256 string `json:"sha256"`
+	Files  []File `json:"files"`
 }
+
+// Adapter formats (engine/SPEC.md "Adapter formats") and the files each one is: exactly these, no more.
+const (
+	FormatPEFT = "peft-safetensors"
+	FormatMLX  = "mlx-lora"
+	FormatGGUF = "gguf-lora"
+)
+
+// AdapterFiles is the file set of each format. gguf-lora is one file whose name ends in .gguf; "" stands for it.
+var AdapterFiles = map[string][]string{
+	FormatPEFT: {"adapter_config.json", "adapter_model.safetensors"},
+	FormatMLX:  {"adapter_config.json", "adapters.safetensors"},
+	FormatGGUF: {""},
+}
+
+// AdapterName is the rule for an adapter's name: a chat's `model`, and a folder name on the machine.
+var AdapterName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 type Update struct {
 	Version string `json:"version"`
@@ -365,9 +384,32 @@ func checkValues(args any, storage Storage) error {
 	case *ModelName:
 		errs = append(errs, nonEmpty("name", a.Name))
 	case *AdapterLoad:
-		errs = append(errs, nonEmpty("name", a.Name), nonEmpty("format", a.Format),
-			nonEmpty("base.repo_id", a.Base.RepoID), nonEmpty("base.revision", a.Base.Revision),
-			link("link", a.Link), sum("sha256", a.SHA256))
+		errs = append(errs, nonEmpty("base.repo_id", a.Base.RepoID), nonEmpty("base.revision", a.Base.Revision))
+		if !AdapterName.MatchString(a.Name) {
+			errs = append(errs, refuse("bad_order", "name %q is not a plain name", a.Name))
+		}
+		want, known := AdapterFiles[a.Format]
+		if !known {
+			errs = append(errs, refuse("bad_order", "format %q is not an adapter format", a.Format))
+		} else if len(a.Files) != len(want) {
+			errs = append(errs, refuse("bad_order", "a %s adapter is %d files", a.Format, len(want)))
+		} else {
+			have := map[string]bool{}
+			for _, f := range a.Files {
+				have[f.Name] = true
+				errs = append(errs, link("files.link", f.Link), sum("files.sha256", f.SHA256))
+			}
+			for _, n := range want {
+				if n == "" { // gguf-lora: one plain file name ending in .gguf
+					f := a.Files[0].Name
+					if !fileName.MatchString(f) || !strings.HasSuffix(f, ".gguf") {
+						errs = append(errs, refuse("bad_order", "a gguf-lora adapter is one .gguf file"))
+					}
+				} else if !have[n] {
+					errs = append(errs, refuse("bad_order", "a %s adapter needs %s", a.Format, n))
+				}
+			}
+		}
 	case *Update:
 		errs = append(errs, nonEmpty("version", a.Version), link("link", a.Link), sum("sha256", a.SHA256))
 	}

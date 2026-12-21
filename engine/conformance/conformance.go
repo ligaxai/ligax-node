@@ -48,6 +48,9 @@ type Options struct {
 	StopWithin time.Duration
 	// Port is where a server pack is asked to listen. Default: a free one.
 	Port int
+	// Socket, when set, is the Unix socket a server pack answers on instead of a port: how a container pack
+	// with no network serves on Linux (serve-vllm).
+	Socket string
 	// MemoryCap is memory_cap_bytes in every request. Default 8 GiB.
 	MemoryCap int64
 	// AllowSelftestFailure passes an honest failed self-test (a machine with no GPU). Off by
@@ -275,8 +278,12 @@ func (c *checker) describe(ctx context.Context) (engine.Describe, bool) {
 }
 
 func (c *checker) selftest(ctx context.Context, d engine.Describe) {
-	f, err := c.run(ctx, "selftest", map[string]any{"v": 1, "bases": []Base{c.o.Base}, "agent_message_tokens": 3000,
-		"memory_cap_bytes": c.o.MemoryCap}, nil)
+	req := map[string]any{"v": 1, "bases": []Base{c.o.Base}, "agent_message_tokens": 3000,
+		"memory_cap_bytes": c.o.MemoryCap}
+	if c.o.Socket != "" && d.Kind == engine.KindServe {
+		req["socket"] = c.o.Socket // where it answers while it measures
+	}
+	f, err := c.run(ctx, "selftest", req, nil)
 	if err != nil {
 		c.fail("selftest", "could not start: %v", err)
 		return
@@ -521,8 +528,13 @@ func (c *checker) serve(ctx context.Context) {
 	var chatErr error
 	done := make(chan finished, 1)
 	go func() {
-		f, err := c.run(ctx, "serve", map[string]any{"v": 1, "base": c.o.Base, "adapters": []any{}, "port": c.o.Port,
-			"memory_cap_bytes": c.o.MemoryCap},
+		req := map[string]any{"v": 1, "base": c.o.Base, "adapters": []any{}, "port": c.o.Port,
+			"memory_cap_bytes": c.o.MemoryCap}
+		if c.o.Socket != "" {
+			delete(req, "port")
+			req["socket"] = c.o.Socket
+		}
+		f, err := c.run(ctx, "serve", req,
 			func(r *engine.Run, e engine.Event) {
 				if e.T != engine.EvReady {
 					return
@@ -560,12 +572,25 @@ func (c *checker) serve(ctx context.Context) {
 }
 
 func (c *checker) chat(ctx context.Context, port int) error {
+	// With a tool, as agents chat: a server that cannot read tool calls refuses such a chat (vLLM: 400).
 	body, _ := json.Marshal(map[string]any{"model": c.o.Base.RepoID, "stream": true, "max_tokens": 8,
-		"messages": []map[string]string{{"role": "user", "content": "Say hi. " + c.canary}}})
+		"messages": []map[string]string{{"role": "user", "content": "Say hi. " + c.canary}},
+		"tools": []any{map[string]any{"type": "function", "function": map[string]any{
+			"name": "lookup", "description": "Looks a word up.",
+			"parameters": map[string]any{"type": "object", "properties": map[string]any{"word": map[string]string{"type": "string"}}},
+		}}}})
 	u := url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port), Path: "/v1/chat/completions"}
+	client := http.DefaultClient
+	if c.o.Socket != "" {
+		u.Host = "model"
+		client = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", c.o.Socket)
+		}}}
+	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	res, err := http.DefaultClient.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return err
 	}

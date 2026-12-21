@@ -74,6 +74,9 @@ type Manager struct {
 	// OnMains says whether the machine runs on mains power (host.OnMains): nil when it cannot tell, which
 	// counts as mains (a desktop). Nil func: never checked.
 	OnMains func() *bool
+	// SocketDir, when set, is where the model server's socket folder goes instead of the state folder (tests:
+	// a Unix socket's path is limited to about 100 bytes).
+	SocketDir string
 	// PowerEvery overrides powerEvery (tests only).
 	PowerEvery time.Duration
 	// Version is the program's own version: a self-test proved with another one is not sent (selftest.go).
@@ -105,6 +108,8 @@ type Manager struct {
 	hw       string
 	hwAt     time.Time
 	box      *outbox
+	srv      *serving // the model server (serve.go)
+	smOnce   sync.Once
 	wake     chan struct{}
 	onceOK   sync.Once
 }
@@ -427,15 +432,17 @@ func (m *Manager) Forget() {
 		stop()
 	}
 	m.wg.Wait()
+	m.StopServing() // its files are open while it runs
 	ForgetFiles(m.Dir, false)
 }
 
-// ForgetFiles deletes the runs, the bases and the unpacked packs. The release archives the installer put in
+// ForgetFiles deletes the runs, the bases, the models and the unpacked packs. The release archives the installer put in
 // packs/ stay, since the program cannot fetch them again, unless archives too (uninstall, which must leave
 // the folder empty). An unpacked pack is read-only, so it is made writable first.
 func ForgetFiles(stateDir string, archives bool) {
 	_ = os.RemoveAll(filepath.Join(stateDir, "runs"))
 	_ = os.RemoveAll(filepath.Join(stateDir, "bases"))
+	_ = os.RemoveAll(filepath.Join(stateDir, "models")) // adapters loaded for chat, and what was served
 	n := &Native{Dir: filepath.Join(stateDir, "packs")}
 	if archives {
 		n.removeTree(n.Dir)

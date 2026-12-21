@@ -7,7 +7,7 @@ are Python, `serve-llamacpp` wraps a native server), and a pack that misbehaves 
 | Pack | Kind | Systems | Owner |
 |---|---|---|---|
 | `train-torch` | train | Linux, Windows (NVIDIA) | lane 1 |
-| `serve-vllm` | serve | LigaX's own boxes | lane 1 |
+| `serve-vllm` | serve | Linux with NVIDIA (LigaX's own boxes first) | lane 1 |
 | `train-mlx` | train | macOS (Apple silicon) | lane 2 |
 | `serve-llamacpp` | serve | Linux, Windows, macOS | lane 2 |
 
@@ -159,9 +159,16 @@ Events:
  "dir":"/…"}],"port":9412,"memory_cap_bytes":…}
 ```
 
-`port` is free when it is sent (on a Mac and on Windows, already open: `LIGAX_LISTEN_FD` above). The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running. It serves the OpenAI chat route
+`port` is free when it is sent (on a Mac and on Windows, already open: `LIGAX_LISTEN_FD` above). The pack prints `{"v":1,"t":"ready","port":9412}` once, when it answers, then keeps running.
+On Linux a server is a container with no network, so the program sends `"socket": "/…/chat.sock"` instead of
+`port`: a path in a folder mounted for the pack, read-write, the only one it can write. The pack answers there and
+binds no port, and prints `{"v":1,"t":"ready","socket":"/…/chat.sock"}`. A server's `selftest` gets the same
+`socket` and measures through it. Each adapter's `dir` is mounted read-only; the pack serves those adapters and
+no others, each as `model` = its `name`, and the base as its `repo_id`. It serves the OpenAI chat route
 `POST /v1/chat/completions` (streaming, tool calls) on `127.0.0.1:<port>` and nothing the program does not need: no
-route that loads an adapter from a path a caller names. On stop it lets running answers finish, up to the 30 s.
+route that loads an adapter from a path a caller names. A chat that carries `tools` is answered, never refused: agents
+chat with tools, and the conformance suite's chat carries one. A base whose tool calls the pack cannot read is
+refused at start (`bad_request`), not served half-working. On stop it lets running answers finish, up to the 30 s.
 
 ## Adapter formats
 

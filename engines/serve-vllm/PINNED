@@ -1,0 +1,19 @@
+serve-vllm 0.1.0 — what it is built from, checked 2026-12-21.
+
+vLLM  0.35.0  vllm/vllm-openai@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+              (index; linux/amd64 sha256:2bc6605febd23ee04e059289f098f85346c403fb43c674df16279ed1aeb7d9ff,
+              linux/arm64 sha256:4f8ede6850009b356bbc25ef0844dbde8fe2583d2b754968ce9776eb4b16e55b)
+              minimum 0.35.0 (R5.4), from vLLM's own advisories (github.com/vllm-project/vllm/security/advisories,
+              read 2026-12-21). Those published 2026-12-08 and 2026-12-11 are fixed only in 0.35.0: most are a
+              request that stops or exhausts the server (unbounded stop strings and stop_token_ids, padding in
+              chat_template_kwargs, a /v1/responses item that blocks the event loop), and one is a cross-user
+              data leak. Earlier floors it covers: 0.32.0 (high: a forged multimodal shared-memory handle reaching
+              pickle.loads; EPS input reaching Ghostscript) and 0.31.0 (high: a request-controlled code_revision
+              running remote code).
+
+Everything else comes from that image. The pack adds only its own standard-library Python (serve_vllm/).
+vLLM runs offline (HF_HUB_OFFLINE), with no remote code, no runtime LoRA routes
+(VLLM_ALLOW_RUNTIME_LORA_UPDATING=False) and no request logging.
+
+Re-check the advisories whenever the version moves (R5.4), and pin the new index by digest:
+  docker buildx imagetools inspect vllm/vllm-openai:<version>

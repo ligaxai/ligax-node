@@ -170,6 +170,7 @@ type UploadAnswer struct {
 const (
 	ReportDone           = "done"
 	ReportRefused        = "refused"
+	ReportDeleted        = "deleted" // adapter.delete: its files are gone
 	CodeNotInThisVersion = "not_in_this_version"
 )
 

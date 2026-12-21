@@ -194,10 +194,11 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		limits = &protocol.Limits{NoTraining: true, NoChat: true}
 	}
 	readings, _ := json.Marshal(r)
-	bases, selfTest := json.RawMessage("[]"), json.RawMessage("null")
+	bases, selfTest, models := json.RawMessage("[]"), json.RawMessage("null"), json.RawMessage("[]")
 	if a.Runs != nil {
-		a.Runs.Due(ctx) // owed after joining, an update, a new base or a recheck; returns at once
-		bases, selfTest = a.Runs.Bases(), a.Runs.SelfTestReport()
+		a.Runs.Due(ctx)      // owed after joining, an update, a new base or a recheck; returns at once
+		a.Runs.ServePolicy() // the policy file now says no chat, or allows it again
+		bases, selfTest, models = a.Runs.Bases(), a.Runs.SelfTestReport(), a.Runs.Models()
 	}
 	var serial *int64
 	problem := ""
@@ -206,7 +207,7 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 	}
 	return protocol.Heartbeat{
 		Readings:       readings,
-		Models:         json.RawMessage("[]"),
+		Models:         models,
 		Bases:          bases,
 		SelfTest:       selfTest,
 		Running:        a.running(),
@@ -315,6 +316,12 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			continue
 		}
 		if _, done := log.Seen[o.ID]; done {
+			if o.Action == "adapter.delete" && a.Runs != nil {
+				// Its report is `deleted`, sent once the files are gone; a crash part way left them. Deleting
+				// again is safe, and reports `deleted` again.
+				a.Runs.Delete(o.ID, o.Args.(*protocol.ModelName).Name)
+				continue
+			}
 			a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportDone})
 			continue
 		}
@@ -328,7 +335,8 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		}
 		switch o.Action {
 		case "recheck", "remove":
-		case "train.start", "train.stop", "prepare":
+		case "train.start", "train.stop", "prepare", "adapter.load", "adapter.unload", "adapter.delete",
+			"model.start", "model.stop", "model.restart":
 			if a.Runs != nil {
 				break
 			}
@@ -340,13 +348,18 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			})
 			continue
 		}
-		if o.Action == "train.start" {
-			// Checked before the order is logged as carried out: a refusal is logged as one, so an order
-			// sent again (its refusal was not heard) is refused again, never answered "done".
-			if code := a.Runs.Refusal(*o.Args.(*protocol.TrainStart)); code != "" {
-				a.refuse(ctx, token, &log, o, code)
-				continue
-			}
+		// Checked before the order is logged as carried out: a refusal is logged as one, so an order sent
+		// again (its refusal was not heard) is refused again, never answered "done".
+		code := ""
+		switch o.Action {
+		case "train.start":
+			code = a.Runs.Refusal(*o.Args.(*protocol.TrainStart))
+		case "adapter.load":
+			code = a.Runs.LoadRefusal(*o.Args.(*protocol.AdapterLoad))
+		}
+		if code != "" {
+			a.refuse(ctx, token, &log, o, code)
+			continue
 		}
 		log.LastSeq, log.Seen[o.ID] = o.Seq, o.ExpiresAt
 		if err := a.Store.SaveOrders(log); err != nil {
@@ -377,6 +390,21 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		case "recheck":
 			if a.Runs != nil {
 				a.Runs.Recheck(ctx)
+			}
+		case "adapter.load":
+			// Done once taken, as prepare: the heartbeat's models[] says when the server holds it.
+			a.Runs.Load(*o.Args.(*protocol.AdapterLoad))
+		case "adapter.unload":
+			a.Runs.Unload(o.Args.(*protocol.ModelName).Name)
+		case "adapter.delete":
+			// Reported `deleted` by the manager once the files are gone (R5.6), not `done` now.
+			a.Runs.Delete(o.ID, o.Args.(*protocol.ModelName).Name)
+			continue
+		case "model.start", "model.stop", "model.restart":
+			if code := a.Runs.ModelAction(o.Action, o.Args.(*protocol.ModelName).Name); code != "" {
+				delete(log.Seen, o.ID)
+				a.refuse(ctx, token, &log, o, code)
+				continue
 			}
 		}
 		a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportDone})

@@ -538,3 +538,62 @@ func TestOrdersAreCheckedAgainstTheStorageListAsItIsNow(t *testing.T) {
 		t.Fatalf("reports = %+v, log = %s", reps, r.log.String())
 	}
 }
+
+func TestServingOrdersGoToTheRunsAndADeleteIsReportedDeletedEvenSentAgain(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.agent.Machine.Storage = protocol.Storage{{Host: "storage.googleapis.com", Name: "ligax-runs"}}
+	r.agent.Runs = &runs.Manager{Dir: r.agent.Store.Dir, Log: r.agent.Log, Storage: r.agent.Machine.Storage,
+		Wedge: r.agent.Client, Token: func(context.Context) (string, error) { return "t", nil }}
+	link := func(n string) string { return "https://storage.googleapis.com/ligax-runs/" + n }
+	sum := strings.Repeat("1", 64)
+	load := `{"name":"m-1","base":{"repo_id":"o/m","revision":"r"},"format":"peft-safetensors","files":[` +
+		`{"name":"adapter_config.json","link":"` + link("c") + `","sha256":"` + sum + `"},` +
+		`{"name":"adapter_model.safetensors","link":"` + link("w") + `","sha256":"` + sum + `"}]}`
+	r.wedge.orders = []protocol.Signed{
+		r.order("o-1", 1, "adapter.load", load), // no serving pack on this machine
+		r.order("o-2", 2, "model.stop", `{"name":"o/m"}`),
+		r.order("o-3", 3, "adapter.delete", `{"name":"m-1"}`),
+	}
+	r.run(1)
+	deleted := func(n int) bool {
+		for _, rep := range r.reports() {
+			if rep == "o-3:deleted:" {
+				n--
+			}
+		}
+		return n <= 0
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !deleted(1) && time.Now().Before(deadline) {
+		r.agent.Runs.Send(timeoutCtx(200 * time.Millisecond))
+	}
+	got := r.reports()
+	if len(got) < 3 || got[0] != "o-1:refused:"+runs.CodeNoEngine || got[1] != "o-2:refused:"+runs.CodeNoSuchModel {
+		t.Fatalf("reports = %v", got)
+	}
+	if !deleted(1) {
+		t.Fatalf("no deleted report: %v", got)
+	}
+	// Sent again (the report was not heard): deleted again, never "done".
+	r.wedge.orders = []protocol.Signed{r.order("o-3", 3, "adapter.delete", `{"name":"m-1"}`)}
+	r.run(1)
+	deadline = time.Now().Add(10 * time.Second)
+	for !deleted(2) && time.Now().Before(deadline) {
+		r.agent.Runs.Send(timeoutCtx(200 * time.Millisecond))
+	}
+	if !deleted(2) {
+		t.Fatalf("sent again: %v", r.reports())
+	}
+	for _, rep := range r.reports() {
+		if rep == "o-3:done:" {
+			t.Fatalf("a delete answered done: %v", r.reports())
+		}
+	}
+}
+
+func timeoutCtx(d time.Duration) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	_ = cancel // ends with its timeout
+	return ctx
+}

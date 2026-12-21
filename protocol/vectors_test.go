@@ -120,7 +120,16 @@ func buildOrders() orderVectors {
 	sameSeq := c("seq already carried out", sign(order("recheck", `{}`)), "old_seq", "")
 	sameSeq.LastSeq = 7
 	adapter := func(link, hash string) string {
-		return `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r"},"format":"peft-safetensors","link":"` + link + `","sha256":"` + hash + `"}`
+		return `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r"},"format":"peft-safetensors","files":[` +
+			`{"name":"adapter_config.json","link":"` + link + `/adapter_config.json","sha256":"` + hash + `"},` +
+			`{"name":"adapter_model.safetensors","link":"` + link + `/adapter_model.safetensors","sha256":"` + hash + `"}]}`
+	}
+	files := func(fmt string, names ...string) string {
+		var fs []string
+		for _, n := range names {
+			fs = append(fs, `{"name":"`+n+`","link":"`+st+`adapters/a/`+n+`","sha256":"`+sha+`"}`)
+		}
+		return `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r"},"format":"` + fmt + `","files":[` + strings.Join(fs, ",") + `]}`
 	}
 	return orderVectors{
 		OrderKey: B64.EncodeToString(wedge.Public().(ed25519.PublicKey)),
@@ -145,12 +154,20 @@ func buildOrders() orderVectors {
 			c("seq lower than carried out", sign(orderSeq(3, "recheck", `{}`)), "old_seq", ""),
 			c("unknown field in the order", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{},"run_as":"root"}`), "bad_order", ""),
 			c("unknown field inside args", sign(order("model.stop", `{"name":"x","shell":"rm"}`)), "bad_order", ""),
-			c("unknown field nested in args", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r","x":1},"format":"peft-safetensors","link":"`+st+`adapters/a","sha256":"`+sha+`"}`)), "bad_order", ""),
+			c("unknown field nested in args", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r","x":1},"format":"gguf-lora","files":[{"name":"a.gguf","link":"`+st+`adapters/a","sha256":"`+sha+`"}]}`)), "bad_order", ""),
 			c("unknown field in a base file", sign(order("prepare", `{"base":`+base(`{"name":"model.safetensors","link":"`+st+`b/m","sha256":"`+sha+`","run":"x"}`)+`}`)), "bad_order", ""),
 			c("base file field missing", sign(order("prepare", `{"base":`+base(`{"name":"model.safetensors","link":"`+st+`b/m"}`)+`}`)), "bad_order", ""),
 			c("a key in other letters (base file)", sign(order("prepare", `{"base":`+base(`{"name":"model.safetensors","Name":"x.bin","link":"`+st+`b/m","sha256":"`+sha+`"}`)+`}`)), "bad_order", ""),
-			c("nested field missing", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B"},"format":"peft-safetensors","link":"`+st+`adapters/a","sha256":"`+sha+`"}`)), "bad_order", ""),
+			c("nested field missing", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B"},"format":"gguf-lora","files":[{"name":"a.gguf","link":"`+st+`adapters/a","sha256":"`+sha+`"}]}`)), "bad_order", ""),
 			c("adapter.load without a hash", sign(order("adapter.load", adapter(st+"adapters/a", ""))), "bad_order", ""),
+			c("adapter.load gguf-lora", sign(order("adapter.load", files("gguf-lora", "a.gguf"))), "ok", "adapter.load"),
+			c("adapter.load mlx-lora", sign(order("adapter.load", files("mlx-lora", "adapters.safetensors", "adapter_config.json"))), "ok", "adapter.load"),
+			c("adapter.load missing a file", sign(order("adapter.load", files("peft-safetensors", "adapter_config.json"))), "bad_order", ""),
+			c("adapter.load with a file not its format's", sign(order("adapter.load", files("peft-safetensors", "adapter_config.json", "adapters.safetensors"))), "bad_order", ""),
+			c("adapter.load with an extra file", sign(order("adapter.load", files("peft-safetensors", "adapter_config.json", "adapter_model.safetensors", "x.py"))), "bad_order", ""),
+			c("adapter.load gguf-lora not a .gguf", sign(order("adapter.load", files("gguf-lora", "a.bin"))), "bad_order", ""),
+			c("adapter.load unknown format", sign(order("adapter.load", files("pickle", "a.bin"))), "bad_order", ""),
+			c("adapter.load name is a path", sign(order("adapter.load", strings.Replace(files("gguf-lora", "a.gguf"), `"name":"a",`, `"name":"../a",`, 1))), "bad_order", ""),
 			c("dataset without a hash", sign(order("train.start", train(goodBase, `{"dataset":{"link":"`+st+`runs/j-1/train.jsonl","sha256":""},"held_out":null}`))), "bad_order", ""),
 			c("pickled weights in a base", sign(order("prepare", `{"base":`+base(file("pytorch_model.bin"), file("config.json"))+`}`)), "bad_order", ""),
 			c("a base with no safetensors", sign(order("prepare", `{"base":`+base(file("config.json"))+`}`)), "bad_order", ""),
@@ -160,7 +177,7 @@ func buildOrders() orderVectors {
 			c("a key in other letters (top)", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck","Action":"remove",`+issued+`,"args":{}}`), "bad_order", ""),
 			c("a key in other letters (machine)", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"m-other","MACHINE_ID":"`+machine+`","action":"recheck",`+issued+`,"args":{}}`), "bad_order", ""),
 			c("a key in other letters (args)", sign(order("train.stop", `{"job_id":"j-1","attempt":2,"Attempt":3}`)), "bad_order", ""),
-			c("a key in other letters (nested)", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r","Revision":"x"},"format":"peft-safetensors","link":"`+st+`adapters/a","sha256":"`+sha+`"}`)), "bad_order", ""),
+			c("a key in other letters (nested)", sign(order("adapter.load", `{"name":"a","base":{"repo_id":"Qwen/Qwen3-4B","revision":"r","Revision":"x"},"format":"gguf-lora","files":[{"name":"a.gguf","link":"`+st+`adapters/a","sha256":"`+sha+`"}]}`)), "bad_order", ""),
 			c("time not in UTC", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T19:00:00+09:00","expires_at":"2026-12-17T19:05:00+09:00","args":{}}`), "bad_order", ""),
 			c("offset written +00:00, not Z", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T10:00:00+00:00","expires_at":"2026-12-17T10:05:00Z","args":{}}`), "bad_order", ""),
 			c("issued in the future", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck","issued_at":"2030-01-01T00:00:00Z","expires_at":"2030-01-01T00:05:00Z","args":{}}`), "not_yet", ""),

@@ -293,6 +293,9 @@ func (r *Run) Broke() []string {
 	return append([]string(nil), r.broke...)
 }
 
+// Done is closed once the run has ended and its final event is set.
+func (r *Run) Done() <-chan struct{} { return r.done }
+
 // Log is the end of what the pack wrote to standard error.
 func (r *Run) Log() string { return r.log.String() }
 

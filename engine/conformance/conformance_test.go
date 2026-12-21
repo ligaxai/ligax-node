@@ -139,6 +139,7 @@ func TestPack(t *testing.T) {
 	}
 	// On a runner with no GPU a trainer's self-test fails honestly (no_gpu); say so, never by default.
 	o.AllowSelftestFailure = os.Getenv("LIGAX_PACK_ALLOW_SELFTEST_FAILURE") == "1"
+	o.Socket = os.Getenv("LIGAX_PACK_SOCKET") // a server that answers on a Unix socket (serve-vllm)
 	// A GPU build of a trainer on a runner with no GPU: train must end no_gpu by name (see Options.ExpectNoGPU).
 	if os.Getenv("LIGAX_PACK_EXPECT_NO_GPU") == "1" {
 		o.ExpectNoGPU, o.AllowSelftestFailure = true, true

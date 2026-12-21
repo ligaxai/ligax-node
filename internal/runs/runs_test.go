@@ -33,6 +33,10 @@ func TestMain(m *testing.M) {
 		fakeTrainer()
 		return
 	}
+	if len(os.Args) > 2 && os.Args[1] == "fake-server" {
+		fakeServer()
+		return
+	}
 	if len(os.Args) > 2 && os.Args[1] == "sandbox-probe" {
 		sandboxProbe(os.Args[2:])
 		return

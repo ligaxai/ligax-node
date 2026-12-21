@@ -66,6 +66,7 @@ const (
 	CodePaused     = "machine_paused"
 	CodeBusy       = "busy"
 	CodeModel      = "model_error" // the local model server failed the chat
+	CodeBadRequest = "bad_request" // the chat's body names no model
 )
 
 // Frame is one JSON text message on a socket.
@@ -78,10 +79,19 @@ type Frame struct {
 }
 
 // Chatter answers one chat through the machine's local model server, calling send for each part of
-// the answer in order. Its error is never sent on: the relay gets CodeModel.
+// the answer in order. Its error is never sent on: the relay gets CodeModel, unless it is a Refusal
+// and nothing was sent yet, when the relay gets the refusal's code. send("") is no part: it sends a
+// `wait` frame, which keeps the relay from ending the chat as silent while the model server starts.
 type Chatter interface {
 	Chat(ctx context.Context, body json.RawMessage, send func(data string) error) error
 }
+
+// Refusal is a chat the Chatter refused before any part: not_serving (no such model here, or it did not
+// come up in time), no_chat, or bad_request (a body with no model).
+type Refusal interface{ Refusal() string }
+
+// refusals are the codes a Chatter's refusal may carry; any other is sent as CodeModel.
+var refusals = map[string]bool{CodeNotServing: true, CodeNoChat: true, CodeBadRequest: true}
 
 // State is what the run loop knows after each heartbeat.
 type State struct {
@@ -553,6 +563,9 @@ func (l *link) start(on *sock, f Frame) {
 			l.tidy()
 		}()
 		err := l.c.Chat.Chat(ctx, f.Body, func(data string) error {
+			if data == "" {
+				return a.part(ctx, Frame{T: "wait", ID: f.ID})
+			}
 			parts++
 			return a.part(ctx, Frame{T: "chunk", ID: f.ID, Data: data})
 		})
@@ -561,8 +574,13 @@ func (l *link) start(on *sock, f Frame) {
 			// Cancelled by the relay, or the link stopped: the relay already ended the chat.
 			l.c.Log.Info("chat stopped", "chat", f.ID, "parts", parts)
 		case err != nil:
-			l.c.Log.Warn("chat failed", "chat", f.ID, "parts", parts)
-			_ = a.part(l.ctx, Frame{T: "error", ID: f.ID, Msg: CodeModel})
+			code := CodeModel
+			var r Refusal
+			if parts == 0 && errors.As(err, &r) && refusals[r.Refusal()] {
+				code = r.Refusal()
+			}
+			l.c.Log.Warn("chat failed", "chat", f.ID, "parts", parts, "code", code)
+			_ = a.part(l.ctx, Frame{T: "error", ID: f.ID, Msg: code})
 		default:
 			if a.part(ctx, Frame{T: "end", ID: f.ID}) == nil {
 				l.c.Log.Info("chat answered", "chat", f.ID, "parts", parts,
