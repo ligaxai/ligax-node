@@ -15,8 +15,9 @@
 #      for the person who ran this command.
 #   7. While it runs, it reports the computer's load about every 20 seconds (processor, graphics and memory
 #      use, temperature, power draw, free disk space, whether it is on battery), which LigaX models it holds
-#      and runs, its program version, and any limits or pause set on the computer itself. It does not open
-#      anyone's files on the computer.
+#      and runs, the result of its own check of how large a model it can train or run and how fast, its
+#      program version, and any limits or pause set on the computer itself. It does not open anyone's files
+#      on the computer.
 #
 # The code in the command only lets this computer ask to join: it cannot read any data. After approval the
 # program takes only orders and updates signed by LigaX, and runs a fixed list of actions: there is no

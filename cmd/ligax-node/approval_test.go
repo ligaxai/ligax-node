@@ -3,11 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ligaxai/ligax-node/internal/state"
 	"github.com/ligaxai/ligax-node/internal/wedge"
 	"github.com/ligaxai/ligax-node/protocol"
 )
@@ -127,6 +132,7 @@ func TestSettleKeepsOnlyWhatAPersonApproved(t *testing.T) {
 		{"Ctrl-C, no connection", stopped, errors.New("dial tcp: timeout"), false, true, "stopped before approval"},
 		{"the hour ran out", timedOut, nil, false, true, "within an hour"},
 		{"the hour ran out, approved that moment", timedOut, &wedge.Error{Status: 409, Code: protocol.CodeApproved}, true, false, ""},
+		{"a wrong reveal", revealWrong, nil, false, true, "could not check this machine's match code"},
 	}
 	for _, c := range cases {
 		forgot, asked := false, false
@@ -144,4 +150,102 @@ func TestSettleKeepsOnlyWhatAPersonApproved(t *testing.T) {
 			t.Errorf("%s: withdraw asked=%v; only a machine that stopped waiting withdraws", c.name, asked)
 		}
 	}
+}
+
+// Match v3 rule (d): a wrong reveal ends the wait at once, never asked again; settle then deletes the key
+// and nonce without a withdraw (Wedge removed the machine already).
+func TestAWrongRevealEndsTheWaitWithoutRetrying(t *testing.T) {
+	wrong := &wedge.Error{Status: 422, Code: protocol.CodeMatchRevealWrong}
+	token, asked := answers(refused(protocol.CodeWaitingApproval), wrong, nil)
+	if got := awaitApproval(context.Background(), token, time.Second, noSleep); got != revealWrong {
+		t.Fatalf("got %v, want revealWrong", got)
+	}
+	if *asked != 2 {
+		t.Fatalf("asked %d times, want 2: nothing is asked after a wrong reveal", *asked)
+	}
+}
+
+// Match v3 rule (b): every join attempt has a nonce of its own, of the full size, and its commit opens
+// with it alone.
+func TestEveryJoinAttemptHasAFreshNonce(t *testing.T) {
+	seen := map[string]bool{}
+	for range 50 {
+		nonce, commit, err := newMatch()
+		if err != nil || len(nonce) != protocol.MatchNonceSize {
+			t.Fatalf("nonce %d bytes, %v", len(nonce), err)
+		}
+		if want, _ := protocol.MatchCommit(nonce); commit != want {
+			t.Fatal("the commit is not this nonce's")
+		}
+		if seen[string(nonce)] {
+			t.Fatal("a nonce came twice")
+		}
+		seen[string(nonce)] = true
+	}
+}
+
+// Match v3 rule (a): what join prints is the v3 code from this machine's own nonce, whatever the answer
+// holds, including a match_code a v2 Wedge (or a taken-over one acting as v2) would send.
+func TestJoinShowsTheV3CodeWhateverTheAnswerHolds(t *testing.T) {
+	pub := ed25519.NewKeyFromSeed(make([]byte, 32)).Public().(ed25519.PublicKey)
+	nonce, _, _ := newMatch()
+	salt := []byte("0123456789abcdef")
+	v2, _ := protocol.MatchCode(pub, salt)
+	v3, _ := protocol.MatchCodeV3(pub, salt, nonce)
+	for _, wedgeCode := range []string{"", v2, v3, "AAAA-AAAA-AAAA-AAAA"} {
+		got, err := shownMatch(pub, &protocol.JoinAnswer{MatchSalt: protocol.B64.EncodeToString(salt), MatchCode: wedgeCode}, nonce)
+		if err != nil || got != v3 {
+			t.Fatalf("answer with match_code %q: shown %q, %v; want the v3 code %q", wedgeCode, got, err, v3)
+		}
+	}
+	if _, err := shownMatch(pub, &protocol.JoinAnswer{MatchSalt: "!!"}, nonce); err == nil {
+		t.Fatal("a damaged salt made a code")
+	}
+}
+
+// `run` reveals the nonce saved at join while the machine may still wait (a --no-service join, a restart
+// before approval), and never for one that has beaten: its code is spent.
+func TestRunRevealsTheSavedNonceOnlyBeforeApproval(t *testing.T) {
+	_, key, _ := ed25519.GenerateKey(nil)
+	joined := time.Now().Add(-time.Minute)
+	cases := []struct {
+		name string
+		st   *state.Status
+		want any
+	}{
+		{"no status yet", nil, "saved-nonce"},
+		{"waiting", &state.Status{State: "waiting_approval"}, "saved-nonce"},
+		{"approved before, now offline", &state.Status{State: "offline", LastBeatAt: time.Now()}, nil},
+		{"approved, online", &state.Status{State: "online", LastBeatAt: time.Now()}, nil},
+		{"a beat from an earlier membership", &state.Status{State: "removed", LastBeatAt: joined.Add(-time.Hour)}, "saved-nonce"},
+	}
+	for _, c := range cases {
+		var got map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&got)
+			w.WriteHeader(403)
+			_, _ = w.Write([]byte(`{"error":{"code":"waiting_approval","message":"m"}}`))
+		}))
+		client, err := runClient(&state.Machine{Wedge: srv.URL, MatchNonce: "saved-nonce", JoinedAt: joined}, c.st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = client.Token(context.Background(), "m-1", key)
+		srv.Close()
+		if got["match_nonce"] != c.want {
+			t.Errorf("%s: match_nonce %v, want %v", c.name, got["match_nonce"], c.want)
+		}
+	}
+	// A machine an older program joined has no nonce: nothing is revealed.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, has := body["match_nonce"]; has {
+			t.Error("a machine without a nonce revealed one")
+		}
+		w.WriteHeader(403)
+	}))
+	defer srv.Close()
+	client, _ := runClient(&state.Machine{Wedge: srv.URL}, nil)
+	_, _ = client.Token(context.Background(), "m-1", key)
 }

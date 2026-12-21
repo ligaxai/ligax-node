@@ -68,6 +68,17 @@ type Client struct {
 	dateOffset time.Duration
 	relays     []string
 	relayT     string
+	// matchNonce is revealed in each token request until one is granted (match v3, SPEC "Identity").
+	matchNonce string
+}
+
+// RevealMatch has every token request carry the match v3 nonce until a token is granted: Wedge takes the
+// first, and ignores the rest. Set only once the join answer with the salt is in (SPEC "Identity": the
+// nonce is never in the join request), from what this machine itself saved, never from Wedge.
+func (c *Client) RevealMatch(nonce string) {
+	c.mu.Lock()
+	c.matchNonce = nonce
+	c.mu.Unlock()
 }
 
 func New(base, version string) (*Client, error) {
@@ -214,6 +225,7 @@ func (c *Client) token1(ctx context.Context, machineID string, key ed25519.Priva
 		c.mu.Unlock()
 		return t, nil
 	}
+	reveal := c.matchNonce
 	c.mu.Unlock()
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
@@ -227,7 +239,8 @@ func (c *Client) token1(ctx context.Context, machineID string, key ed25519.Priva
 	}
 	req := protocol.TokenRequest{
 		Protocol: 1, MachineID: machineID, At: at, Nonce: n,
-		Signature: protocol.B64.EncodeToString(ed25519.Sign(key, proof)),
+		Signature:  protocol.B64.EncodeToString(ed25519.Sign(key, proof)),
+		MatchNonce: reveal,
 	}
 	var a protocol.TokenAnswer
 	sent := time.Now()
@@ -245,6 +258,7 @@ func (c *Client) token1(ctx context.Context, machineID string, key ed25519.Priva
 		c.offset = now.Sub(sent.Add(time.Since(sent) / 2))
 	}
 	c.token, c.expires, c.relays, c.relayT = a.AccessToken, sent.Add(life), a.Relays, a.RelayToken
+	c.matchNonce = "" // approved: the code is spent, and nothing after this needs the nonce
 	return c.token, nil
 }
 

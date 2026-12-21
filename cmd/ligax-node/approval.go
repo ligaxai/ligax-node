@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -26,10 +27,11 @@ const approveWithin = time.Hour
 type decision int
 
 const (
-	approved decision = iota
-	rejected          // "Not this one" on the LigaX screen, or the machine was removed while waiting
-	stopped           // Ctrl-C, or the program was told to stop
-	timedOut          // nobody decided within approveWithin
+	approved    decision = iota
+	rejected             // "Not this one" on the LigaX screen, or the machine was removed while waiting
+	revealWrong          // Wedge says the nonce does not open this machine's commit: it removed the machine
+	stopped              // Ctrl-C, or the program was told to stop
+	timedOut             // nobody decided within approveWithin
 )
 
 // awaitApproval asks Wedge for a token until it gives one (approved) or refuses the machine for good.
@@ -52,6 +54,8 @@ func awaitApproval(ctx context.Context, token func(context.Context) error, every
 			}
 		case protocol.CodeRejected, protocol.CodeRemoved:
 			return rejected
+		case protocol.CodeMatchRevealWrong:
+			return revealWrong // never retried: the nonce is the one saved at join, and a retry would not change it
 		}
 		if err := sleep(ctx, every); err != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -75,6 +79,10 @@ func settle(outcome decision, withdraw func() error, forget func()) (install boo
 	case rejected:
 		forget()
 		return false, errors.New("this machine was not approved on the LigaX screen. Nothing was installed, and the files the join made are deleted")
+	case revealWrong:
+		forget()
+		return false, errors.New("LigaX could not check this machine's match code, so it removed the machine. Nothing was installed, " +
+			"and the files the join made are deleted. Make a new command on the LigaX screen to try again")
 	}
 	if wedge.Code(withdraw()) == protocol.CodeApproved {
 		return true, nil
@@ -193,4 +201,46 @@ func isInstalledProgram(goos, home, exe string) bool {
 // macProgramPath is where install/machine.sh puts the program on a Mac.
 func macProgramPath(home string) string {
 	return filepath.Join(home, "Library", "Application Support", "LigaX", "bin", "ligax-node")
+}
+
+// newMatch makes this join attempt's match v3 nonce and its commit (SPEC "Identity"). A fresh nonce for
+// every run of join, never reused: a join that fails leaves it unsaved, and the next try makes another, so
+// one revealed nonce never meets a second salt.
+func newMatch() (nonce []byte, commit string, err error) {
+	nonce = make([]byte, protocol.MatchNonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, "", err
+	}
+	commit, err = protocol.MatchCommit(nonce)
+	return nonce, commit, err
+}
+
+// shownMatch is the code join prints: always v3, from this machine's key and nonce and the salt in the
+// answer. This program sent a commit, so it never falls back to v2, whatever the answer holds: a
+// match_code in it is Wedge's and is never read. Otherwise a taken-over Wedge could answer as an older one
+// and bring the 2^40 collision back.
+func shownMatch(pub ed25519.PublicKey, answer *protocol.JoinAnswer, nonce []byte) (string, error) {
+	salt, err := protocol.B64.DecodeString(answer.MatchSalt)
+	if err != nil {
+		return "", errors.New("LigaX's answer held a damaged match salt")
+	}
+	return protocol.MatchCodeV3(pub, salt, nonce)
+}
+
+// runClient is the Wedge client `run` starts with. A machine that has never had a heartbeat in was never
+// approved: it may still be waiting, so its first token requests reveal the match v3 nonce it saved at join
+// (a `--no-service` join, or a restart while it waits). One that has beaten was approved, and its nonce is
+// spent: not sent again. The nonce itself stays in machine.json, since without it the waiting code would
+// be worked out as v2 (SPEC "Identity", rule 1).
+func runClient(m *state.Machine, st *state.Status) (*wedge.Client, error) {
+	client, err := wedge.New(m.Wedge, version)
+	if err != nil {
+		return nil, err
+	}
+	// Only a beat since this join counts: a status left from an earlier membership never stops a new
+	// machine revealing. A missing or wiped beat time reveals again, which Wedge ignores once approved.
+	if m.MatchNonce != "" && (st == nil || !st.LastBeatAt.After(m.JoinedAt)) {
+		client.RevealMatch(m.MatchNonce)
+	}
+	return client, nil
 }

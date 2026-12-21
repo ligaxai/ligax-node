@@ -413,3 +413,51 @@ func TestWithdrawVector(t *testing.T) {
 		t.Fatal("a part with a line break was accepted")
 	}
 }
+
+// TestMatchV3Vector reads match-v3.json as Wedge wrote it (lane 1, services/platform-ft/tests/vectors): the
+// file is not rebuilt by -update, so both sides are held to the same bytes.
+func TestMatchV3Vector(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("testdata", "vectors", "match-v3.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Seed      string `json:"seed_hex"`
+		PublicKey string `json:"public_key"`
+		Salt      string `json:"match_salt"`
+		Nonce     string `json:"match_nonce"`
+		CommitHex string `json:"commit_message_hex"`
+		Commit    string `json:"match_commit"`
+		CodeV2    string `json:"match_code_v2"`
+		CodeV3    string `json:"match_code_v3"`
+	}
+	if err := json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	seed, _ := hex.DecodeString(v.Seed)
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	if B64.EncodeToString(pub) != v.PublicKey {
+		t.Fatal("public key does not match the seed")
+	}
+	salt, _ := B64.DecodeString(v.Salt)
+	nonce, _ := B64.DecodeString(v.Nonce)
+	msg, _ := hex.DecodeString(v.CommitHex)
+	if want := append([]byte("ligax-node match commit v3\n"), nonce...); string(msg) != string(want) {
+		t.Fatal("the commit's message is not the label then the nonce")
+	}
+	if c, err := MatchCommit(nonce); err != nil || c != v.Commit {
+		t.Fatalf("commit = %q, %v; want %q", c, err, v.Commit)
+	}
+	if c, err := MatchCodeV3(pub, salt, nonce); err != nil || c != v.CodeV3 {
+		t.Fatalf("v3 code = %q, %v; want %q", c, err, v.CodeV3)
+	}
+	if c, err := MatchCode(pub, salt); err != nil || c != v.CodeV2 {
+		t.Fatalf("v2 code = %q, %v; want %q", c, err, v.CodeV2)
+	}
+	if _, err := MatchCommit(nonce[:31]); err == nil {
+		t.Fatal("a short nonce was committed to")
+	}
+	if _, err := MatchCodeV3(pub, salt, append(nonce, 0)); err == nil {
+		t.Fatal("a long nonce made a code")
+	}
+}

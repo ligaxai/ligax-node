@@ -20,14 +20,19 @@ type JoinRequest struct {
 	Version   string `json:"version"`
 	Name      string `json:"name"`
 	System    System `json:"system"`
+	// MatchCommit is MatchCommit(nonce) (match v3). The nonce itself is never sent here: only in a token
+	// request, after the join answer with the salt has come back (SPEC "Identity").
+	MatchCommit string `json:"match_commit,omitempty"`
 }
 
 type JoinAnswer struct {
 	Protocol  int    `json:"protocol"`
 	MachineID string `json:"machine_id"`
 	// MatchSalt is base64url, at least 16 bytes, made by Wedge after it stored the public key.
-	MatchSalt   string `json:"match_salt"`
-	MatchCode   string `json:"match_code"`
+	MatchSalt string `json:"match_salt"`
+	// MatchCode is Wedge's copy, sent to a machine that joined without a commit. This program never reads
+	// it: it shows the code it works out itself, and never a v2 one after sending a commit (SPEC "Identity").
+	MatchCode   string `json:"match_code,omitempty"`
 	State       string `json:"state"`
 	OrderKey    string `json:"order_key"`
 	PollSeconds int    `json:"poll_seconds"`
@@ -39,6 +44,9 @@ type TokenRequest struct {
 	At        string `json:"at"`
 	Nonce     string `json:"nonce"`
 	Signature string `json:"signature"`
+	// MatchNonce is the nonce of the match v3 commit, sent while the machine waits for approval; Wedge
+	// takes the first one and ignores the rest. Not signed: the commit already binds it.
+	MatchNonce string `json:"match_nonce,omitempty"`
 }
 
 type TokenAnswer struct {
@@ -210,9 +218,12 @@ const (
 	CodeMachineOffline    = "machine_offline"
 	CodeRelayDraining     = "relay_draining"
 	CodeAlreadyJoined     = "already_joined"
-	CodeClockSkew         = "clock_skew"
-	CodeBadProof          = "bad_proof"
-	CodeTokenInvalid      = "token_invalid"
+	// CodeMatchRevealWrong: the nonce sent does not open the commit sent at join. Wedge removes the machine;
+	// it deletes its key and does not try again.
+	CodeMatchRevealWrong = "match_reveal_wrong"
+	CodeClockSkew        = "clock_skew"
+	CodeBadProof         = "bad_proof"
+	CodeTokenInvalid     = "token_invalid"
 )
 
 // Frame is one message on a relay socket (SPEC "Chat relays").

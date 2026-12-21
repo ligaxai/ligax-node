@@ -126,7 +126,8 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 	case protocol.CodeWaitingApproval:
 		a.waiting()
 		return clamp(time.Duration(a.Machine.PollSeconds)*time.Second, defaultPoll), nil
-	case protocol.CodeRejected, protocol.CodeRemoved:
+	case protocol.CodeRejected, protocol.CodeRemoved, protocol.CodeMatchRevealWrong:
+		// A wrong reveal: Wedge removed the machine, and the saved nonce cannot change, so no retry.
 		return 0, a.removed(wedge.Code(err))
 	}
 	if err != nil {
@@ -245,7 +246,7 @@ func (a *Agent) waiting() {
 	salt, err := protocol.B64.DecodeString(a.Machine.MatchSalt)
 	code := "—"
 	if err == nil {
-		if c, err := protocol.MatchCode(a.Key.Public().(ed25519.PublicKey), salt); err == nil {
+		if c, err := a.matchCode(salt); err == nil {
 			code = c
 		}
 	}
@@ -255,6 +256,21 @@ func (a *Agent) waiting() {
 		fmt.Fprintf(a.Out, "Waiting for approval. The person approving should see this code: %s\n", code)
 		a.printed = code
 	}
+}
+
+// matchCode is v3 for a machine that committed at join, from the nonce it saved; v2 only for one that
+// joined with an older program and never sent a commit. Chosen from this machine's own state, never from
+// anything Wedge says, so Wedge cannot make it fall back.
+func (a *Agent) matchCode(salt []byte) (string, error) {
+	pub := a.Key.Public().(ed25519.PublicKey)
+	if a.Machine.MatchNonce == "" {
+		return protocol.MatchCode(pub, salt)
+	}
+	nonce, err := protocol.B64.DecodeString(a.Machine.MatchNonce)
+	if err != nil {
+		return "", err
+	}
+	return protocol.MatchCodeV3(pub, salt, nonce)
 }
 
 func (a *Agent) removed(code string) error {
