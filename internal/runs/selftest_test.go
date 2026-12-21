@@ -653,3 +653,19 @@ func TestALowMemoryVerdictIsTriedAgainAfterADay(t *testing.T) {
 		t.Fatal("a fresh low-memory verdict went stale")
 	}
 }
+
+// A program the list no longer allows (update_needed) fetches no base and runs no self-test: both run packs
+// or take work, which Standing gates like a run.
+func TestABarredProgramPreparesNothingAndTestsNothing(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Standing = func() string { return "update_needed" }
+	p := r.prepare(t, "t/barred", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(context.Background(), p); code != "update_needed" {
+		t.Fatalf("prepare while barred: %q", code)
+	}
+	r.m.Due(context.Background())
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a self-test ran while barred: %+v", s)
+	}
+}
