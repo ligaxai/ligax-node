@@ -609,7 +609,7 @@ func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *te
 		*s.RunUpToB != 1.7 || s.FirstWordMS == nil || *s.FirstWordMS != 850 {
 		t.Fatalf("after the update: %+v", s)
 	}
-	if saved, _ := r.m.saved(); !saved.Carried {
+	if saved, _ := r.m.saved(); !saved.RunOwed {
 		t.Fatal("a carried run was saved as tested")
 	}
 	// The server is free again: the serve pack is tested for itself, and the result is its own.
@@ -617,10 +617,47 @@ func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *te
 	sv.cur = nil
 	sv.mu.Unlock()
 	r.m.Due(context.Background())
-	until(t, r.m, "the serve pack tested once free", func() bool { s, _ := r.m.saved(); return !s.Carried })
+	until(t, r.m, "the serve pack tested once free", func() bool { s, _ := r.m.saved(); return !s.RunOwed })
 	r.m.Wait()
 	if s := selftestOf(t, r.m); s.State != "passed" || !slices.Contains(s.Proved, "run") {
 		t.Fatalf("after the server was free: %+v", s)
+	}
+
+	// A result saved while the server was not yet ready (or ran the pack before) is owed run: once a
+	// server of this pack is ready, the proof is put in without testing anything.
+	trained := 1.7
+	trainOnly := SelfTest{State: "passed", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{"train"}, TrainUpToB: &trained}
+	wordMS := 850
+	if err := writeJSON(r.m.selftestPath(), savedTest{Key: r.m.testKey(context.Background()), Result: trainOnly, RunOwed: true,
+		Run: &runProof{UpToB: &trained, FirstWordMS: &wordMS}}); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	close(ready)
+	sv.mu.Lock()
+	sv.cur = &modelServer{ref: vllmPack, ready: ready}
+	sv.mu.Unlock()
+	if r.m.serverIdle() {
+		t.Fatal("idle while a server runs")
+	}
+	sl := r.m.Launcher.(*serveLauncherFake)
+	before := sl.starts()
+	r.m.Due(context.Background())
+	r.m.Wait()
+	got, _ := r.m.saved()
+	if !slices.Equal(got.Result.Proved, []string{"run", "train"}) || got.Result.RunUpToB == nil || *got.Result.RunUpToB != 1.7 ||
+		got.Result.TrainUpToB == nil || !got.RunOwed || sl.starts() != before {
+		t.Fatalf("run not carried in, or something was tested: %+v (%d starts)", got, sl.starts()-before)
+	}
+	// A carried result is not tested again while the server is meant to run, even between a crash and
+	// its restart (no server, but a set that should run).
+	sv.mu.Lock()
+	sv.cur = nil
+	sv.set = &modelSet{Base: protocol.Base{RepoID: "t/small", Revision: "r1"}, Engine: "serve-vllm", Adapters: []setAdapter{{Name: "m-1"}}}
+	sv.mu.Unlock()
+	t.Cleanup(func() { sv.mu.Lock(); sv.set = nil; sv.mu.Unlock() })
+	if r.m.serverIdle() || slices.Contains(r.m.testPacks(), "serve-vllm") {
+		t.Fatal("a server waiting to restart counts as idle")
 	}
 
 	// No chat allowed: the server is not tested, and nothing it proved is carried.

@@ -64,9 +64,34 @@ type savedTest struct {
 	// Partial: a larger base was cut short for want of memory after a smaller one passed. The pass stands
 	// (the machine trains what it proved), and the larger bases alone are tried again after lowMemoryFor.
 	Partial bool `json:"partial,omitempty"`
-	// Carried: run was not tested, it came from the result before while the server answered (carriedRun).
-	// The serve pack is tested as soon as no server runs.
-	Carried bool `json:"carried,omitempty"`
+	// RunOwed: the serve pack was not tested because a model server was meant to run. Its run is the one
+	// carried from the result before (carriedRun), or none; it is tested for itself once no server is meant
+	// to run (serverIdle), and a run missing meanwhile is carried in as soon as a server of this pack is ready.
+	RunOwed bool `json:"run_owed,omitempty"`
+	// Run is the last run proved, kept across a result saved while the serve pack was owed its test: it is
+	// what carriedRun carries once a server of this pack is ready.
+	Run *runProof `json:"run,omitempty"`
+}
+
+type runProof struct {
+	UpToB       *float64 `json:"up_to_b"`
+	FirstWordMS *int     `json:"first_word_ms"`
+}
+
+// runOf is the run a result proved, or nil.
+func runOf(r SelfTest) *runProof {
+	if !slices.Contains(r.Proved, "run") || r.RunUpToB == nil || r.FirstWordMS == nil {
+		return nil
+	}
+	return &runProof{UpToB: r.RunUpToB, FirstWordMS: r.FirstWordMS}
+}
+
+// lastRun is the run a stored result proved, or the one it kept while its own was owed.
+func (s savedTest) lastRun() *runProof {
+	if p := runOf(s.Result); p != nil {
+		return p
+	}
+	return s.Run
 }
 
 // retryDue says whether a saved result is owed a new test though nothing changed: a low-memory verdict, or
@@ -260,8 +285,10 @@ func (m *Manager) Due(ctx context.Context) {
 	// the machine reports `running`, with no size, while the larger base is tried.
 	var floor *float64
 	if s, ok := m.saved(); ok && s.Key == key {
-		// A carried run is owed its own test once the server is free: then testPacks takes the serve pack.
-		if !s.retryDue() && !(s.Carried && m.carriedRun() == nil) {
+		if s.RunOwed && !slices.Contains(s.Result.Proved, "run") {
+			m.carryInto(s, key) // nothing is run: the stored result takes the proof of a ready server
+		}
+		if !s.retryDue() && !(s.RunOwed && m.serverIdle()) {
 			return
 		}
 		if s.Partial && s.Result.State == "passed" {
@@ -287,7 +314,7 @@ func (m *Manager) Due(ctx context.Context) {
 				defer release()
 			}
 		}
-		res, cut, partial, carried := m.selftest(cctx, floor)
+		res, cut, partial, owed := m.selftest(cctx, floor)
 		// Cut short (the guard, too little memory free to cap it) before anything passed: not saved,
 		// and owed again, until cutsForVerdict in a row save low memory. The program stopping, the
 		// machine leaving or a recheck while it ran: never saved. The check and the write hold the lock
@@ -317,7 +344,11 @@ func (m *Manager) Due(ctx context.Context) {
 		if partial {
 			m.Log.Info("self-test: a larger base was cut short; the smaller pass stands", "train_up_to_b", *res.TrainUpToB)
 		}
-		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Result: res, Partial: partial, Carried: carried}); err != nil {
+		run := runOf(res)
+		if prev, ok := m.saved(); ok && run == nil && owed {
+			run = prev.lastRun()
+		}
+		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Result: res, Partial: partial, RunOwed: owed, Run: run}); err != nil {
 			m.Log.Error("self-test not saved", "error", err.Error())
 		}
 		m.Log.Info("self-test", "state", res.State, "proved", strings.Join(res.Proved, ","))
@@ -338,7 +369,7 @@ func (m *Manager) testPacks() []string {
 		switch {
 		case strings.HasPrefix(eng, "train-") && (l == nil || !l.NoTraining):
 			out = append(out, eng)
-		case strings.HasPrefix(eng, "serve-") && serves && (l == nil || !l.NoChat) && len(m.ServeInUse()) == 0:
+		case strings.HasPrefix(eng, "serve-") && serves && (l == nil || !l.NoChat) && m.serverIdle():
 			out = append(out, eng)
 		}
 	}
@@ -372,10 +403,53 @@ func (m *Manager) carriedRun() *SelfTest {
 		}
 	}
 	s, ok := m.saved()
-	if !ok || !slices.Contains(s.Result.Proved, "run") || s.Result.RunUpToB == nil || s.Result.FirstWordMS == nil {
+	if !ok {
 		return nil
 	}
-	return &s.Result
+	p := s.lastRun()
+	if p == nil {
+		return nil
+	}
+	return &SelfTest{Proved: []string{"run"}, RunUpToB: p.UpToB, FirstWordMS: p.FirstWordMS}
+}
+
+// serveSkipped says whether a serve pack would be tested but for a model server meant to run (testPacks).
+func (m *Manager) serveSkipped() bool {
+	if _, serves := m.Launcher.(serveLauncher); !serves || m.serverIdle() {
+		return false
+	}
+	if l := m.limits(); l != nil && l.NoChat {
+		return false
+	}
+	for eng := range m.packs() {
+		if strings.HasPrefix(eng, "serve-") {
+			return true
+		}
+	}
+	return false
+}
+
+// carryInto puts a ready server's run into a stored result that is owed one, without testing anything: the
+// server came up on this pack after the test ran (a release, or a start slower than the test).
+func (m *Manager) carryInto(s savedTest, key string) {
+	c := m.carriedRun()
+	if c == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.saved(); !ok || cur.Key != key || slices.Contains(cur.Result.Proved, "run") || m.chore != "" {
+		return // changed meanwhile, or a self-test is running and will write its own
+	}
+	s.Result.Proved = append(s.Result.Proved, "run")
+	sort.Strings(s.Result.Proved) // run, then train: as selftest lists them
+	s.Result.RunUpToB, s.Result.FirstWordMS = c.RunUpToB, c.FirstWordMS
+	if s.Result.State != "passed" {
+		s.Result.State, s.Result.Reason, s.Result.Detail = "passed", nil, nil
+	}
+	if err := writeJSON(m.selftestPath(), s); err != nil {
+		m.Log.Error("self-test not saved", "error", err.Error())
+	}
 }
 
 // selftest runs each pack's self-test, one held base at a time from the smallest, and joins what they
@@ -387,7 +461,7 @@ func (m *Manager) carriedRun() *SelfTest {
 // cut is true when a pack was stopped for what the machine was doing before it proved anything: nothing is
 // decided. partial is true when a larger base was cut short after a smaller one passed: the pass stands.
 // floor, when set, is the size an earlier test proved: only larger bases are tried, and it stands as passed.
-func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut, partial, carried bool) {
+func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut, partial, owed bool) {
 	out := SelfTest{State: "failed", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}}
 	bases := m.held()
 	sort.SliceStable(bases, func(i, j int) bool { return bases[i].ParamsB < bases[j].ParamsB })
@@ -452,9 +526,11 @@ func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut
 	}
 	// A server that is answering now is not stopped to be tested (testPacks): the proof it gave before
 	// stands, or an update of the program would cost a serving machine its run until nobody chats.
-	if c := m.carriedRun(); c != nil && !proved["run"] {
-		proved["run"], carried = true, true
-		out.RunUpToB, out.FirstWordMS = c.RunUpToB, c.FirstWordMS
+	if owed = m.serveSkipped(); owed {
+		if c := m.carriedRun(); c != nil && !proved["run"] {
+			proved["run"] = true
+			out.RunUpToB, out.FirstWordMS = c.RunUpToB, c.FirstWordMS
+		}
 	}
 	for _, p := range []string{"run", "train"} {
 		if proved[p] {
@@ -463,7 +539,7 @@ func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut
 	}
 	if len(out.Proved) > 0 {
 		out.State = "passed"
-		return out, false, partial, carried
+		return out, false, partial, owed
 	}
 	reason, detail := "other", "No engine on this machine passed its self-test."
 	if failed != nil {
@@ -478,7 +554,7 @@ func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut
 		detail = string(r[:200])
 	}
 	out.Reason, out.Detail = &reason, &detail
-	return out, false, false, false
+	return out, false, false, owed
 }
 
 // errCutShort is a pack's test ended by the memory guard, or never started for want of free memory. Like

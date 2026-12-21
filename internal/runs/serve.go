@@ -272,6 +272,12 @@ func (m *Manager) Load(a protocol.AdapterLoad) {
 		for _, file := range a.Files {
 			if err := f.fetch(ctx, file.Link, file.SHA256, filepath.Join(dir, file.Name)); err != nil {
 				m.Log.Warn("adapter not fetched", "adapter", a.Name, "error", scrub(err))
+				s.mu.Lock()
+				held := s.set != nil && s.set.has(a.Name) // its files matched (renamed above): kept
+				s.mu.Unlock()
+				if !held {
+					_ = os.RemoveAll(dir) // nothing half-fetched is left behind
+				}
 				return
 			}
 			files = append(files, protocol.File{Name: file.Name, SHA256: file.SHA256})
@@ -322,10 +328,7 @@ func (m *Manager) Load(a protocol.AdapterLoad) {
 		// From the set as it is now, not as it was: an order taken meanwhile (model.stop) stands.
 		had := prev != nil && prev.has(a.Name)
 		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			return
-		}
+		closed := s.closed
 		back := modelSet{}
 		if s.set != nil {
 			back = *s.set
@@ -344,7 +347,9 @@ func (m *Manager) Load(a protocol.AdapterLoad) {
 		if !had {
 			_ = os.RemoveAll(dir)
 		}
-		m.reconcile()
+		if !closed {
+			m.reconcile()
+		}
 	}()
 }
 
@@ -833,6 +838,22 @@ func (m *Manager) ServeInUse() []string {
 		return nil
 	}
 	return []string{s.cur.ref}
+}
+
+// serverIdle says no model server runs or is meant to: no set, a stopped or empty one, or no chat allowed.
+// A server between a crash and its restart is meant to run: a self-test then would take the GPU from it.
+func (m *Manager) serverIdle() bool {
+	s := m.sv()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cur != nil {
+		return false
+	}
+	if s.closed || s.set == nil || s.set.Stopped || len(s.set.Adapters) == 0 {
+		return true
+	}
+	l := m.limits()
+	return l != nil && l.NoChat
 }
 
 // StopServing ends the model server: the program is stopping, or the machine is leaving.
