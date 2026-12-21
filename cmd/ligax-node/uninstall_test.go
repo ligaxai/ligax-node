@@ -57,7 +57,8 @@ func TestUninstallKeepsAFileItDidNotMake(t *testing.T) {
 
 // The real order uninstall runs, on a folder filled by the program's own writers: the machine's files,
 // a half-written status left by a failed write, the release list's files, and the runs/bases/packs
-// folders. Nothing may be left, so a file a package adds later fails here, not on a machine.
+// folders. Nothing may be left. The state files come from their real writers, so a new one fails here;
+// the release list's and the log's are named from their own lists (release.Files, state.LogFile).
 func TestUninstallLeavesNothingTheProgramWrote(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "ligax-node")
 	store, err := state.Open(dir)
