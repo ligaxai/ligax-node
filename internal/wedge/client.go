@@ -182,6 +182,31 @@ func (c *Client) Token(ctx context.Context, machineID string, key ed25519.Privat
 	return t, err
 }
 
+// Withdraw takes back the join of a machine still waiting for approval (SPEC "Withdraw"). It returns
+// nil when Wedge no longer lists it as waiting (withdrawn, or already removed), and an error carrying
+// CodeApproved when it was approved first.
+func (c *Client) Withdraw(ctx context.Context, machineID string, key ed25519.PrivateKey) error {
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	at := c.Now().Format("2006-01-02T15:04:05Z")
+	n := protocol.B64.EncodeToString(nonce)
+	proof, err := protocol.WithdrawProof(machineID, at, n)
+	if err != nil {
+		return err
+	}
+	req := protocol.TokenRequest{
+		Protocol: 1, MachineID: machineID, At: at, Nonce: n,
+		Signature: protocol.B64.EncodeToString(ed25519.Sign(key, proof)),
+	}
+	err = c.post(ctx, "/machines/agent/v1/withdraw", "", req, nil)
+	if Code(err) == protocol.CodeRemoved || Code(err) == protocol.CodeRejected {
+		return nil // already gone: what the withdraw was for
+	}
+	return err
+}
+
 func (c *Client) token1(ctx context.Context, machineID string, key ed25519.PrivateKey) (string, error) {
 	c.mu.Lock()
 	if c.token != "" && time.Until(c.expires) > 5*time.Minute {

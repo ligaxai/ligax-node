@@ -205,6 +205,7 @@ const (
 	CodeWaitingApproval   = "waiting_approval"
 	CodeRejected          = "rejected"
 	CodeRemoved           = "removed"
+	CodeApproved          = "approved" // a withdraw that came too late: the machine was approved
 	CodeAttemptSuperseded = "attempt_superseded"
 	CodeMachineOffline    = "machine_offline"
 	CodeRelayDraining     = "relay_draining"

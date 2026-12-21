@@ -163,6 +163,11 @@ func join(args []string) error {
 		// A release build takes both from LigaX's signed release list, never from a flag.
 		return errors.New("this build takes its packs and storage from LigaX's signed release list: --packs and --storage are for test builds")
 	}
+	if usesReleaseList() && (*base != defaultWedge || *orderKey != defaultOrderKey) {
+		// Nor its Wedge and order key: a command someone was talked into running must not point LigaX's
+		// own signed program at another service and another key (security review 2026-12-21).
+		return errors.New("this build talks only to the LigaX it was built for: --wedge and --order-key are for test builds")
+	}
 	buckets, err := parseStorage(*storage)
 	if err != nil {
 		return err
@@ -271,20 +276,27 @@ func join(args []string) error {
 	wait, cancelWait := context.WithTimeout(sig, approveWithin)
 	defer cancelWait()
 	machineID := answer.MachineID
-	switch awaitApproval(wait, func(ctx context.Context) error {
+	outcome := awaitApproval(wait, func(ctx context.Context) error {
 		_, err := client.Token(ctx, machineID, key)
 		return err
-	}, pollEvery(answer.PollSeconds), sleepCtx) {
+	}, pollEvery(answer.PollSeconds), sleepCtx)
+	switch outcome {
 	case rejected:
 		unjoin(store)
 		return errors.New("this machine was not approved on the LigaX screen. Nothing was installed, and the files the join made are deleted")
-	case stopped:
+	case stopped, timedOut:
+		// Taken back at Wedge first, while the key still exists to sign it, so an approval cannot land
+		// on a machine that has gone. Best effort: without an answer, Wedge drops it within the hour.
+		if err := withdraw(client, machineID, key); wedge.Code(err) == protocol.CodeApproved {
+			return errors.New("this machine was approved at the same moment, so it was kept. " +
+				"Start it with `ligax-node run`, or remove it on the LigaX screen and run `ligax-node uninstall`")
+		}
 		unjoin(store)
-		return errors.New("stopped before approval. Nothing was installed, and the files the join made are deleted. " +
-			"If the machine still shows on the LigaX screen, choose \"Not this one\" there; LigaX drops it within the hour anyway")
-	case timedOut:
-		unjoin(store)
-		return errors.New("nobody approved this machine within an hour. Nothing was installed. Make a new command on the LigaX screen to try again")
+		if outcome == timedOut {
+			return errors.New("nobody approved this machine within an hour. Nothing was installed, and the files the join made are deleted. " +
+				"Make a new command on the LigaX screen to try again")
+		}
+		return errors.New("stopped before approval. Nothing was installed, and the files the join made are deleted")
 	}
 	fmt.Println("Approved. This machine is now part of LigaX.")
 	if err := svc.Install(); err != nil {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -68,6 +69,19 @@ func pollEvery(seconds int) time.Duration {
 		return 5 * time.Second
 	}
 	return min(max(time.Duration(seconds)*time.Second, 2*time.Second), 30*time.Second)
+}
+
+// withdrawWait bounds the withdraw: it runs after Ctrl-C, when the person expects the program to end now.
+const withdrawWait = 3 * time.Second
+
+// withdraw takes back a waiting machine's join at Wedge (SPEC "Withdraw"). Its own context, not the
+// wait's, which Ctrl-C or the hour has already ended.
+func withdraw(client interface {
+	Withdraw(context.Context, string, ed25519.PrivateKey) error
+}, machineID string, key ed25519.PrivateKey) error {
+	ctx, cancel := context.WithTimeout(context.Background(), withdrawWait)
+	defer cancel()
+	return client.Withdraw(ctx, machineID, key)
 }
 
 // sleepCtx waits d, or returns ctx's error as soon as ctx ends.

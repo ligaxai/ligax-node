@@ -5,6 +5,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -71,4 +72,31 @@ func exeSuffix() string {
 		return ".exe"
 	}
 	return ""
+}
+
+// fileOwner is what chainProblem needs of a path, without following a final link: its owner and its mode.
+type fileOwner func(path string) (uid uint32, mode os.FileMode, err error)
+
+// chainProblem says why dir or a folder above it is not one only root can change, or nil when every one
+// is: owned by root, writable by no group or other user, and not a link. A root service runs the program
+// kept in dir, so a user who could write any of them could swap the program and be root at the next start
+// (security review 2026-12-21: some machines hand /usr/local to their main user).
+func chainProblem(dir string, owner fileOwner) error {
+	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+		uid, mode, err := owner(p)
+		if err != nil {
+			return err
+		}
+		switch {
+		case mode&os.ModeSymlink != 0:
+			return fmt.Errorf("%s is a link; the program is only kept in a real folder", p)
+		case uid != 0:
+			return fmt.Errorf("%s belongs to another user than root, who could swap the program", p)
+		case mode.Perm()&0o022 != 0:
+			return fmt.Errorf("%s can be written by other users, who could swap the program", p)
+		}
+		if p == filepath.Dir(p) {
+			return nil
+		}
+	}
 }

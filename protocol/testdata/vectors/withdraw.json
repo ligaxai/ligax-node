@@ -1,0 +1,8 @@
+{
+  "seed_hex": "147a8e9ea63c1fea04e4e6bd2dbd3084a768aef3f392f250ebd8b907c2cf36ec",
+  "machine_id": "m-7f3c2a",
+  "at": "2026-12-17T10:00:00Z",
+  "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
+  "message": "ligax-node withdraw v1\nm-7f3c2a\n2026-12-17T10:00:00Z\nAAAAAAAAAAAAAAAAAAAAAA",
+  "signature": "Lz3ID6JRVYbWrYA_yCAmsvUfGSYOdMuWb0JxBwrRRzoJ8JQGWxXF_LctwEHIWlNcI11_Y8jINMTqPw9ENBYxBg"
+}

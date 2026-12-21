@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 )
 
 type Service struct {
@@ -19,7 +20,10 @@ type Service struct {
 	UnitDir  string
 	// BinDir, for a system service, is where the program is copied before the unit points at it.
 	BinDir string
-	Run    Runner
+	// Owner reads a folder's owner and mode for the check that only root can change BinDir and the folders
+	// above it; nil skips it (tests, whose folders are their own).
+	Owner fileOwner
+	Run   Runner
 }
 
 // Default is the service for this program, as this user.
@@ -36,7 +40,7 @@ func Default(stateDir string) (*Service, error) {
 	}
 	s := &Service{System: os.Geteuid() == 0, Exe: exe, StateDir: stateDir, Run: systemctl}
 	if s.System {
-		s.UnitDir, s.BinDir = "/etc/systemd/system", SystemBin
+		s.UnitDir, s.BinDir, s.Owner = "/etc/systemd/system", SystemBin, lstatOwner
 	} else {
 		dir := os.Getenv("XDG_CONFIG_HOME")
 		if dir == "" {
@@ -121,6 +125,12 @@ func (s *Service) Install() error {
 		if err != nil {
 			return fmt.Errorf("copying the program to %s: %w", s.BinDir, err)
 		}
+		if s.Owner != nil {
+			if err := chainProblem(s.BinDir, s.Owner); err != nil {
+				os.Remove(exe) // never left where a user could swap it for the unit to run
+				return fmt.Errorf("the service was not installed: %w", err)
+			}
+		}
 		s.Exe = exe
 	}
 	if err := os.MkdirAll(s.UnitDir, 0o755); err != nil {
@@ -179,4 +189,17 @@ func systemctl(name string, args ...string) error {
 		return fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// lstatOwner is fileOwner from the file system, never following a final link.
+func lstatOwner(path string) (uint32, os.FileMode, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, fmt.Errorf("%s: the owner cannot be read", path)
+	}
+	return st.Uid, info.Mode(), nil
 }
