@@ -122,10 +122,11 @@ for each spec any of them speaks, so none of them is left without one; a program
 it, and Wedge only reads it. LigaX's organisation enforces public access prevention on every bucket, so the
 bucket is private and the **release address is Wedge's** `https://<wedge>/api/platform/machines/releases`
 (lane 1 M8, 2026-12-21): the two list files are answered byte for byte, and an archive as a 10-minute signed
-storage link. Machines already reach Wedge and storage, so this adds no host to a firewall list. CI uploads archives and image digests to a
-separate staging bucket; the signer hashes them again, builds the list, signs it with the release key held in a KMS
+storage link. Machines already reach Wedge and storage, so this adds no host to a firewall list.
+CI keeps each native pack it built and checked as a workflow artifact (never on a pull request); the signer
+downloads those into the folder `release/publish.sh` reads, hashes them again, builds the list, signs it with the release key held in a KMS
 (which GitHub, CI and Wedge cannot use), and writes both files. The address is built into the program and set in
-Wedge's config (the exact address comes with lane 1's M8). Nothing at that address is trusted for being there:
+Wedge's config. Nothing at that address is trusted for being there:
 every reader checks the signature itself. The signer issues a fresh list about once a week, with a new serial and
 dates, so the 45-day expiry leaves several missed runs of slack. Both list objects are served with
 `Cache-Control: no-store`, so a cache in between never hands a machine an older list than the one published (it
@@ -269,6 +270,10 @@ Where the program goes: Linux and Windows copy it in `join` (`/usr/local/lib/lig
 `%ProgramFiles%\LigaX\ligax-node\`). A Mac's LaunchAgent runs it from where `join` ran it, so the script
 first moves it to `~/Library/Application Support/LigaX/bin/ligax-node`. Linux needs root, the Mac refuses sudo
 (the agent would land in root's session), and Windows needs an administrator PowerShell.
+
+**Rotation, still to build.** `publish.sh` signs with one KMS key version, so step 2 of the rotation above
+(every list signed by both keys) needs it to take two versions and `ligax-release sig` to write two
+signatures. That lands before the first rotation.
 
 **Making a release.** `release/build.sh` builds every target with one environment's values built in
 (reproducibly); the native packs come only from CI's pack jobs, which keep each archive they built and

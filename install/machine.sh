@@ -46,6 +46,9 @@ main() {
     arm64 | aarch64) arch=arm64 ;;
     *) stop "LigaX has no build for a $(uname -m) processor." ;;
   esac
+  # A Terminal opened with Rosetta reports x86_64 on Apple silicon: the Intel build would then run under
+  # Rosetta for good and never get the Mac's Metal packs.
+  if [ "$os" = darwin ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then arch=arm64; fi
   if [ "$os" = linux ] && [ "$(id -u)" -ne 0 ]; then
     stop "the service runs as root on Linux: run the command with sudo, as the LigaX screen shows it."
   fi
@@ -59,8 +62,16 @@ main() {
   set -- $line
   archive=$2 sum=$3 size=$4
 
-  work=$(mktemp -d)
-  trap 'rm -rf -- "$work"' EXIT INT TERM
+  # On Linux the work folder is beside where join puts the program, not in /tmp: a hardened server mounts
+  # /tmp noexec, and the program runs from here before join copies it.
+  if [ "$os" = linux ]; then
+    mkdir -p /usr/local/lib
+    work=$(mktemp -d /usr/local/lib/ligax-node-install.XXXXXX)
+  else
+    work=$(mktemp -d)
+  fi
+  trap 'rm -rf -- "$work"' EXIT
+  trap 'rm -rf -- "$work"; exit 130' INT TERM
   say "Downloading ligax-node $VERSION for $os-$arch ($((size / 1048576 + 1)) MB)…"
   curl -fL --proto '=https' --tlsv1.2 --retry 3 --progress-bar -o "$work/$archive" "$ADDRESS/$archive" ||
     stop "the download failed. Check this machine can reach the internet, then run the command again."

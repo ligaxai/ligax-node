@@ -277,11 +277,11 @@ var (
 	maxSerial = int64(1) << 53 // a JSON number every reader holds exactly
 )
 
-// parse decodes the list strictly and checks every rule that does not depend on the time.
 // Parse checks a list's rules without its signatures or dates: what the release tool runs on a list
 // before it is signed, so a list a machine would refuse is never published.
 func Parse(raw []byte) (*List, error) { return parse(raw) }
 
+// parse decodes the list strictly and checks every rule that does not depend on the time.
 func parse(raw []byte) (*List, error) {
 	var w wire
 	if err := protocol.DecodeStrict(raw, &w); err != nil {
