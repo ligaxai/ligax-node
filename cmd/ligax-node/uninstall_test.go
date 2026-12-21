@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ligaxai/ligax-node/internal/release"
+	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/state"
 )
 
@@ -51,5 +52,58 @@ func TestUninstallKeepsAFileItDidNotMake(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, release.HeldFile)); !os.IsNotExist(err) {
 		t.Fatalf("the program's own file was kept: %v", err)
+	}
+}
+
+// The real order uninstall runs, on a folder filled by the program's own writers: the machine's files,
+// a half-written status left by a failed write, the release list's files, and the runs/bases/packs
+// folders. Nothing may be left, so a file a package adds later fails here, not on a machine.
+func TestUninstallLeavesNothingTheProgramWrote(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ligax-node")
+	store, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Key(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMachine(state.Machine{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveStatus(state.Status{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveOrders(state.OrderLog{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetPaused(true); err != nil {
+		t.Fatal(err)
+	}
+	extra := append([]string{"status.json.tmp", "machine.key.tmp", state.LogFile}, release.Files()...)
+	for _, name := range extra {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sub := range []string{"runs", "bases", "models", "packs"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub, "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := store.Forget(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "machine.key.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("leave kept a half-written key: %v", err)
+	}
+	runs.ForgetFiles(dir, true)
+	if err := removeOwnFiles(dir); err != nil {
+		left, _ := os.ReadDir(dir)
+		var names []string
+		for _, e := range left {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("uninstall left %v: %v", names, err)
 	}
 }

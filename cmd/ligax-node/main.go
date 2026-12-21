@@ -727,12 +727,8 @@ func leave(uninstall bool) error {
 // release list it holds. `leave` keeps the list, whose serial is the floor that stops an older list being
 // taken; `uninstall` takes the program off, so it goes too. Missing one here made `uninstall` refuse the
 // folder as holding "files this program did not make" (live pass, a Mac, 2026-12-21).
-var ownFiles = []string{
-	state.LogFile, state.LogFile + ".1",
-	release.HeldFile, release.HeldFile + ".tmp",
-	release.SerialFile, release.SerialFile + ".tmp",
-	release.ReasonFile, release.ReasonFile + ".tmp",
-}
+// Each package names its own files, so a file one adds later is not missed here.
+var ownFiles = append([]string{state.LogFile, state.LogFile + ".1"}, release.Files()...)
 
 // removeOwnFiles deletes ownFiles from dir, then dir itself, which must then be empty: anything else in it
 // is not this program's to delete.

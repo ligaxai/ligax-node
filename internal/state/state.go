@@ -226,8 +226,13 @@ func (s *Store) Forget() error {
 	// The machine first: a crash part way leaves a key with no machine (join again works), never a
 	// machine with no key (every proof would fail).
 	for _, name := range []string{machineFile, keyFile, pausedFile, statusFile, ordersFile} {
-		if err := os.Remove(s.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) && first == nil {
-			first = err
+		// With the half-written copy writeFile may leave after a failed write or a crash: one of the key's
+		// would keep the old key on disk after "this machine's key is deleted", and any of them would keep
+		// `uninstall` from removing the folder (review, 2026-12-21).
+		for _, file := range []string{name, name + ".tmp"} {
+			if err := os.Remove(s.path(file)); err != nil && !errors.Is(err, os.ErrNotExist) && first == nil {
+				first = err
+			}
 		}
 	}
 	return first
