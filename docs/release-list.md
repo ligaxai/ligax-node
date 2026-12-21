@@ -118,11 +118,15 @@ for each spec any of them speaks, so none of them is left without one; a program
 
 ## What reads it, and when
 
-**Where it lives.** The release address is a public-read storage bucket whose only writer is the signer's service
-account: no CI or GitHub identity can write it, and Wedge only reads it. CI uploads archives and image digests to a
-separate staging bucket; the signer hashes them again, builds the list, signs it with the release key held in a KMS
+**Where it lives.** The release bucket's only writer is the release signer: no CI or GitHub identity can write
+it, and Wedge only reads it. LigaX's organisation enforces public access prevention on every bucket, so the
+bucket is private and the **release address is Wedge's** `https://<wedge>/api/platform/machines/releases`
+(lane 1 M8, 2026-12-21): the two list files are answered byte for byte, and an archive as a 10-minute signed
+storage link. Machines already reach Wedge and storage, so this adds no host to a firewall list.
+CI keeps each native pack it built and checked as a workflow artifact (never on a pull request); the signer
+downloads those into the folder `release/publish.sh` reads, hashes them again, builds the list, signs it with the release key held in a KMS
 (which GitHub, CI and Wedge cannot use), and writes both files. The address is built into the program and set in
-Wedge's config (the exact address comes with lane 1's M8). Nothing at that address is trusted for being there:
+Wedge's config. Nothing at that address is trusted for being there:
 every reader checks the signature itself. The signer issues a fresh list about once a week, with a new serial and
 dates, so the 45-day expiry leaves several missed runs of slack. Both list objects are served with
 `Cache-Control: no-store`, so a cache in between never hands a machine an older list than the one published (it
@@ -247,26 +251,44 @@ A Linux machine does the same for the images it pulled, by digest.
 
 ## The install script
 
-The install script is lane 1's M8 (R6.1). It stays about one screen long and public, and it checks the program
-before running it. For Linux:
-- the script requires OpenSSL 3 (Ubuntu 22.04 and later, Debian 12, RHEL 9), with no fallback to checking a hash
-  alone: on an older system it stops with a plain message pointing to the signed package;
-- the script carries the release public key;
-- it fetches the list and its signature, and checks one signature with
-  `openssl pkeyutl -verify -pubin -inkey <key.pem> -rawin -in <msg> -sigfile <sig.bin>` (OpenSSL 3), where `<msg>`
-  is `printf 'ligax-release-list\0'` followed by the list's bytes, and `<sig.bin>` is the `sig` value turned into
-  64 raw bytes (`-` → `+`, `_` → `/`, padding restored, then base64-decoded). These steps are not yet run against
-  a real list; lane 1 confirms them with the script in M8;
-- it checks the archive's SHA-256 against the list's entry for its target, and only then unpacks and runs it.
+The install scripts are lane 1's M8 (R6.1): `install/machine.sh` (Linux, Mac) and `install/machine.ps1`
+(Windows). LigaX's platform serves them from its own address at `/install/machine` and `/install/machine.ps1`,
+pinned by commit and SHA-256 (it refuses a template whose hash differs), never through a redirect.
 
-On a Mac and on Windows the installer packages are signed by Apple and Microsoft (R6a.9), and the program checks
-the list itself from its first start.
+**The platform checks the list, the script checks the download.** A Mac and Windows have no Ed25519 tool a
+script can rely on (the Mac's LibreSSL and PowerShell cannot verify one), so the script does not check the
+signature itself. The first install trusts the platform's page either way, since the script and any key it
+would carry come from there. So the platform fetches the list from the release address, checks its signature
+against the release key and its rules, and fills three values into the script: the release address, the
+current version, and one line per build, `<os>-<arch> <archive> <sha256> <size>`. Every value matches a strict
+pattern before it is written. The script downloads its build, refuses it unless its size and SHA-256 are the
+listed ones, and runs `ligax-node join`. From its first start the program checks every later list and update
+against the keys built into it. This replaces the OpenSSL 3 step drafted here before: it is no longer needed,
+and it covered Linux only.
+
+Where the program goes: Linux and Windows copy it in `join` (`/usr/local/lib/ligax-node/`,
+`%ProgramFiles%\LigaX\ligax-node\`). A Mac's LaunchAgent runs it from where `join` ran it, so the script
+first moves it to `~/Library/Application Support/LigaX/bin/ligax-node`. Linux needs root, the Mac refuses sudo
+(the agent would land in root's session), and Windows needs an administrator PowerShell.
+
+**Rotation, still to build.** `publish.sh` signs with one KMS key version, so step 2 of the rotation above
+(every list signed by both keys) needs it to take two versions and `ligax-release sig` to write two
+signatures. That lands before the first rotation.
+
+**Making a release.** `release/build.sh` builds every target with one environment's values built in
+(reproducibly); the native packs come only from CI's pack jobs, which keep each archive they built and
+checked. `release/publish.sh` builds the list from those archives (`cmd/ligax-release`, read back by
+`internal/release`), has the KMS key sign it, checks it as a machine would, and publishes the archives, then
+the signature, then the list.
 
 ## Settled with lane 1 (2026-12-20)
 
 1. The release address: a public-read bucket that only the signer writes (above); the exact address comes in M8.
+   Changed in M8: the organisation forbids public buckets, so the address is Wedge's, reading a private one.
 2. The 45-day expiry and the 6-hour fetch fit a signer that issues a list about weekly.
 3. The Linux script requires OpenSSL 3; lane 1 runs the steps above against a real signed list in M8.
+   Changed in M8 (2026-12-21, lane 2 agreed): the platform checks the list and the script checks the
+   download, on every system (above).
 4. Wedge fetches and checks the list itself, keeps its own highest serial, and uses the same codes (lane 1's M8).
    Placement treats `update_needed`, `release_list_stale` and `no_release_list` alike: no run goes to that machine.
 5. The signer publishes each native pack archive next to the list, under its archive name.

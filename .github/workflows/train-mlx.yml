@@ -7,6 +7,7 @@ name: train-mlx
 on:
   pull_request:
     paths: ["engines/train-mlx/**", "adapters/**", "engine/**", ".github/workflows/train-mlx.yml"]
+  workflow_dispatch:
   push:
     branches: [main]
     paths: ["engines/train-mlx/**", "adapters/**", "engine/**", ".github/workflows/train-mlx.yml"]
@@ -60,7 +61,7 @@ jobs:
           go test ./engine/conformance -run TestPack -v -count=1 -timeout 20m
       - name: Package (standalone Python, hash-locked wheels) and run the suite on the pack as shipped
         run: |
-          out=$(mktemp -d)
+          out="$RUNNER_TEMP/pack-out"; mkdir -p "$out"
           bash engines/train-mlx/package/package.sh "$out"
           run=$(mktemp -d)
           tar -xzf "$out"/train-mlx-*-darwin-arm64-metal.tar.gz -C "$run"
@@ -78,6 +79,14 @@ jobs:
           LIGAX_PACK_SETTINGS='{"epochs":1,"max_seq_length":128,"lora_rank":4,"max_steps":6}' \
           LIGAX_PACK_ENV="[\"TRAIN_MLX_ALLOW_CPU=${TRAIN_MLX_ALLOW_CPU:-0}\"]" \
           go test ./engine/conformance -run TestPack -v -count=1 -timeout 20m
+      - name: Keep the pack for the release (docs/release-list.md; release/publish.sh signs only what CI built)
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pack-train-mlx-darwin-arm64-metal
+          path: ${{ runner.temp }}/pack-out/train-mlx-*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
 
   mlx-vs-peft:
     # R6a.4 at its root: train-mlx trains, the converter writes PEFT, and mlx-lm running the original adapter must
