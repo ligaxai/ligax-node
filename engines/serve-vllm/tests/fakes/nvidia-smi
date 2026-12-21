@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+# A card with 24 GiB, 20 GiB free (MiB, as nvidia-smi prints them).
+import os
+print(os.environ.get("FAKE_GPU", "24576, 20480"))

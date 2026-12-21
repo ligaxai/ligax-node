@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""A stand-in for `vllm serve`: records how it was started (args.json in the base folder), then answers
+/health and the chat route on the socket or port it was given. FAKE_VLLM=crash ends it before it is ready;
+FAKE_VLLM=oom prints vLLM's out-of-memory line first."""
+import http.server
+import json
+import os
+import signal
+import socketserver
+import sys
+
+argv = sys.argv[1:]
+assert argv[0] == "serve"
+base = argv[1]
+
+
+def opt(name):
+    return argv[argv.index(name) + 1] if name in argv else None
+
+
+loras = []
+if "--lora-modules" in argv:
+    i = argv.index("--lora-modules") + 1
+    while i < len(argv) and not argv[i].startswith("--"):
+        loras.append(argv[i].split("=", 1)[0])
+        i += 1
+env = {k: v for k, v in os.environ.items() if k.startswith(("VLLM_", "HF_", "TRANSFORMERS_", "DO_NOT"))}
+with open(os.path.join(base, "args.json"), "w") as f:
+    json.dump({"argv": argv, "env": env}, f)
+mode = os.environ.get("FAKE_VLLM", "")
+if mode == "oom":
+    print("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB", flush=True)
+    sys.exit(1)
+if mode == "crash":
+    sys.exit(3)
+names = {opt("--served-model-name"), *loras}
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        self.send_response(200 if self.path == "/health" else 404)
+        self.end_headers()
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(n))
+        if self.path != "/v1/chat/completions" or body.get("model") not in names:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n')
+
+
+class Unix(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def get_request(self):
+        req, _ = super().get_request()
+        return req, ("model", 0)
+
+
+class TCP(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+srv = Unix(opt("--uds"), H) if opt("--uds") else TCP((opt("--host"), int(opt("--port"))), H)
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+srv.serve_forever()

@@ -321,15 +321,20 @@ func (m *Manager) Due(ctx context.Context) {
 }
 
 // testPacks are the packs whose self-test may run here: trainers, unless the machine's own policy allows
-// no training (R1.7). Servers prove `run` once serving is carried out (M5); until then none is tested.
+// no training (R1.7); servers, unless it allows no chat, on a launcher that serves (M5c: Linux), and not while
+// the model server holds the GPU (it is proving run already).
 func (m *Manager) testPacks() []string {
 	var out []string
 	var l *protocol.Limits
 	if m.Limits != nil {
 		l = m.Limits()
 	}
+	_, serves := m.Launcher.(serveLauncher)
 	for _, eng := range sortedKeys(m.packs()) {
-		if strings.HasPrefix(eng, "train-") && (l == nil || !l.NoTraining) {
+		switch {
+		case strings.HasPrefix(eng, "train-") && (l == nil || !l.NoTraining):
+			out = append(out, eng)
+		case strings.HasPrefix(eng, "serve-") && serves && (l == nil || !l.NoChat) && len(m.ServeInUse()) == 0:
 			out = append(out, eng)
 		}
 	}
@@ -353,6 +358,7 @@ func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut
 	var failed *engine.Event
 	for _, eng := range m.testPacks() {
 		var best *float64
+		var wordMS *int
 		if floor != nil && strings.HasPrefix(eng, "train-") {
 			v := *floor
 			best = &v
@@ -364,6 +370,16 @@ func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut
 			dir := m.baseDir(b.RepoID, b.Revision)
 			req := []map[string]any{{"repo_id": b.RepoID, "revision": b.Revision, "path": dir, "params_b": b.ParamsB}}
 			res, ev := m.selftestPack(ctx, eng, m.pack(eng), req, []Mount{{Path: dir}})
+			if server := strings.HasPrefix(eng, "serve-"); server && ev == nil {
+				// A server proves run, and only with the size it ran and a first word it measured (SPEC).
+				if !slices.Contains(res.Proved, "run") || res.RunUpToB == nil || *res.RunUpToB <= 0 ||
+					res.FirstWordMS == nil || *res.FirstWordMS <= 0 {
+					break
+				}
+				best = maxSize(best, res.RunUpToB, b.ParamsB)
+				wordMS = res.FirstWordMS
+				continue
+			}
 			if ctx.Err() != nil {
 				return out, true, false
 			}
@@ -388,7 +404,11 @@ func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut
 			}
 			best = maxSize(best, res.TrainUpToB, b.ParamsB)
 		}
-		if best != nil {
+		if best != nil && strings.HasPrefix(eng, "serve-") {
+			proved["run"] = true
+			out.RunUpToB = maxSize(out.RunUpToB, best, math.Inf(1))
+			out.FirstWordMS = wordMS // the largest base's: the slowest first word Wedge may count on
+		} else if best != nil {
 			proved["train"] = true
 			out.TrainUpToB = maxSize(out.TrainUpToB, best, math.Inf(1))
 		}
@@ -474,7 +494,20 @@ func (m *Manager) selftestPack(
 	name := "ligax-selftest-" + eng
 	m.Launcher.Remove(name)
 	defer m.Launcher.Remove(name)
-	cmd, err := m.Launcher.Command(image, name, mounts)
+	var socket string
+	command := m.Launcher.Command
+	if sl, ok := m.Launcher.(serveLauncher); ok && strings.HasPrefix(eng, "serve-") {
+		// A server measures through a socket in its own folder, as it serves (engine/SPEC.md).
+		dir := m.socketDir() + "-test"
+		_ = os.RemoveAll(dir)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fail("This machine could not start the " + eng + " engine.")
+		}
+		defer os.RemoveAll(dir)
+		mounts = append(mounts, Mount{Path: dir, Write: true})
+		socket, command = filepath.Join(dir, "chat.sock"), sl.ServeCommand
+	}
+	cmd, err := command(image, name, mounts)
 	if err == nil {
 		if p, ok := m.Launcher.(interface{ Prepare([]Mount) error }); ok {
 			err = p.Prepare(mounts)
@@ -485,6 +518,9 @@ func (m *Manager) selftestPack(
 		return fail("This machine could not start the " + eng + " engine.")
 	}
 	req := map[string]any{"v": 1, "bases": bases, "agent_message_tokens": agentMessageTokens}
+	if socket != "" {
+		req["socket"] = socket
+	}
 	limit := m.memoryCap()
 	if limit > 0 {
 		req["memory_cap_bytes"] = limit

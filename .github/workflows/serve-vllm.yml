@@ -1,0 +1,64 @@
+name: serve-vllm
+
+# The model server pack: its own tests and the SPEC conformance suite in socket mode, against a stand-in vLLM and
+# nvidia-smi (engines/serve-vllm/tests/fakes): no GPU and no model. The GPU pass runs on a LigaX box (README).
+on:
+  pull_request:
+    paths: ["engines/serve-vllm/**", "engine/**", ".github/workflows/serve-vllm.yml"]
+  push:
+    branches: [main]
+    paths: ["engines/serve-vllm/**", "engine/**", ".github/workflows/serve-vllm.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: serve-vllm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Pack tests (standard library only)
+        working-directory: engines/serve-vllm
+        run: python3.12 -m unittest discover -s tests -t . -v
+      - name: Conformance (engine/SPEC.md), socket mode
+        run: |
+          base=$(mktemp -d /tmp/cbXXXX) && echo '{"max_position_embeddings":4096}' > "$base/config.json"
+          sock=$(mktemp -d /tmp/ckXXXX)
+          LIGAX_PACK='["python3.12","-B","-m","serve_vllm"]' \
+          LIGAX_PACK_BASE="{\"repo_id\":\"t/tiny\",\"revision\":\"0000000000000000000000000000000000000000\",\"path\":\"$base\",\"params_b\":0.001}" \
+          LIGAX_PACK_ENV="[\"PYTHONPATH=$PWD/engines/serve-vllm\",\"PATH=$PWD/engines/serve-vllm/tests/fakes:/usr/bin:/bin\",\"LIGAX_EXEC_CACHE=$sock\"]" \
+          LIGAX_PACK_SOCKET="$sock/chat.sock" \
+          go test ./engine/conformance -run TestPack -v -count=1 -timeout 10m
+
+  image:
+    # The vLLM image is many GB, so the runner's unused tools go first. Publishing comes with the registry (M4-D1)
+    # and the signed release list (M8).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Room for the vLLM image
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune --all --force
+          df -h /
+      - name: Build linux/amd64, and describe with no GPU and no network
+        working-directory: engines/serve-vllm
+        run: |
+          docker build --platform linux/amd64 -f package/Dockerfile -t serve-vllm:ci .
+          docker run -i --rm --read-only --tmpfs /tmp --network none --cap-drop ALL --security-opt no-new-privileges \
+            serve-vllm:ci describe <<< '{"v":1}' | tee /tmp/describe.json
+          grep -q '"name":"serve-vllm"' /tmp/describe.json

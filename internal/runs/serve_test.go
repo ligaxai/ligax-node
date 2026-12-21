@@ -26,6 +26,10 @@ import (
 func fakeServer() {
 	in := bufio.NewReader(os.Stdin)
 	line, _ := in.ReadString('\n')
+	if len(os.Args) > 2 && os.Args[2] == "selftest" {
+		fakeServerSelftest(line)
+		return
+	}
 	var req struct {
 		Base struct {
 			Path string `json:"path"`
@@ -100,6 +104,22 @@ func fakeServer() {
 	defer cancel()
 	_ = srv.Shutdown(ctx) // answers in flight finish first, as SPEC asks
 	running.Wait()
+}
+
+// fakeServerSelftest proves run through its socket; it claims more than its base, which the program caps.
+func fakeServerSelftest(line string) {
+	var req struct {
+		Socket string `json:"socket"`
+		Bases  []struct {
+			ParamsB float64 `json:"params_b"`
+		} `json:"bases"`
+	}
+	if json.Unmarshal([]byte(line), &req) != nil || req.Socket == "" || len(req.Bases) == 0 {
+		fmt.Println(`{"v":1,"t":"error","code":"selftest_failed","reason":"other","detail":"no socket"}`)
+		os.Exit(1)
+	}
+	fmt.Printf(`{"v":1,"t":"result","proved":["run"],"train_up_to_b":null,"run_up_to_b":%v,"first_word_ms":850}`+"\n",
+		req.Bases[0].ParamsB+10)
 }
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -523,5 +543,31 @@ func TestLeavingLigaXStopsTheServerAndDeletesItsModels(t *testing.T) {
 	}
 	if ms := r.m.ServeInUse(); len(ms) != 0 {
 		t.Fatalf("still serving: %v", ms)
+	}
+}
+
+func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *testing.T) {
+	r := newRig(t, "ok")
+	sock, err := os.MkdirTemp("/tmp", "lx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sock) })
+	r.m.Launcher, r.m.Packs, r.m.SocketDir = &serveLauncherFake{}, map[string]string{"serve-vllm": vllmPack}, filepath.Join(sock, "s")
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_700_000), "config.json": []byte(`{}`)})
+	if code := r.m.Prepare(context.Background(), p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State != "running" })
+	r.m.Wait()
+	s := selftestOf(t, r.m)
+	if s.State != "passed" || len(s.Proved) != 1 || s.Proved[0] != "run" || s.RunUpToB == nil || *s.RunUpToB != 1.7 ||
+		s.FirstWordMS == nil || *s.FirstWordMS != 850 || s.TrainUpToB != nil {
+		t.Fatalf("got %+v", s)
+	}
+	// No chat allowed: the server is not tested.
+	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{NoChat: true} }
+	if got := r.m.testPacks(); len(got) != 0 {
+		t.Fatalf("tested under no_chat: %v", got)
 	}
 }
