@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -275,7 +276,8 @@ func TestAnUpdateIsDownloadedCheckedAndSwitchedTo(t *testing.T) {
 	if p == nil || p.OrderID != "o-1" || p.From != "1.3.2" || p.Starts != 0 || len(p.KeepPacks) != 1 {
 		t.Fatalf("pending %+v", p)
 	}
-	if fi, err := os.Stat(ProgramPath(f.dir, "1.4.0")); err != nil || fi.Mode().Perm() != 0o755 {
+	// Windows keeps no execute bit: there the build only has to be there.
+	if fi, err := os.Stat(ProgramPath(f.dir, "1.4.0")); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o755) {
 		t.Fatalf("program %v %v", fi, err)
 	}
 	if exists(filepath.Join(f.dir, ProgramsDir), "1.4.0.part") || exists(filepath.Join(f.dir, ProgramsDir, "1.4.0"), "ligax-node-1.4.0-linux-amd64.tar.gz") {
