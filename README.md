@@ -67,6 +67,9 @@ LigaX may do nothing until it is fixed, never "no limits".
 no_training: true      # true or false
 no_chat: false
 memory_cap_gb: 8       # the most memory LigaX's work may hold
+# Other programs' model servers LigaX may show with their health, never start or stop. Each is
+# asked one GET at its address on this machine (127.0.0.1 or ::1); only its name and state are sent.
+other_models: muse-glimmer=http://127.0.0.1:8001/health, qwen3-vl=http://127.0.0.1:8005/v1/models
 ```
 
 ## Develop

@@ -8,6 +8,8 @@
 //	no_training: true
 //	no_chat: false
 //	memory_cap_gb: 8
+//	# other programs' model servers LigaX may show (never control), each by a local address
+//	other_models: muse-glimmer=http://127.0.0.1:8001/health, qwen3-vl=http://127.0.0.1:8005/v1/models
 package policy
 
 import (
@@ -18,7 +20,10 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"net"
+	"net/url"
 	"os"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -51,9 +56,43 @@ type Error struct {
 func (e *Error) Error() string { return "policy " + e.Path + ": " + e.Err.Error() }
 func (e *Error) Unwrap() error { return e.Err }
 
+// Other is another program's model server the administrator lists, so LigaX can show it and its
+// health (wedge-machines-v1 `started_by_ligax: false`). LigaX never starts, stops or looks for one.
+type Other struct {
+	Name string
+	URL  string // http on this machine only (a loopback address): it is asked "are you up?" and nothing else
+}
+
+// maxOthers keeps the line short and the health checks few.
+const maxOthers = 8
+
+// otherName is how a listed model is called: no slash, so it can never be taken for a model server LigaX
+// started (those are named by their base's owner/name).
+var otherName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
 // Load reads the file at path. No file: no limits (nil). A file that does not parse: an error that
 // names the line.
 func Load(path string) (*protocol.Limits, error) {
+	lim, _, err := LoadAll(path)
+	return lim, err
+}
+
+// LoadAll reads the file's limits and its other_models. No file: neither.
+func LoadAll(path string) (*protocol.Limits, []Other, error) {
+	b, err := read(path)
+	if b == nil || err != nil {
+		return nil, nil, err
+	}
+	lim, others, err := ParseAll(b)
+	if err != nil {
+		// Parse's own words name a line and a setting, never anything from outside the file's keys.
+		return nil, nil, &Error{path, err.Error(), err}
+	}
+	return lim, others, nil
+}
+
+// read is the file's bytes; nil and no error when there is no file.
+func read(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -70,18 +109,24 @@ func Load(path string) (*protocol.Limits, error) {
 		big := fmt.Errorf("larger than %d KiB", maxFile>>10)
 		return nil, &Error{path, big.Error(), big}
 	}
-	lim, err := Parse(b)
-	if err != nil {
-		// Parse's own words name a line and a setting, never anything from outside the file's keys.
-		return nil, &Error{path, err.Error(), err}
+	if b == nil {
+		b = []byte{} // an empty file is a file: no limits, but not "no file"
 	}
-	return lim, nil
+	return b, nil
 }
 
 // Parse reads the file's text. Every line is blank, a comment, or one known key; a key may appear
 // once. An empty file, or one that only says false, means no limits (nil).
 func Parse(text []byte) (*protocol.Limits, error) {
+	lim, _, err := ParseAll(text)
+	return lim, err
+}
+
+// ParseAll is Parse with the file's other_models. A wrong other_models line is an error like any
+// other: the administrator meant something by it.
+func ParseAll(text []byte) (*protocol.Limits, []Other, error) {
 	var lim protocol.Limits
+	var others []Other
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(bytes.NewReader(text))
 	for n := 1; sc.Scan(); n++ {
@@ -92,17 +137,17 @@ func Parse(text []byte) (*protocol.Limits, error) {
 		key, value, ok := strings.Cut(line, ":")
 		key, value = strings.TrimSpace(key), unquote(strings.TrimSpace(value))
 		if !ok || key == "" || value == "" {
-			return nil, fmt.Errorf("line %d: write it as key: value", n)
+			return nil, nil, fmt.Errorf("line %d: write it as key: value", n)
 		}
 		if seen[key] {
-			return nil, fmt.Errorf("line %d: %s is set twice", n, key)
+			return nil, nil, fmt.Errorf("line %d: %s is set twice", n, key)
 		}
 		seen[key] = true
 		switch key {
 		case "no_training", "no_chat":
 			on, err := boolean(value)
 			if err != nil {
-				return nil, fmt.Errorf("line %d: %s must be true or false", n, key)
+				return nil, nil, fmt.Errorf("line %d: %s must be true or false", n, key)
 			}
 			if key == "no_training" {
 				lim.NoTraining = on
@@ -113,24 +158,65 @@ func Parse(text []byte) (*protocol.Limits, error) {
 			gb, err := strconv.ParseFloat(value, 64)
 			// The cap is GiB; 4096 GiB is far past any machine and keeps the bytes in range.
 			if err != nil || math.IsNaN(gb) || gb <= 0 || gb > 4096 {
-				return nil, fmt.Errorf("line %d: memory_cap_gb must be a number of GiB above 0", n)
+				return nil, nil, fmt.Errorf("line %d: memory_cap_gb must be a number of GiB above 0", n)
 			}
 			lim.MemoryCap = int64(gb * (1 << 30))
 			if lim.MemoryCap < 1<<20 {
 				// Rounded to nothing it would read as "no cap": the opposite of what was written.
-				return nil, fmt.Errorf("line %d: memory_cap_gb is too small to run anything", n)
+				return nil, nil, fmt.Errorf("line %d: memory_cap_gb is too small to run anything", n)
 			}
+		case "other_models":
+			list, err := parseOthers(value)
+			if err != nil {
+				return nil, nil, fmt.Errorf("line %d: other_models: %v", n, err)
+			}
+			others = list
 		default:
-			return nil, fmt.Errorf("line %d: %s is not a setting (no_training, no_chat, memory_cap_gb)", n, key)
+			return nil, nil, fmt.Errorf(
+				"line %d: %s is not a setting (no_training, no_chat, memory_cap_gb, other_models)", n, key)
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if lim == (protocol.Limits{}) {
-		return nil, nil
+		return nil, others, nil
 	}
-	return &lim, nil
+	return &lim, others, nil
+}
+
+// parseOthers reads "name=url, name=url". Each url is plain http to a loopback address written as one
+// (127.0.0.1, ::1): the program asks it one question and never reaches past this machine, so no name
+// is looked up and no other host can be named.
+func parseOthers(value string) ([]Other, error) {
+	var out []Other
+	seen := map[string]bool{}
+	for _, item := range strings.Split(value, ",") {
+		name, raw, ok := strings.Cut(strings.TrimSpace(item), "=")
+		name, raw = strings.TrimSpace(name), strings.TrimSpace(raw)
+		if !ok || name == "" || raw == "" {
+			return nil, errors.New("write each as name=http://127.0.0.1:port/path, separated by commas")
+		}
+		if !otherName.MatchString(name) {
+			return nil, fmt.Errorf("%q: a name is letters, digits, dot, dash or underscore, up to 64", name)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("%s is listed twice", name)
+		}
+		seen[name] = true
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "http" || u.User != nil || u.Host == "" {
+			return nil, fmt.Errorf("%s: the address must be http://127.0.0.1:port/path", name)
+		}
+		if ip := net.ParseIP(u.Hostname()); ip == nil || !ip.IsLoopback() {
+			return nil, fmt.Errorf("%s: the address must be on this machine (127.0.0.1 or ::1)", name)
+		}
+		out = append(out, Other{Name: name, URL: u.String()})
+	}
+	if len(out) > maxOthers {
+		return nil, fmt.Errorf("at most %d models", maxOthers)
+	}
+	return out, nil
 }
 
 // stripComment drops a "#" comment that starts a line or follows a space, as YAML does.
