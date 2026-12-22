@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ligaxai/ligax-node/internal/boxlock"
 	"github.com/ligaxai/ligax-node/protocol"
 )
 
@@ -82,6 +83,32 @@ type File struct {
 	// Only the administrator's file sets it, never Wedge or the environment: what decides whether this
 	// machine trains twice at once must not be steerable from outside it.
 	BoxTrainLock string
+}
+
+// Effective is the limits this machine works under now: the file's, and no training while the box training
+// lock it names cannot be used (lockProblem says why, in words that may be sent to LigaX; "" when there is
+// none). A lock this program cannot take would guard nothing, so it fails closed, like a broken file; chat is
+// not locked, so it stays as the file says.
+func (f *File) Effective() (lim *protocol.Limits, lockProblem string) {
+	lim = f.Limits
+	if f.BoxTrainLock == "" {
+		return lim, ""
+	}
+	err := boxlock.Usable(f.BoxTrainLock)
+	if err == nil {
+		return lim, ""
+	}
+	lockProblem = "the file cannot be opened"
+	var be *boxlock.Error
+	if errors.As(err, &be) {
+		lockProblem = be.Reason
+	}
+	l := protocol.Limits{NoTraining: true}
+	if lim != nil {
+		l = *lim
+		l.NoTraining = true
+	}
+	return &l, lockProblem
 }
 
 // Load reads the file at path. No file: no limits (nil). A file that does not parse: an error that

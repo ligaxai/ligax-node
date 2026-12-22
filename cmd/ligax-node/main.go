@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/ligaxai/ligax-node/internal/agent"
+	"github.com/ligaxai/ligax-node/internal/boxlock"
 	"github.com/ligaxai/ligax-node/internal/check"
 	"github.com/ligaxai/ligax-node/internal/guard"
 	"github.com/ligaxai/ligax-node/internal/host"
@@ -378,12 +379,21 @@ func run() error {
 		Token: func(ctx context.Context) (string, error) { return client.Token(ctx, m.MachineID, key) },
 		Log:   log, Memory: host.Meminfo, Free: host.DiskFree, ReservePct: guard.DefaultReservePct,
 		Limits: func() *protocol.Limits {
-			l, err := policy.Load(policy.Path())
+			f, err := policy.LoadFile(policy.Path())
 			if err != nil {
 				return &protocol.Limits{NoTraining: true, NoChat: true} // broken: allow nothing (R1.7)
 			}
+			l, _ := f.Effective() // no training while the box lock it names cannot be used (D14)
 			return l
 		},
+		// Read from the policy file at each take, never from Wedge or the environment (D14).
+		TrainLock: &boxlock.Lock{Path: func() (string, error) {
+			f, err := policy.LoadFile(policy.Path())
+			if err != nil {
+				return "", err
+			}
+			return f.BoxTrainLock, nil
+		}},
 		Paused:    store.Paused,
 		KeepAwake: host.KeepAwake,
 		OnMains:   host.OnMains,
@@ -794,9 +804,18 @@ func status() error {
 	if store.Paused() {
 		fmt.Println("Paused on this machine: no new work is taken. `ligax-node resume` takes work again.")
 	}
-	if lim, err := policy.Load(policy.Path()); err != nil {
+	if f, err := policy.LoadFile(policy.Path()); err != nil {
 		fmt.Println("Policy file:", err, "— LigaX is allowed nothing until it is fixed.")
-	} else if lim != nil {
+	} else if lim, problem := f.Effective(); lim != nil || f.BoxTrainLock != "" {
+		switch {
+		case problem != "":
+			fmt.Println("Box training lock:", problem, "— LigaX trains nothing here until it is fixed.")
+		case f.BoxTrainLock != "":
+			fmt.Println("Box training lock: on — this program trains only while no other LigaX program here does.")
+		}
+		if lim == nil {
+			return nil
+		}
 		fmt.Printf("Limited by this machine's policy: no training %t, no chat %t", lim.NoTraining, lim.NoChat)
 		if lim.MemoryCap > 0 {
 			fmt.Printf(", memory cap %.1f GiB", float64(lim.MemoryCap)/(1<<30))
