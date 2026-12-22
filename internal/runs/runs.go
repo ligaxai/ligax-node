@@ -79,8 +79,8 @@ type Manager struct {
 	// waits while it is high. Nil, or nil returned: not known, which holds nothing back.
 	CPULoad func() *float64
 	// MayTest is Wedge's last word on whether this machine may run its self-test (M7d `may_test`): false
-	// for a workspace's machine whose check nobody allowed, or one withdrawn. Nil, or an answer without
-	// it, allows (an older Wedge).
+	// for a workspace's machine whose check nobody allowed, or one withdrawn, and until Wedge's first
+	// answer since the program started (agent.MayTest). Nil allows (tests).
 	MayTest func() bool
 	// SocketDir, when set, is where the model server's socket folder goes instead of the state folder (tests:
 	// a Unix socket's path is limited to about 100 bytes).
