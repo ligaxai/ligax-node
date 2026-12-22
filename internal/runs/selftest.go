@@ -152,9 +152,6 @@ func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 	}
 	fctx, cancel := context.WithCancel(ctx)
 	m.fetch, m.stopFetch = baseName(p.Base), cancel
-	// Wedge sends a prepare when someone asked for the check (Allow, or a run that needs the base), even
-	// for a base already held: the test after it is waited on, so it does not wait for a quiet machine.
-	m.askedTest = true
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
@@ -162,9 +159,20 @@ func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 		// is not: it measures this machine, and a throttled test would under-report it.
 		var ok bool
 		inBackground(func() { ok = m.fetchBase(fctx, p.Base) })
+		// Wedge sends a prepare when someone asked for the check (Allow, or a run that needs the base), even
+		// for a base already held: the test of the machine as it now is, is waited on, and does not wait
+		// for a quiet machine. Kept for that key until its result is saved, so a test cut short or held back
+		// keeps it, and a later update (another key) is nobody's ask.
+		var asked string
+		if ok {
+			asked, _, _ = m.keys(ctx)
+		}
 		m.mu.Lock()
 		cancel()
 		m.fetch, m.stopFetch = "", nil
+		if asked != "" {
+			m.askedKey = asked
+		}
 		m.mu.Unlock()
 		if ok {
 			m.Due(ctx)
@@ -341,6 +349,9 @@ func (m *Manager) Due(ctx context.Context) {
 	if m.barred() {
 		return // a self-test runs packs: not while the list allows this program no work
 	}
+	if m.MayTest != nil && !m.MayTest() {
+		return // M7d: a workspace's machine whose check nobody allowed (or was withdrawn) tests nothing
+	}
 	if m.Paused != nil && m.Paused() || m.onBattery() {
 		return
 	}
@@ -367,8 +378,8 @@ func (m *Manager) Due(ctx context.Context) {
 		}
 		if !s.retryDue() && !(s.RunOwed && m.serverIdle()) {
 			m.mu.Lock()
-			if m.fetch == "" {
-				m.askedTest = false // what was asked for is proved already: a later update is nobody's ask
+			if m.fetch == "" && m.askedKey == key {
+				m.askedKey = "" // what was asked for is proved already
 			}
 			m.mu.Unlock()
 			return
@@ -385,10 +396,10 @@ func (m *Manager) Due(ctx context.Context) {
 	if m.gone || m.cur != nil || m.chore != "" || m.fetch != "" || ctx.Err() != nil {
 		return // a download changes the bases: the test runs once it ends (Prepare calls Due again)
 	}
-	if !asked && !m.askedTest && !m.quietEnough(machine) {
+	if !asked && m.askedKey != key && !m.quietEnough(machine) {
 		return
 	}
-	m.busySince, m.busyLast, m.busyKey, m.askedTest = time.Time{}, time.Time{}, "", false
+	m.busySince, m.busyLast, m.busyKey = time.Time{}, time.Time{}, ""
 	// Cut short for want of memory lately: the owner is using it. Not every heartbeat: each try trains.
 	if !m.cutAt.IsZero() && time.Since(m.cutAt) < cutAgainAfter {
 		return
@@ -439,6 +450,8 @@ func (m *Manager) Due(ctx context.Context) {
 		}
 		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Machine: machine, Bases: bases, Result: res, Partial: partial, RunOwed: owed, Run: run}); err != nil {
 			m.Log.Error("self-test not saved", "error", err.Error())
+		} else if m.askedKey == key {
+			m.askedKey = "" // answered
 		}
 		m.Log.Info("self-test", "state", res.State, "proved", strings.Join(res.Proved, ","))
 	}()

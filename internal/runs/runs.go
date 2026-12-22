@@ -77,6 +77,10 @@ type Manager struct {
 	// CPULoad is the machine's load over the last minute per processor (host.Load): a test nobody asked for
 	// waits while it is high. Nil, or nil returned: not known, which holds nothing back.
 	CPULoad func() *float64
+	// MayTest is Wedge's last word on whether this machine may run its self-test (M7d `may_test`): false
+	// for a workspace's machine whose check nobody allowed, or one withdrawn. Nil, or an answer without
+	// it, allows (an older Wedge).
+	MayTest func() bool
 	// SocketDir, when set, is where the model server's socket folder goes instead of the state folder (tests:
 	// a Unix socket's path is limited to about 100 bytes).
 	SocketDir string
@@ -111,7 +115,7 @@ type Manager struct {
 	busySince time.Time // when a test nobody asked for began waiting for a quiet machine (quietEnough)
 	busyLast  time.Time // the last busy reading: a gap over busyGap starts the wait again
 	busyKey   string    // the machine key the wait is for
-	askedTest bool      // a prepare was taken: the next test is waited on, not held for a quiet machine
+	askedKey  string    // the key a prepare's test is for: waited on, so not held for a quiet machine
 
 	// Hardware names the machine's GPUs and memory (main: host.System and Memory), read at most every
 	// hwEvery: a self-test proved on other hardware is not sent. Nil: not part of the key (tests).
