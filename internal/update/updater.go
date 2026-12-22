@@ -227,7 +227,6 @@ func (u *Updater) carry(ctx context.Context, orderID string, until time.Time, a 
 		u.switchLocked()
 		return
 	}
-	u.working, u.state = "", nil
 	code := CodeFailed
 	var de downloadError
 	if errors.As(err, &de) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
@@ -235,17 +234,19 @@ func (u *Updater) carry(ctx context.Context, orderID string, until time.Time, a 
 	}
 	u.log().Warn("update failed", "to", a.Version, "order_id", orderID, "code", code, "error", err.Error())
 	now := u.now().UTC()
+	if code == CodeFailed {
+		// Only the build's own failure is news for a day: a broken download is tried again by a new order.
+		_ = writeJSON(filepath.Join(u.Dir, FailedFile), failed{To: a.Version, Code: code, At: now,
+			Detail: err.Error(), Logged: true})
+	}
+	// The result last: it is what the agent reports, so everything else about the failure is in place first.
 	if e := writeJSON(filepath.Join(u.Dir, ResultFile), Result{OrderID: orderID, To: a.Version, Code: code,
 		Detail: err.Error(), At: now, Until: until}); e != nil {
 		// Not lost: the order is in the log as carried out, and a version other than this one is refused if
 		// Wedge sends it again (Outcome).
 		u.log().Error("the failed update could not be recorded", "error", e.Error())
 	}
-	if code == CodeFailed {
-		// Only the build's own failure is news for a day: a broken download is tried again by a new order.
-		_ = writeJSON(filepath.Join(u.Dir, FailedFile), failed{To: a.Version, Code: code, At: now,
-			Detail: err.Error(), Logged: true})
-	}
+	u.working, u.state = "", nil
 }
 
 // install downloads, unpacks and checks the build, then switches to it on disk. Every step before the last

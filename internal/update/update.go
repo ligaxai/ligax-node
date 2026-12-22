@@ -245,15 +245,25 @@ func rollBack(dir string, p *Pending, to, detail string, now time.Time) error {
 			err = remove(filepath.Join(dir, CurrentFile))
 		}
 	}
+	// update-failed before update-result: the result is the last word, what the next program reports.
+	var last failed
+	fresh := false
+	if ok, e := readJSON(filepath.Join(dir, FailedFile), &last); ok && e == nil && p == nil && now.Sub(last.At) < time.Minute {
+		// The launcher's second look, going back once more from prev with no order of its own: the first
+		// failure, a moment ago, is the one worth showing.
+		fresh = true
+	}
+	if !fresh {
+		f := failed{To: to, Code: CodeFailed, At: now.UTC(), Detail: detail}
+		if e := writeJSON(filepath.Join(dir, FailedFile), f); e != nil && err == nil {
+			err = e
+		}
+	}
 	if p != nil {
 		r := Result{OrderID: p.OrderID, To: to, Code: CodeFailed, Detail: detail, At: now.UTC(), Until: p.Until}
 		if e := writeJSON(filepath.Join(dir, ResultFile), r); e != nil && err == nil {
 			err = e
 		}
-	}
-	f := failed{To: to, Code: CodeFailed, At: now.UTC(), Detail: detail}
-	if e := writeJSON(filepath.Join(dir, FailedFile), f); e != nil && err == nil {
-		err = e
 	}
 	if e := remove(filepath.Join(dir, PendingFile)); e != nil && err == nil {
 		err = e
