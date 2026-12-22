@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -39,6 +41,43 @@ type fetcher struct {
 	HTTP  *http.Client
 	Free  func(dir string) *uint64
 	Sleep func(ctx context.Context, d time.Duration) error
+	// Got, if set, is told each piece written as it arrives, and handed back what a failed try had
+	// written (a negative count), so the bytes it adds up are those of the file as it stands.
+	Got func(n int64)
+}
+
+func (f *fetcher) got(n int64) {
+	if f.Got != nil && n != 0 {
+		f.Got(n)
+	}
+}
+
+// size is a file's length, asked for with a one-byte range so nothing else is downloaded; -1 when storage
+// does not say. Only for showing progress: the download itself checks every byte by hash.
+func (f *fetcher) size(ctx context.Context, link string) int64 {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	if err != nil {
+		return -1
+	}
+	req.Header.Set("Range", "bytes=0-0")
+	res, err := f.HTTP.Do(req)
+	if err != nil {
+		return -1
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusPartialContent:
+		// "bytes 0-0/12345"
+		_, total, ok := strings.Cut(res.Header.Get("Content-Range"), "/")
+		if n, err := strconv.ParseInt(strings.TrimSpace(total), 10, 64); ok && err == nil && n >= 0 {
+			return n
+		}
+	case http.StatusOK: // the range was ignored: the length is the whole file's, and the body is left unread
+		if res.ContentLength >= 0 {
+			return res.ContentLength
+		}
+	}
+	return -1
 }
 
 // fetch puts link's content at dest if its SHA-256 is want. A file already there with that hash's
@@ -91,16 +130,19 @@ func (f *fetcher) once(ctx context.Context, link, want, dest string) error {
 		return err
 	}
 	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(out, h, &roomCheck{f: f, dir: dir}), res.Body)
+	counted := &counter{f: f}
+	_, err = io.Copy(io.MultiWriter(out, h, &roomCheck{f: f, dir: dir}, counted), res.Body)
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		os.Remove(part)
+		f.got(-counted.n)
 		return err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != want {
 		os.Remove(part)
+		f.got(-counted.n)
 		return errBadHash
 	}
 	if err := os.Rename(part, dest); err != nil {
@@ -133,6 +175,18 @@ func (r *roomCheck) Write(p []byte) (int, error) {
 	if r.written>>28 != before>>28 && !r.f.room(r.dir, 0) {
 		return 0, errLowDisk
 	}
+	return len(p), nil
+}
+
+// counter tells the fetcher's Got what arrives, and keeps the sum so a failed try can be handed back.
+type counter struct {
+	f *fetcher
+	n int64
+}
+
+func (c *counter) Write(p []byte) (int, error) {
+	c.n += int64(len(p))
+	c.f.got(int64(len(p)))
 	return len(p), nil
 }
 

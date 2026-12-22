@@ -5,10 +5,13 @@ import "encoding/json"
 // These are read loosely: an unknown field is ignored (SPEC "Rules" 2). Only orders are strict.
 
 type System struct {
-	OS           string `json:"os"`
-	OSName       string `json:"os_name"` // what a person reads: "Ubuntu 24.04", "macOS 15.2", "Windows 11"
-	Arch         string `json:"arch"`
-	GPU          string `json:"gpu,omitempty"`
+	OS     string `json:"os"`
+	OSName string `json:"os_name"` // what a person reads: "Ubuntu 24.04", "macOS 15.2", "Windows 11"
+	Arch   string `json:"arch"`
+	GPU    string `json:"gpu,omitempty"`
+	// GPUDriver is the NVIDIA driver version ("580.95.05"); left out without one. Wedge tells a person
+	// before anything is downloaded that a driver older than the packs need cannot run them (M7d).
+	GPUDriver    string `json:"gpu_driver,omitempty"`
 	SharedMemory *bool  `json:"shared_memory"`
 	IsLaptop     *bool  `json:"is_laptop"`
 }
@@ -80,6 +83,8 @@ type Heartbeat struct {
 	Models   json.RawMessage `json:"models"`
 	Bases    json.RawMessage `json:"bases"`
 	SelfTest json.RawMessage `json:"self_test"`
+	// Fetching is the base download going now, with its progress, or null (M7d).
+	Fetching json.RawMessage `json:"fetching"`
 	Running  []Running       `json:"running"`
 	// Paused is true when someone paused LigaX's work on the machine itself (ligax-node pause).
 	Paused bool `json:"paused"`

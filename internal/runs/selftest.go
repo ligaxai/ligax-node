@@ -167,6 +167,32 @@ func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 	return ""
 }
 
+// fetchProgress is a base download as the heartbeat shows it. total is -1 while, or when, it is unknown.
+type fetchProgress struct {
+	RepoID, Revision string
+	done, total      atomic.Int64
+}
+
+// FetchingReport is the heartbeat's `fetching`: the base on its way, the bytes it has and the bytes it
+// will have (null when storage did not say), or null when nothing downloads (M7d). The person who
+// allowed the check sees it go, with the time left worked out from it.
+func (m *Manager) FetchingReport() json.RawMessage {
+	p := m.fetching.Load()
+	if p == nil {
+		return json.RawMessage("null")
+	}
+	done, total := p.done.Load(), p.total.Load()
+	var t *int64
+	if total >= 0 {
+		done = min(done, total)
+		t = &total
+	}
+	b, _ := json.Marshal(map[string]any{
+		"repo_id": p.RepoID, "revision": p.Revision, "bytes_done": max(done, 0), "bytes_total": t,
+	})
+	return b
+}
+
 // baseName is how a base is named while it downloads: its repo id and revision.
 func baseName(b protocol.BaseFiles) string { return b.RepoID + "@" + b.Revision }
 
@@ -193,7 +219,32 @@ func (m *Manager) fetchBase(ctx context.Context, b protocol.BaseFiles) bool {
 		m.Log.Error("base folder", "error", err.Error())
 		return false
 	}
-	f := &fetcher{HTTP: m.HTTP, Free: m.Free, Sleep: m.Sleep}
+	prog := &fetchProgress{RepoID: b.RepoID, Revision: b.Revision}
+	m.fetching.Store(prog)
+	defer m.fetching.Store(nil)
+	f := &fetcher{HTTP: m.HTTP, Free: m.Free, Sleep: m.Sleep, Got: func(n int64) { prog.done.Add(n) }}
+	// The sizes first, so the person waiting sees how much is left from the start, not only once the
+	// largest file begins. A file already held counts as done; one storage will not size leaves the
+	// total unknown (null), never a guess.
+	total := int64(0)
+	for _, file := range b.Files {
+		dest := filepath.Join(dir, file.Name)
+		n := int64(-1)
+		if ok, _ := hasMarker(dest, file.SHA256); ok {
+			if st, err := os.Stat(dest); err == nil {
+				n = st.Size()
+				prog.done.Add(n)
+			}
+		} else {
+			n = f.size(ctx, file.Link)
+		}
+		if n < 0 || total < 0 {
+			total = -1
+			continue
+		}
+		total += n
+	}
+	prog.total.Store(total)
 	for _, file := range b.Files {
 		if err := f.fetch(ctx, file.Link, file.SHA256, filepath.Join(dir, file.Name)); err != nil {
 			m.Log.Warn("base not fetched", "repo", b.RepoID, "error", scrub(err))

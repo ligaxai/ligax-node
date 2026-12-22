@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ligaxai/ligax-node/engine"
@@ -100,11 +101,13 @@ type Manager struct {
 	// already proved the base a run needs. One download at a time, and never the base a run is using.
 	fetch     string
 	stopFetch context.CancelFunc
-	gone      bool
-	rechecks  int       // recheck orders taken: a self-test that began before the last one is not saved
-	cutAt     time.Time // when the last self-test was cut short: the next waits cutAgainAfter
-	cuts      int       // self-tests cut short in a row with cutKey: after cutsForVerdict, low memory is saved
-	cutKey    string
+	// fetching is the base download now going, with how far it has come; nil when none (M7d).
+	fetching atomic.Pointer[fetchProgress]
+	gone     bool
+	rechecks int       // recheck orders taken: a self-test that began before the last one is not saved
+	cutAt    time.Time // when the last self-test was cut short: the next waits cutAgainAfter
+	cuts     int       // self-tests cut short in a row with cutKey: after cutsForVerdict, low memory is saved
+	cutKey   string
 
 	// Hardware names the machine's GPUs and memory (main: host.System and Memory), read at most every
 	// hwEvery: a self-test proved on other hardware is not sent. Nil: not part of the key (tests).

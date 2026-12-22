@@ -205,6 +205,21 @@ func newStorage(t *testing.T) *storage {
 		s.mu.Lock()
 		held, gate := s.held, s.gate
 		s.mu.Unlock()
+		// A one-byte range is the fetcher asking a file's size before it downloads (M7d): answered at
+		// once, as storage does, even for a held file.
+		if r.Method == http.MethodGet && r.Header.Get("Range") == "bytes=0-0" {
+			s.mu.Lock()
+			b, ok := s.files[r.URL.Path]
+			s.mu.Unlock()
+			if !ok || len(b) == 0 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(b)))
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(b[:1])
+			return
+		}
 		if r.Method == http.MethodGet && held != "" && strings.HasPrefix(r.URL.Path, held) {
 			select {
 			case <-gate:

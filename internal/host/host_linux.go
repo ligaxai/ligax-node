@@ -26,6 +26,7 @@ func System(ctx context.Context) protocol.System {
 		}
 		// No GPU memory of its own: it shares the host's (a DGX Spark, a Jetson).
 		s.SharedMemory = ptr(gpus[0].MemoryTotal == nil)
+		s.GPUDriver = DriverVersion(ctx)
 	}
 	s.IsLaptop = ptr(hasBattery())
 	return s

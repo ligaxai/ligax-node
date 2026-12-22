@@ -197,10 +197,12 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 	}
 	readings, _ := json.Marshal(r)
 	bases, selfTest, models := json.RawMessage("[]"), json.RawMessage("null"), json.RawMessage("[]")
+	fetching := json.RawMessage("null")
 	if a.Runs != nil {
 		a.Runs.Due(ctx)      // owed after joining, an update, a new base or a recheck; returns at once
 		a.Runs.ServePolicy() // the policy file now says no chat, or allows it again
 		bases, selfTest, models = a.Runs.Bases(), a.Runs.SelfTestReport(), a.Runs.Models()
+		fetching = a.Runs.FetchingReport()
 	}
 	// Other programs' model servers the administrator lists: shown with their health, never controlled.
 	models = others.Append(models, listed, others.Check(ctx, listed))
@@ -214,6 +216,7 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		Models:         models,
 		Bases:          bases,
 		SelfTest:       selfTest,
+		Fetching:       fetching,
 		Running:        a.running(),
 		Paused:         a.Store.Paused(),
 		Limits:         limits,
