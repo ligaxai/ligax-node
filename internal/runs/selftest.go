@@ -174,8 +174,8 @@ type fetchProgress struct {
 }
 
 // FetchingReport is the heartbeat's `fetching`: the base on its way, the bytes it has and the bytes it
-// will have (null when storage did not say), or null when nothing downloads (M7d). The person who
-// allowed the check sees it go, with the time left worked out from it.
+// will have (null while the files are sized, or when storage did not say), or null when nothing
+// downloads (M7d). The person who allowed the check sees it go, with the time left worked out from it.
 func (m *Manager) FetchingReport() json.RawMessage {
 	p := m.fetching.Load()
 	if p == nil {
