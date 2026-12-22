@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ligaxai/ligax-node/internal/agent"
 	"github.com/ligaxai/ligax-node/internal/release"
 	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/update"
@@ -50,6 +52,13 @@ func TestTheInstalledProgramExecsTheKeptBuild(t *testing.T) {
 		cmd := exec.CommandContext(ctx, old, "run")
 		cmd.Env = append(os.Environ(), "LIGAX_NODE_STATE="+dir, "HOME="+tmp, "XDG_STATE_HOME="+tmp)
 		return cmd.CombinedOutput()
+	}
+	// A person asking the installed program its version hears which build runs; the first line keeps the
+	// shape an update's check reads.
+	vcmd := exec.Command(old, "version")
+	vcmd.Env = append(os.Environ(), "LIGAX_NODE_STATE="+dir, "HOME="+tmp, "XDG_STATE_HOME="+tmp)
+	if v, _ := vcmd.Output(); string(v) != "ligax-node 1.3.2\ninstalled 1.3.2, running 1.4.0 (updated by LigaX)\n" {
+		t.Fatalf("version: %q", v)
 	}
 	out, err := run()
 	if err != nil {
@@ -115,5 +124,37 @@ func TestPruningKeepsTheOldBuildsPacksUntilTheUpdateIsHealthy(t *testing.T) {
 	waitFor(kept)
 	if !gone(kept) {
 		t.Fatal("the old build's pack was kept after the update was healthy")
+	}
+}
+
+// A build being checked that cannot read the machine's state goes back instead of stopping as removed: a
+// removed stop turns the service off on a machine nobody removed. Not being checked, it stops as before.
+func TestABuildBeingCheckedGoesBackRatherThanStopAsRemoved(t *testing.T) {
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "state")
+	os.MkdirAll(dir, 0o700)
+	t.Setenv("LIGAX_NODE_STATE", dir)
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_STATE_HOME", tmp)
+	was := version
+	version = "1.4.0"
+	defer func() { version = was; switchTo = "" }()
+
+	t.Setenv(update.EnvLaunched, "")
+	if err := run(); !errors.Is(err, agent.ErrRemoved) {
+		t.Fatalf("not joined, no update: %v", err)
+	}
+
+	pending, _ := json.Marshal(update.Pending{OrderID: "o-1", From: "1.3.2", To: "1.4.0", Launcher: "/opt/example/ligax-node"})
+	os.WriteFile(filepath.Join(dir, update.PendingFile), pending, 0o600)
+	t.Setenv(update.EnvLaunched, "1")
+	if err := run(); !errors.Is(err, errSwitch) || switchTo != "/opt/example/ligax-node" {
+		t.Fatalf("checking: %v, switch to %q", err, switchTo)
+	}
+	if _, err := os.Stat(filepath.Join(dir, update.PendingFile)); err == nil {
+		t.Fatal("update-pending kept")
+	}
+	if res := (&update.Updater{Dir: dir}).Results(); len(res) != 1 || res[0].OrderID != "o-1" || res[0].Code != update.CodeFailed {
+		t.Fatalf("results %+v", res)
 	}
 }

@@ -88,10 +88,9 @@ func main() {
 		launch()
 		err = runService(run)
 		if errors.Is(err, errSwitch) {
-			// The run has stopped as on SIGTERM: the installed program now starts the new build, or this
-			// one goes back to the installed program's own.
-			self, _ := os.Executable()
-			err = update.ExecLauncher(self, os.Args, os.Environ())
+			// The run has stopped as on SIGTERM: the installed program now starts the new build, or the
+			// one this build goes back to.
+			err = update.ExecLauncher(selfPath(), switchTo, os.Geteuid() == 0, os.Args, os.Environ())
 		}
 	case "check":
 		err = checkCmd(args)
@@ -106,7 +105,11 @@ func main() {
 	case "uninstall":
 		err = leave(true)
 	case "version", "--version":
+		// The first line is all an update's own check of a new build reads: keep it this shape.
 		fmt.Println("ligax-node", version)
+		if r := runningVersion(); r != "" {
+			fmt.Printf("installed %s, running %s (updated by LigaX)\n", version, r)
+		}
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:
@@ -318,29 +321,46 @@ func join(args []string) error {
 }
 
 func run() error {
+	// A build an update switched to, before its health check: anything that would end it here, before it
+	// has talked to Wedge, is a failed update and goes back. Stopping as removed would turn the service off
+	// on a machine nobody removed; only a removal Wedge confirms is final.
+	dir, _ := state.Dir()
+	checking := dir != "" && update.Checking(dir, version, os.Environ())
+	fail := func(err error, removed bool) error {
+		if checking {
+			if l, ok := update.GoBack(dir, version, "it could not start: "+err.Error(), time.Now()); ok {
+				fmt.Fprintln(os.Stderr, "ligax-node: this update could not start, going back:", err)
+				switchTo = l
+				return errSwitch
+			}
+		}
+		fmt.Fprintln(os.Stderr, "ligax-node:", err)
+		if removed {
+			return agent.ErrRemoved
+		}
+		return err
+	}
 	store, err := open("run")
 	if err != nil {
-		return err
+		return fail(err, false)
 	}
 	m, err := store.Machine()
 	if errors.Is(err, os.ErrNotExist) {
 		// Exits as removed, so a service left enabled after a removal does not restart forever.
-		fmt.Fprintln(os.Stderr, "ligax-node: this machine has not joined; run `ligax-node join <code>`")
-		return agent.ErrRemoved
+		return fail(errors.New("this machine has not joined; run `ligax-node join <code>`"), true)
 	}
 	if err != nil {
-		return err
+		return fail(err, false)
 	}
 	key, err := store.LoadKey()
 	if err != nil {
 		// Nothing a restart can mend: stop as removed, so the service does not loop.
-		fmt.Fprintln(os.Stderr, "ligax-node:", err)
-		return agent.ErrRemoved
+		return fail(err, true)
 	}
 	st, _ := store.Status()
 	client, err := runClient(m, st)
 	if err != nil {
-		return err
+		return fail(err, false)
 	}
 	logFile := &rotating{path: filepath.Join(store.Dir, state.LogFile)}
 	defer logFile.Close()
@@ -404,10 +424,20 @@ func run() error {
 	a.Relay = rc
 	h, err := newHolder(store.Dir)
 	if err != nil {
-		return err
+		return fail(err, false)
 	}
 	upd := &update.Updater{Dir: store.Dir, Version: version, Target: runtime.GOOS + "-" + runtime.GOARCH,
-		GOOS: runtime.GOOS, Busy: mgr.Busy, Packs: mgr.PackRefs, Restart: restart, Log: log}
+		GOOS: runtime.GOOS, Busy: mgr.Busy, Packs: mgr.PackRefs, Self: selfPath(), Log: log,
+		Restart: func() {
+			restart()
+			// A run that does not end in a minute is not waited for: exiting with an error has the service
+			// manager start the installed program, which starts the right build.
+			time.AfterFunc(switchWithin, func() {
+				log.Error("the program did not stop to switch in time; exiting")
+				os.Exit(1)
+			})
+		}}
+	mgr.Updating = upd.Updating
 	if h != nil {
 		upd.List, upd.Download = h.List, h.Download
 		upd.OnHealthy = func() {
@@ -449,9 +479,46 @@ func run() error {
 	}
 	if upd.Restarting() {
 		log.Info("stopped to switch the program")
+		switchTo = upd.Launcher()
 		return errSwitch
 	}
 	return err
+}
+
+// switchWithin is how long a run has to end once an update asked it to.
+const switchWithin = time.Minute
+
+// switchTo is the installed program as update-pending recorded it, for update.ExecLauncher after errSwitch.
+var switchTo string
+
+// selfPath is this program's own file, links followed.
+func selfPath() string {
+	self, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(self); err == nil {
+		return real
+	}
+	return self
+}
+
+// runningVersion is the build the installed program starts instead of itself, "" when it runs itself: for
+// `version` and `status`, since a person runs the installed program and would otherwise read its version.
+func runningVersion() string {
+	dirs := []string{}
+	if d, err := state.Dir(); err == nil {
+		dirs = append(dirs, d)
+	}
+	if runtime.GOOS == "linux" && os.Getenv("LIGAX_NODE_STATE") == "" {
+		dirs = append(dirs, service.SystemState) // the system service's, read as another user
+	}
+	for _, d := range dirs {
+		if r := update.Running(d, version); r != "" {
+			return r
+		}
+	}
+	return ""
 }
 
 // errSwitch ends `run` so the program can exec the installed program (update.ExecLauncher) once every
@@ -468,15 +535,12 @@ func launch() {
 	if err != nil {
 		return
 	}
-	self, err := os.Executable()
-	if err != nil {
+	self := selfPath()
+	if self == "" {
 		return
 	}
-	if real, err := filepath.EvalSymlinks(self); err == nil {
-		self = real
-	}
-	(&update.Launcher{Dir: dir, Version: version, Self: self, Args: os.Args, Env: os.Environ(),
-		Exec: syscall.Exec, Say: os.Stderr}).Launch()
+	(&update.Launcher{Dir: dir, Version: version, Self: self, Args: os.Args, Env: os.Environ(), GOOS: runtime.GOOS,
+		Root: os.Geteuid() == 0, Exec: syscall.Exec, Say: os.Stderr}).Launch()
 }
 
 // maxLog keeps one old log beside the current one, so the folder never grows without end.
@@ -717,6 +781,9 @@ func status() error {
 		fmt.Println("Match code:", st.MatchCode)
 	}
 	fmt.Println("Machine:", m.MachineID)
+	if r := update.Running(store.Dir, version); r != "" {
+		fmt.Printf("Program: installed %s, running %s (updated by LigaX)\n", version, r)
+	}
 	if !st.LastBeatAt.IsZero() {
 		fmt.Println("Last heard by LigaX:", st.LastBeatAt.Local().Format(time.RFC1123))
 	}
