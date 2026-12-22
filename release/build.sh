@@ -89,16 +89,21 @@ for t in $targets; do
   GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "$ldflags" \
     -o "$work/$os-$arch/$exe" ./cmd/ligax-node
   before=$(sha256 "$work/$os-$arch/$exe")
-  { grep -v " $os-$arch/$exe\$" "$hashes" || true; echo "$before  $os-$arch/$exe"; } | sort -k2 >"$work/hashes"
-  cp "$work/hashes" "$hashes"
   signer=$(signer_for "$os")
   if [ -n "$signer" ]; then
-    "$signer" "$work/$os-$arch/$exe"
+    # The signer gets no key of LigaX's: the build's public halves and any release-key name are taken out
+    # of its environment. It keeps its own (the notary key) and nothing else of ours it does not need.
+    env -u LIGAX_ORDER_KEY -u LIGAX_RELEASE_KEYS -u LIGAX_RELEASE_KMS_KEY -u LIGAX_SIGN_DARWIN \
+      -u LIGAX_SIGN_WINDOWS "$signer" "$work/$os-$arch/$exe"
     after=$(sha256 "$work/$os-$arch/$exe")
     # A program that exits 0 and signs nothing would ship an unsigned build as a signed one.
     [ "$after" != "$before" ] || { echo "the $os signing program left $exe unchanged" >&2; exit 1; }
     echo "signed ligax-node $LIGAX_VERSION $os-$arch"
   fi
   "$work/ligax-release" pack -version "$LIGAX_VERSION" -target "$os-$arch" -bin "$work/$os-$arch/$exe" -out "$out"
+  # Only once its archive is in OUT: a run that fails at the signer or the pack leaves the line that matches the
+  # archive already there, never one for bytes OUT does not hold (lane 1, 2026-12-22).
+  { grep -v " $os-$arch/$exe\$" "$hashes" || true; echo "$before  $os-$arch/$exe"; } | sort -k2 >"$work/hashes"
+  cp "$work/hashes" "$hashes"
   echo "built ligax-node $LIGAX_VERSION $os-$arch"
 done
