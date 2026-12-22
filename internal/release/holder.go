@@ -322,19 +322,25 @@ func (h *Holder) get(ctx context.Context, name string, limit int64) ([]byte, err
 	return fetch(ctx, strings.TrimRight(h.Address, "/")+"/"+name, limit)
 }
 
-// Download fetches a native pack's archive that the held list names into dest: from the release address,
-// at most its listed size, checked by its listed hash, written to dest only when both hold. It is
-// runs.Native's Download. An archive the list does not name is never fetched.
+// Download fetches an archive that the held list names into dest: a native pack's (runs.Native's Download)
+// or a program build's (a self-update, internal/update). From the release address, at most its listed
+// size, checked by its listed hash, written to dest only when both hold. An archive the list does not name
+// is never fetched.
 func (h *Holder) Download(ctx context.Context, archive, sum, dest string) error {
 	h.mu.Lock()
 	l := h.list
 	h.mu.Unlock()
 	var p *Pack
-	if l != nil {
+	if l != nil && archive != "" {
 		for i := range l.Packs {
-			if archive != "" && l.Packs[i].Archive == archive && l.Packs[i].SHA256 == sum {
+			if l.Packs[i].Archive == archive && l.Packs[i].SHA256 == sum {
 				p = &l.Packs[i]
 				break
+			}
+		}
+		for _, b := range l.Programs {
+			if p == nil && b.Archive == archive && b.SHA256 == sum {
+				p = &Pack{Archive: b.Archive, SHA256: b.SHA256, Size: b.Size}
 			}
 		}
 	}
