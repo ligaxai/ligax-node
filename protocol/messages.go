@@ -200,6 +200,11 @@ type HeartbeatAnswer struct {
 	// ReleaseSerial is the highest release-list serial Wedge holds. A hint only: a machine below it fetches
 	// the list from the release address and checks it itself. Left out by a Wedge that does not send it.
 	ReleaseSerial *int64 `json:"release_serial,omitempty"`
+	// MayTest says whether the machine may run its own self-test now (M7d). A workspace's machine is
+	// tested only after a person in that workspace allows it, and Wedge's consent otherwise reaches the
+	// machine only as a download order: without this a re-test after an update would run unasked. Nil
+	// from a Wedge that does not send it, which the program reads as allowed, as before.
+	MayTest *bool `json:"may_test,omitempty"`
 }
 
 // ErrorBody is every error, from Wedge and from the relays. Retry false means do not try again.
