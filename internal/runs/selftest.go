@@ -155,7 +155,10 @@ func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		ok := m.fetchBase(fctx, p.Base)
+		// At low priority: nobody waits on a self-test base as on a run's (M7d, c). The test after it
+		// is not: it measures this machine, and a throttled test would under-report it.
+		var ok bool
+		inBackground(func() { ok = m.fetchBase(fctx, p.Base) })
 		m.mu.Lock()
 		cancel()
 		m.fetch, m.stopFetch = "", nil
