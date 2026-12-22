@@ -196,7 +196,7 @@ size, `bytes_total` `null` while it is being sized or when storage does not say.
 machine updates itself"): `{"to", "state", "since"}` while one is under way, `state` being `downloading`
 (download, unpack and the new build's own check), `switching` (moving to it) or `checking` (the new build, until
 its health check passes); or `{"to", "state": "failed", "code", "at"}` for 24 hours after one failed or went
-back. Left out otherwise. `packs` (optional) are the engine packs the release list gives this machine, one per
+back with `update_failed` (a failed download is not shown). Left out otherwise. `packs` (optional) are the engine packs the release list gives this machine, one per
 engine, as the list names them (R1.4's engine ↔ hardware table is checked against them); left out by a build
 that uses no list, or when the list gives this machine none. Both are new optional fields: a Wedge that does not
 read them ignores them.
@@ -292,7 +292,9 @@ Refusal codes: `bad_encoding`, `bad_signature`, `bad_order`, `bad_version`, `wro
 
 `state` is one of `preparing`, `training`, `saving`, `uploading`, `done`, `failed`, `stopped`, and for
 `adapter.delete` `deleted`. An `update` is reported once it is settled: `done` by the new build when its health
-check passes, or `refused` with `update_failed` by whichever build runs after it failed or went back. Before
+check passes, or `refused` with `update_failed` (the build failed: Wedge does not retry that version there by
+itself) or `update_download_failed` (it never reached the build: Wedge may try again with a new order after an
+hour or more) by whichever build runs after it failed or went back. Before
 that it may be refused with the release list's codes (`not_in_release_list`, `downgrade`,
 `release_list_expired`, `mismatch`, `no_release_list`), `not_in_this_version` (Windows, and 0.1.5 and older), or
 `busy` (work is under way; this one alone is not logged, so the same order may be sent again later). An order that is not a run's is reported as `{"protocol": 1, "order_id", "state": "done"}`,

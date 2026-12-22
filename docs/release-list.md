@@ -37,6 +37,13 @@ its version left `supported`, the list it holds still names that version, so it 
 list is `MaxStale` (45 days) past its expiry; then it stops with `release_list_stale`. It is put right by
 installing again from LigaX's screen.
 
+Self-updates add one more thing to wait for before step 3. A machine that updated itself still has the program
+it was **installed** with as its launcher, and going back can always land on that program. So drop the old key
+only once most machines' installed programs carry both keys, not just the builds they run. A machine whose
+installed program carries only the old key keeps working on the builds it updated to. But it can go back only to a
+build it updated to before, never to the installed program: that program can take no list any more. If no such
+build is left to go back to, the machine needs installing again from LigaX's screen.
+
 **A leaked key.** Whoever holds a leaked key can sign a list naming any code, with a serial above every real one,
 and every machine whose build trusts that key would take it. Nothing in the list can undo that. What limits it: the
 list still has to be fetched from the release address (the thief also needs to write there, or to be on the
@@ -229,6 +236,14 @@ Two more refusals are the program's own:
 | Code | When |
 |---|---|
 | `busy` | a run, a base download, a self-test, a chat being answered, or another update is under way. Not logged as refused: Wedge may send the same order again later, or a new one |
+
+An update the program took ends in one of two failure codes, both reported `refused` and logged as refused for
+that order:
+
+| Code | When | Wedge |
+|---|---|---|
+| `update_download_failed` | the update never reached the build: the download broke (network, a server error, no data for 2 minutes), a stop cut it short, or the machine stayed busy until the order expired | may try again, with a new order, after an hour or more |
+| `update_failed` | the build itself failed: the archive is not the listed one, it is not the one program file, its own check failed, the switch failed, it failed its health check, or it ran out of starts | does not send that version to that machine again by itself; a person may |
 | `not_in_this_version` | Windows, which has no exec (lane 2's service manager will do the switch), and a test build that holds no list |
 
 **0.1.6 is the first version that updates itself.** 0.1.5 and older refuse every `update` order
@@ -246,38 +261,71 @@ So a new build lives in the state folder, and the installed program becomes the 
 
 1. **Download** the archive into `programs/<version>.part/`, unpack its one file (`ligax-node`, nothing else),
    mode 0755; folders 0700.
-2. **Check** it runs here: `<new> version`, within 10 seconds, must print `ligax-node <version>`. Otherwise the
-   order fails `update_failed` and nothing changes.
-3. **Switch on disk**: rename the folder to `programs/<version>/`, write `update-pending`
-   (`{order_id, from, to, at, starts: 0}`), then `program-current` (`{version, sha256}` of the program file).
-   Each file is written whole (temp, then rename): until `program-current` is, the old build is what runs.
-4. **Restart**: the run stops as it does for a service stop (a run left saves a checkpoint), then the program
-   execs the launcher (the installed program, `LIGAX_NODE_LAUNCHER`) with the same arguments. No service
-   manager is needed, so a machine whose program was started by hand updates the same way.
+2. **Check** it runs here: `<new> version`, within 10 seconds, must print `ligax-node <version>` as its first
+   line. Otherwise the order fails `update_failed` and nothing changes.
+3. **Wait for an idle machine.** From the moment the order is taken, the program takes no new work (`train.start`,
+   `prepare`, `adapter.load`, `model.start` and `model.restart` are refused `busy`, and no self-test starts). Work
+   that began before, a chat say, is waited for, until the order expires; then it gives up
+   (`update_download_failed`) with nothing switched.
+4. **Switch on disk**: rename the folder to `programs/<version>/`, write `update-pending`
+   (`{order_id, from, to, at, starts: 0, prev, launcher, keep_packs}`), then `program-current`
+   (`{version, sha256}` of the program file). `prev` is the build that switched when it was itself a kept build
+   (the one to go back to), and `launcher` the installed program's path. Each file is written whole (temp, then
+   rename): until `program-current` is, the old build is what runs.
+5. **Restart**: the run stops as it does for a service stop (a run left saves a checkpoint), then the program
+   execs the launcher (the installed program) with the same arguments. A run that has not stopped within a
+   minute is not waited for: the program exits with an error, and the service manager starts the launcher. No
+   service manager is needed otherwise, so a machine whose program was started by hand updates the same way.
 
 The launcher is the first thing `run` does, before it opens anything. When `program-current` names a version
 newer than its own whose file still has the listed SHA-256, it counts the start in `update-pending` and execs
-that build with `LIGAX_NODE_LAUNCHED=1`. A `program-current` not newer than the launcher (a newer program was
-installed by hand) is deleted, and the launcher runs itself.
+that build with `LIGAX_NODE_LAUNCHED=1` and `LIGAX_NODE_LAUNCHER` set to its own path. A `program-current`
+not newer than the launcher (a newer program was installed by hand) is deleted, and the launcher runs itself.
+
+**Running as root** (a Linux system service), the launcher starts a kept build only when the state folder,
+`programs/`, the build's folder and the file are each root's, not a link, and writable by nobody else; anything
+else would let another user swap the build and be root at the next start. A Mac's program never runs as root
+(without `LIGAX_NODE_STATE` it launches nothing). A launched build execs the launcher its environment names only
+when it is the path `update-pending` recorded at the switch (and, as root, only when root alone can change it);
+otherwise it execs itself.
 
 **Health check.** The new build is healthy once Wedge has answered one of its heartbeats (2xx) and the list it
 holds supports its version. It then reports the order `done`, deletes `update-pending`, and removes every other
 build under `programs/`.
 
-**Going back.** Local, needing no order, and not a downgrade: the launcher's own build never went anywhere.
-`program-current` is deleted, `update-result` written (`{order_id, to, code: "update_failed", detail}`) and
+**Going back.** Local, needing no order, and not a downgrade: the machine goes back to the build that ran before
+the switch, which it kept. `program-current` is pointed at `prev` when that build's file still has its hash (the
+launcher then starts it), and deleted otherwise (the launcher's own build runs: it never went anywhere). So
+1.2.5 installed, updated to 1.3.2, then to a 1.4.0 that fails, lands on 1.3.2, and `programs/1.3.2/` is kept
+while the update is pending. `update-result` is written (`{order_id, to, code: "update_failed", detail}`) and
 `update-pending` removed, when:
 - the new build is not healthy within 10 minutes of starting (it then execs the launcher);
 - it has been started 3 times without passing its health check (it crashed, or the machine restarted);
-- its file's SHA-256 no longer matches, or it cannot be started.
+- its file's SHA-256 no longer matches, it cannot be started, or, as root, it is not root's alone;
+- it cannot read the machine's state when it starts (its key, `machine.json`): a new build that cannot is a
+  failed update, not a removed machine, so it goes back rather than stop as removed. Only a removal Wedge
+  confirms ends a machine for good.
 
-The program that runs next reports the order `refused` with `update_failed`, logs it as refused (so the same
-order sent again is refused again, never reported done), and deletes `update-result`. Wedge does not retry that
-version on that machine by itself. An update cut short by a stop before it could say so is caught the same way:
-an `update` order the log says was carried out is reported `done` only by a program of that version.
+The packs kept for going back (`keep_packs`) are those of the build that switched, which is the build gone back
+to: `prev`, or the launcher's own build when `prev` is empty.
 
-While an update is under way, and for 24 hours after one failed, the heartbeat says so (`update`, protocol SPEC
-"Heartbeat").
+A program stopped between the two writes of step 4 leaves `update-pending` with `program-current` still naming
+the build that ran: that build starts again, records the update as failed, and leaves `program-current` alone.
+
+The launcher on a Mac writes to nowhere (launchd keeps no output), so the next program writes why the last update
+failed into its own log file, once, with an order behind it or not.
+
+The program that runs next reports the order `refused` with the result's code, logs it as refused (so the same
+order sent again is refused again, never reported done), and deletes `update-result`. An `update` order the log
+says was carried out is answered from `update-result` first; with none, `done` only by a program of that version,
+and otherwise `update_download_failed` (a stop cut it short before it could say why). Nothing is answered while
+the program is about to be replaced.
+
+`ligax-node version` and `status` say `installed <x>, running <y>` when the installed program starts a newer
+kept build.
+
+While an update is under way, and for 24 hours after one failed with `update_failed`, the heartbeat says so
+(`update`, protocol SPEC "Heartbeat"). A download that failed shows nothing: a new order tries again.
 
 ## Rollout is outside the signed bytes, on purpose
 
