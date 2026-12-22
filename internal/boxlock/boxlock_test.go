@@ -113,10 +113,9 @@ func TestFailsClosed(t *testing.T) {
 	}
 	cases := map[string]string{
 		filepath.Join(dir, "no-such-folder", "train.lock"): "folder does not exist",
+		dir: "not a plain file",
 	}
 	if runtime.GOOS != "windows" {
-		// Windows refuses to open a folder as a file before it can be looked at: refused all the same.
-		cases[dir] = "not a plain file"
 		target := filepath.Join(dir, "real.lock")
 		if err := os.WriteFile(target, nil, 0o644); err != nil {
 			t.Fatal(err)
