@@ -345,7 +345,7 @@ func (h *Holder) Download(ctx context.Context, archive, sum, dest string) error 
 		}
 	}
 	if p == nil {
-		return fmt.Errorf("%s is not in the release list this machine holds", archive)
+		return fmt.Errorf("%s is not in the release list this machine holds: %w", archive, ErrBadArchive)
 	}
 	part := dest + ".part"
 	defer os.Remove(part)
@@ -393,10 +393,15 @@ func (h *Holder) Download(ctx context.Context, archive, sum, dest string) error 
 		return err
 	}
 	if n != p.Size || hex.EncodeToString(hash.Sum(nil)) != p.SHA256 {
-		return fmt.Errorf("%s is not the archive the release list names (size or sha256)", archive)
+		return fmt.Errorf("%s is not the archive the release list names (size or sha256): %w", archive, ErrBadArchive)
 	}
 	return os.Rename(part, dest)
 }
+
+// ErrBadArchive is a download that arrived whole and is not what the list names (or the list names no such
+// archive): trying again fetches the same wrong bytes. Any other Download error is the way there (the
+// network, a server error, a stop), which a later try may get past.
+var ErrBadArchive = errors.New("not the archive the release list names")
 
 var httpClient = &http.Client{Timeout: 30 * time.Second}
 
