@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ligaxai/ligax-node/engine"
+	"github.com/ligaxai/ligax-node/internal/boxlock"
 	"github.com/ligaxai/ligax-node/internal/guard"
 	"github.com/ligaxai/ligax-node/protocol"
 )
@@ -97,6 +98,10 @@ type Manager struct {
 	// Updating says a self-update is under way (update.Updater.Updating): new work is refused `busy` and no
 	// self-test starts, so the machine is idle when the program is replaced. Nil: never.
 	Updating func() bool
+	// TrainLock is the box-wide training lock the machine's policy file names (D14, internal/boxlock): held
+	// from a run's start to its end, and while a self-test trains, so another LigaX program on this machine
+	// (a dev one beside production) never trains at the same time. Nil, or no path named: off.
+	TrainLock *boxlock.Lock
 
 	rmu sync.Mutex // guards Packs and Storage once SetRelease may run
 
@@ -218,8 +223,14 @@ func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainSta
 	if m.cur != nil || m.chore != "" || m.fetch == baseName(a.Base) {
 		return CodeBusy
 	}
+	// Taken last, after every other reason to refuse, so a refusal never holds the lock; and here rather than
+	// in Refusal, which only looks: the lock is held from this moment until the run's goroutine ends.
+	if code := m.takeTrainLock("run"); code != "" {
+		return code
+	}
 	rec := record{OrderID: orderID, Args: a}
 	if err := m.saveRecord(&rec); err != nil {
+		m.TrainLock.Release()
 		m.Log.Error("run not taken: its record cannot be written", "error", err.Error())
 		return CodeBusy
 	}
@@ -243,6 +254,58 @@ func (m *Manager) Refusal(a protocol.TrainStart) string {
 	}
 	return ""
 }
+
+// takeTrainLock takes the box lock for new train work (a run, or a self-test that trains), without waiting.
+// "" when taken (or no lock is named); CodeBusy while the other program trains, or it is its turn (Wedge
+// places the run elsewhere, or sends it again later); CodeNoTraining when the named lock cannot be used: a
+// lock this program cannot take guards nothing, so it takes no train work (the heartbeat says why).
+func (m *Manager) takeTrainLock(what string) string {
+	err := m.TrainLock.Take(false)
+	switch {
+	case err == nil:
+		return ""
+	case boxlock.Busy(err):
+		// A self-test owed is tried at every heartbeat: said once a run's worth, not every 20 seconds.
+		lvl := slog.LevelInfo
+		if what != "run" {
+			lvl = slog.LevelDebug
+		}
+		m.Log.Log(context.Background(), lvl,
+			what+" not started: another LigaX program on this machine is training, or has its turn", "reason", err.Error())
+		return CodeBusy
+	default:
+		m.Log.Error(what+" not started: the box training lock cannot be used", "error", err.Error())
+		return CodeNoTraining
+	}
+}
+
+// waitTrainLock is a run carried on after a restart taking the box lock again: it was this program's when
+// the program stopped, so it is never held off, but the other program may have taken the lock in the
+// moment between (or the lock may have become unusable). It then waits, reported as preparing, rather than
+// train beside the other: true once held, or when this run trains no more (only its upload is left, or it
+// was told to stop); false when ctx ended first.
+func (m *Manager) waitTrainLock(ctx context.Context, a *active) bool {
+	if a.rec.Adapter != nil || a.reason() != "" {
+		return true
+	}
+	said := ""
+	for {
+		err := m.TrainLock.Take(true)
+		if err == nil {
+			return true
+		}
+		if err.Error() != said {
+			said = err.Error()
+			m.Log.Warn("run waits for the box training lock", "job_id", a.rec.Args.JobID, "reason", said)
+		}
+		if m.Sleep(ctx, lockRetry) != nil {
+			return false
+		}
+	}
+}
+
+// lockRetry is how often a resumed run tries the box lock again (a var for tests).
+var lockRetry = 5 * time.Second
 
 func (m *Manager) refusal(a protocol.TrainStart) string {
 	if m.updating() {
@@ -546,7 +609,14 @@ func (m *Manager) launch(parent context.Context, rec record, resumed bool) {
 			}
 			defer release()
 		}
-		m.work(ctx, parent, a)
+		if !resumed || m.waitTrainLock(ctx, a) {
+			m.work(ctx, parent, a)
+		} else {
+			m.stopped(parent, a) // stopped, moved or the program is stopping while it waited
+		}
+		// Let go before the run stops being this program's: released after m.cur is cleared, a new run
+		// could find the lock still held by this one, keep it, and lose it here.
+		m.TrainLock.Release()
 		m.mu.Lock()
 		if m.cur == a {
 			m.cur = nil

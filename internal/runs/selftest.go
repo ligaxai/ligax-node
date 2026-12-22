@@ -462,11 +462,24 @@ func (m *Manager) Due(ctx context.Context) {
 	if !m.cutAt.IsZero() && time.Since(m.cutAt) < cutAgainAfter {
 		return
 	}
+	// A self-test that trains is training (D14): it takes the box lock like a run, and waits for a later
+	// heartbeat while the other LigaX program on this machine trains or has its turn. One that only serves
+	// does not: answering is not locked.
+	locked := false
+	if slices.ContainsFunc(m.testPacks(), func(eng string) bool { return strings.HasPrefix(eng, "train-") }) {
+		if m.takeTrainLock("self-test") != "" {
+			return
+		}
+		locked = m.TrainLock.Held()
+	}
 	began := m.rechecks
 	cctx := m.startChore(ctx, "selftest")
 	go func() {
 		defer m.wg.Done()
 		defer m.endChore()
+		if locked {
+			defer m.TrainLock.Release() // before endChore (deferred later, so run first): see launch
+		}
 		if m.KeepAwake != nil {
 			if release, err := m.KeepAwake("LigaX is testing this machine"); err == nil {
 				defer release()
