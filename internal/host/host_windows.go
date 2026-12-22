@@ -29,6 +29,7 @@ func System(ctx context.Context) protocol.System {
 	if gpus := GPUs(ctx); len(gpus) > 0 {
 		s.GPU = gpus[0].Name
 		s.SharedMemory = ptr(gpus[0].MemoryTotal == nil)
+		s.GPUDriver = DriverVersion(ctx)
 	}
 	s.IsLaptop = hasBattery()
 	return s

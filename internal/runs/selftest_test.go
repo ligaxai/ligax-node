@@ -4,11 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -980,4 +985,66 @@ func TestAMachineThatMayNotTestTestsNothing(t *testing.T) {
 	r.m.Due(ctx)
 	until(t, r.m, "the test once allowed", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
 	r.m.Wait()
+}
+
+// fetchingOf reads the heartbeat's `fetching`.
+func fetchingOf(t *testing.T, m *Manager) map[string]any {
+	t.Helper()
+	var f map[string]any
+	if err := json.Unmarshal(m.FetchingReport(), &f); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestABaseDownloadShowsHowFarItHasComeAndNothingOnceItIsDone(t *testing.T) {
+	r := newRig(t, "ok")
+	ctx := context.Background()
+	if f := fetchingOf(t, r.m); f != nil {
+		t.Fatalf("nothing downloads yet: got %v", f)
+	}
+	weights := safetensors(1_700_000)
+	release := r.st.hold("/ligax-test/bases/t/small/")
+	defer release()
+	small := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": weights, "config.json": []byte("{}")})
+	if code := r.m.Prepare(ctx, small); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	// Sized before the first byte, so the time left can be shown from the start.
+	until(t, r.m, "the download's size", func() bool {
+		f := fetchingOf(t, r.m)
+		return f != nil && f["bytes_total"] != nil
+	})
+	f := fetchingOf(t, r.m)
+	if f["repo_id"] != "t/small" || f["bytes_total"] != float64(len(weights)+2) || f["bytes_done"] != float64(0) {
+		t.Fatalf("the download under way: got %v", f)
+	}
+	release()
+	until(t, r.m, "the download to end", func() bool { return fetchingOf(t, r.m) == nil })
+	r.m.Wait()
+}
+
+func TestAFailedTryHandsBackWhatItCountedSoProgressNeverPassesTheFile(t *testing.T) {
+	body := bytes.Repeat([]byte("x"), 1<<20)
+	sum := sha256.Sum256(body)
+	var tries atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		if tries.Add(1) == 1 {
+			w.Write(body[:len(body)/2]) // cut short: the client reads an unexpected end
+			return
+		}
+		w.Write(body)
+	}))
+	defer srv.Close()
+	var got atomic.Int64
+	f := &fetcher{HTTP: srv.Client(), Sleep: func(context.Context, time.Duration) error { return nil },
+		Got: func(n int64) { got.Add(n) }}
+	dest := filepath.Join(t.TempDir(), "w.bin")
+	if err := f.fetch(context.Background(), srv.URL, hex.EncodeToString(sum[:]), dest); err != nil {
+		t.Fatal(err)
+	}
+	if tries.Load() != 2 || got.Load() != int64(len(body)) {
+		t.Fatalf("tries %d, counted %d of %d", tries.Load(), got.Load(), len(body))
+	}
 }
