@@ -6,13 +6,14 @@
 // (ProtectSystem=strict), and a file replaced under a running program is a machine that may not start
 // again. So a new build lives in the state folder, under programs/<version>/, and the installed program
 // becomes the launcher: the first thing `run` does is look at program-current and, when it names a newer
-// build whose hash still matches, exec it (launcher.go). Going back is deleting program-current: the next
-// start runs the launcher's own build, which never went anywhere.
+// build whose hash still matches, exec it (launcher.go). Going back is pointing program-current at the build
+// that ran before the switch (prev), or deleting it when that was the launcher's own build, which never went
+// anywhere.
 //
 // What it keeps in the state folder, each file written whole (temp, then rename):
 //
 //	programs/<version>/ligax-node  a build that passed its download and `version` checks
-//	update-pending                 an update switched to and not yet healthy: {order_id, from, to, at, starts, …}
+//	update-pending                 an update switched to and not yet healthy: {order_id, from, to, at, starts, prev, …}
 //	program-current                the build the launcher runs: {version, sha256 of the file}
 //	update-result                  an update that failed, for the next program to report: {order_id, to, code, …}
 //	update-failed                  the same, for the heartbeat's `update`, for 24 hours
@@ -23,6 +24,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -31,6 +33,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/ligaxai/ligax-node/internal/release"
 )
 
 // The files and the folder this package keeps in the state folder.
@@ -65,8 +69,13 @@ const (
 
 // The codes an update order is refused with, besides the release list's (release.List.CheckUpdate).
 const (
+	// CodeFailed: the build itself failed (a bad archive, its own check, the switch, its health check, or it
+	// ran out of starts). Wedge does not send that version to that machine again by itself.
 	CodeFailed = "update_failed"
-	CodeBusy   = "busy"
+	// CodeDownloadFailed: the update never got as far as the build (the download broke, timed out or was cut
+	// short by a stop, or the machine stayed busy). Wedge may try again later with a new order.
+	CodeDownloadFailed = "update_download_failed"
+	CodeBusy           = "busy"
 	// CodeNotInThisVersion: Windows, which has no exec; its service manager does the switch (lane 2).
 	CodeNotInThisVersion = "not_in_this_version"
 )
@@ -74,7 +83,9 @@ const (
 // Pending is update-pending: written by the build that switched, read by the launcher (Starts) and by the
 // new build (its health check). Until and KeepPacks are this package's own: the order's expiry, for the
 // order log of whichever build reports it, and the packs the switching build ran, kept on disk until the new
-// one is healthy (docs/release-list.md, "Packs a machine no longer needs").
+// one is healthy (docs/release-list.md, "Packs a machine no longer needs"). Prev is the build that switched,
+// when it was itself a kept build (nil: the launcher's own): going back returns to it. Launcher is the
+// installed program's path as the switching build knew it, the only one a launched build execs.
 type Pending struct {
 	OrderID   string    `json:"order_id"`
 	From      string    `json:"from"`
@@ -83,6 +94,8 @@ type Pending struct {
 	Starts    int       `json:"starts"`
 	Until     time.Time `json:"until"`
 	KeepPacks []string  `json:"keep_packs,omitempty"`
+	Prev      *Current  `json:"prev,omitempty"`
+	Launcher  string    `json:"launcher,omitempty"`
 }
 
 // Current is program-current: the build the launcher runs, by version and the SHA-256 of the file itself,
@@ -103,11 +116,15 @@ type Result struct {
 	Until   time.Time `json:"until"`
 }
 
-// failed is update-failed: what the heartbeat says for FailedFor after an update failed.
+// failed is update-failed: what the heartbeat says for FailedFor after an update failed. Detail and Logged
+// are for the log file: a Mac's launcher has no log of its own (launchd sends its output nowhere), so the next
+// program writes why into the log, once.
 type failed struct {
-	To   string    `json:"to"`
-	Code string    `json:"code"`
-	At   time.Time `json:"at"`
+	To     string    `json:"to"`
+	Code   string    `json:"code"`
+	At     time.Time `json:"at"`
+	Detail string    `json:"detail,omitempty"`
+	Logged bool      `json:"logged,omitempty"`
 }
 
 // version is release.go's rule. A version read from a file becomes a folder name, so nothing else is.
@@ -212,19 +229,30 @@ func readPending(dir string) *Pending {
 	return &p
 }
 
-// rollBack goes back to the launcher's own build: program-current first, so whatever happens next the
-// launcher runs itself; then the result the next program reports, then the pending update. p is the update
-// that failed (nil: a build with no order behind it, whose file changed on disk); to is the version that
-// was being run.
+// rollBack goes back to the build that ran before the switch: program-current first, so whatever happens
+// next the launcher starts that build (p.Prev, when its file still has its hash) or runs itself; then the
+// result the next program reports, then the pending update. p is the update that failed (nil: a build with
+// no order behind it, whose file changed on disk); to is the version that was being run. A program-current
+// that already names another build than to (the switch never wrote it) is left as it is.
 func rollBack(dir string, p *Pending, to, detail string, now time.Time) error {
-	err := remove(filepath.Join(dir, CurrentFile))
+	var err error
+	var cur Current
+	if ok, rerr := readJSON(filepath.Join(dir, CurrentFile), &cur); ok && (rerr != nil || cur.Version == to) {
+		if p != nil && p.Prev != nil && intact(dir, *p.Prev) {
+			// The launcher still checks it is newer than itself before it starts it.
+			err = writeJSON(filepath.Join(dir, CurrentFile), *p.Prev)
+		} else {
+			err = remove(filepath.Join(dir, CurrentFile))
+		}
+	}
 	if p != nil {
 		r := Result{OrderID: p.OrderID, To: to, Code: CodeFailed, Detail: detail, At: now.UTC(), Until: p.Until}
 		if e := writeJSON(filepath.Join(dir, ResultFile), r); e != nil && err == nil {
 			err = e
 		}
 	}
-	if e := writeJSON(filepath.Join(dir, FailedFile), failed{To: to, Code: CodeFailed, At: now.UTC()}); e != nil && err == nil {
+	f := failed{To: to, Code: CodeFailed, At: now.UTC(), Detail: detail}
+	if e := writeJSON(filepath.Join(dir, FailedFile), f); e != nil && err == nil {
 		err = e
 	}
 	if e := remove(filepath.Join(dir, PendingFile)); e != nil && err == nil {
@@ -233,17 +261,38 @@ func rollBack(dir string, p *Pending, to, detail string, now time.Time) error {
 	return err
 }
 
-// prune removes every build under programs/ but keep's (a version, "" for none), and any download left
-// half done. Only folders named like a version, or a version's .part, are touched.
-func prune(dir, keep string) []string {
+// intact says a kept build is still there with its hash, so program-current may name it again.
+func intact(dir string, c Current) bool {
+	if !version.MatchString(c.Version) {
+		return false
+	}
+	sum, err := fileSHA(ProgramPath(dir, c.Version))
+	return err == nil && sum == c.SHA256
+}
+
+// prune removes every build under programs/ but keep's (versions), and any download left half done. Only
+// folders named like a version, or a version's .part, are touched. While an update is pending, the build it
+// came from (prev) and the one it went to stay whatever keep says: going back needs the first, and the
+// launcher may be about to start the second.
+func prune(dir string, keep ...string) []string {
 	entries, err := os.ReadDir(filepath.Join(dir, ProgramsDir))
 	if err != nil {
 		return nil
 	}
+	kept := map[string]bool{}
+	for _, k := range keep {
+		kept[k] = true
+	}
+	if p := readPending(dir); p != nil {
+		kept[p.To] = true
+		if p.Prev != nil {
+			kept[p.Prev.Version] = true
+		}
+	}
 	var gone []string
 	for _, e := range entries {
 		name := e.Name()
-		if name == keep || !e.IsDir() || !version.MatchString(strings.TrimSuffix(name, ".part")) {
+		if kept[name] || !e.IsDir() || !version.MatchString(strings.TrimSuffix(name, ".part")) {
 			continue
 		}
 		if os.RemoveAll(filepath.Join(dir, ProgramsDir, name)) == nil {
@@ -279,4 +328,65 @@ func unsetenv(env []string, key string) []string {
 		}
 	}
 	return out
+}
+
+// Checking says this program is a build an update switched to that has not passed its health check yet:
+// launched, and update-pending names its version. Such a build goes back, rather than stop, on anything that
+// would otherwise end it for good (GoBack).
+func Checking(dir, v string, env []string) bool {
+	p := readPending(dir)
+	return getenv(env, EnvLaunched) == "1" && p != nil && p.To == v
+}
+
+// GoBack is a build being checked giving up on itself before its run began (its key or machine file cannot
+// be read, say): only a removal Wedge confirms is final, and a new build that cannot read the machine's
+// state is a failed update, not a removed machine. It returns the launcher recorded at the switch, to exec.
+func GoBack(dir, v, detail string, now time.Time) (launcher string, ok bool) {
+	p := readPending(dir)
+	if p == nil || p.To != v {
+		return "", false
+	}
+	_ = rollBack(dir, p, v, detail, now)
+	return p.Launcher, true
+}
+
+// Running is the version the launcher starts instead of itself, for `ligax-node version` and `status`: the
+// build program-current names when it is newer than installed, "" otherwise.
+func Running(dir, installed string) string {
+	var cur Current
+	if ok, err := readJSON(filepath.Join(dir, CurrentFile), &cur); !ok || err != nil || !version.MatchString(cur.Version) {
+		return ""
+	}
+	if release.Compare(cur.Version, installed) <= 0 {
+		return ""
+	}
+	return cur.Version
+}
+
+// Facts is what the root check needs of one path, read without following a final link.
+type Facts struct {
+	UID     uint32
+	Mode    os.FileMode
+	Symlink bool
+}
+
+// rootSafe says why root should not run what paths hold, nil when only root can change each of them: a
+// real file or folder (no link), root's, writable by nobody else. A root service that started a build any
+// user could swap would hand that user root (security review, 2026-12-23).
+func rootSafe(lstat func(string) (Facts, error), paths ...string) error {
+	for _, p := range paths {
+		f, err := lstat(p)
+		if err != nil {
+			return err
+		}
+		switch {
+		case f.Symlink:
+			return fmt.Errorf("%s is a link", p)
+		case f.UID != 0:
+			return fmt.Errorf("%s is not root's", p)
+		case f.Mode.Perm()&0o022 != 0:
+			return fmt.Errorf("%s can be changed by users other than root", p)
+		}
+	}
+	return nil
 }

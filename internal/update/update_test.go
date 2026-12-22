@@ -178,7 +178,7 @@ func listWith(t *testing.T, sum string, size int, expires time.Time) *release.Li
  "programs":[
   {"version":"1.4.0","target":"linux-amd64","archive":"ligax-node-1.4.0-linux-amd64.tar.gz","sha256":"%s","size":%d},
   {"version":"1.3.2","target":"linux-amd64","archive":"ligax-node-1.3.2-linux-amd64.tar.gz","sha256":"%s","size":1}],
- "supported":["1.4.0","1.3.2"],"packs":[],"storage":[{"host":"storage.googleapis.com","name":"ligax-releases"}]}`,
+ "supported":["1.4.0","1.3.2"],"packs":[],"storage":[{"host":"storage.googleapis.com","name":"example-releases"}]}`,
 		expires.Add(-10*24*time.Hour).Format(time.RFC3339), expires.Format(time.RFC3339), sum, size, strings.Repeat("b", 64))
 	l, err := release.Parse([]byte(raw))
 	if err != nil {
@@ -207,7 +207,7 @@ func newFixture(t *testing.T, version string) *fixture {
 	sum := sha256.Sum256(f.archive)
 	l := listWith(t, hex.EncodeToString(sum[:]), len(f.archive), now.Add(20*24*time.Hour))
 	f.order = protocol.Update{Version: "1.4.0", SHA256: hex.EncodeToString(sum[:]),
-		Link: "https://storage.googleapis.com/ligax-releases/ligax-node-1.4.0-linux-amd64.tar.gz?X-Goog-Signature=x"}
+		Link: "https://storage.googleapis.com/example-releases/ligax-node-1.4.0-linux-amd64.tar.gz?X-Goog-Signature=x"}
 	f.u = &Updater{Dir: f.dir, Version: version, Target: "linux-amd64", GOOS: "linux",
 		List: func() *release.List { return l },
 		Download: func(_ context.Context, archive, sum, dest string) error {
@@ -350,7 +350,7 @@ func TestRefusals(t *testing.T) {
 		},
 		"mismatch": func(f *fixture) protocol.Update {
 			o := f.order
-			o.Link = "https://storage.googleapis.com/ligax-releases/other.tar.gz"
+			o.Link = "https://storage.googleapis.com/example-releases/other.tar.gz"
 			return o
 		},
 		"release_list_expired": func(f *fixture) protocol.Update {

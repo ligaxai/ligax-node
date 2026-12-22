@@ -43,7 +43,13 @@ type Updater struct {
 	Now   func() time.Time
 	// After waits for the health check's deadline (time.After); tests set it.
 	After func(d time.Duration) <-chan time.Time
-	Log   *slog.Logger
+	// Sleep waits between looks at a busy machine before the switch; tests set it.
+	Sleep func(d time.Duration)
+	// Self is this program's path and Env its environment (os.Environ()): together they say which installed
+	// program it would exec, which update-pending records.
+	Self string
+	Env  []string
+	Log  *slog.Logger
 
 	mu      sync.Mutex
 	ctx     context.Context
@@ -51,7 +57,18 @@ type Updater struct {
 	working string                // the order being carried out, "" when none
 	state   *protocol.UpdateState // downloading or switching, while working
 	restart bool                  // a switch or a going back is waiting for `run` to end
+	// launcher is the installed program's path as update-pending recorded it, for ExecLauncher.
+	launcher string
 }
+
+// busyEvery is how often a busy machine is looked at again before the switch.
+const busyEvery = 5 * time.Second
+
+// downloadError is a failure on the way to the build, which a later order may get past
+// (CodeDownloadFailed); every other failure is the build's own (CodeFailed).
+type downloadError struct{ error }
+
+func (e downloadError) Unwrap() error { return e.error }
 
 // Open settles what a previous program left, and starts the health check when this build is the one an
 // update switched to. Called once, at start, after the launcher ran.
@@ -59,6 +76,7 @@ func (u *Updater) Open(ctx context.Context) {
 	u.mu.Lock()
 	u.ctx, u.started = ctx, u.now()
 	u.mu.Unlock()
+	u.logLast()
 	p := readPending(u.Dir)
 	switch {
 	case p == nil:
@@ -75,7 +93,8 @@ func (u *Updater) Open(ctx context.Context) {
 	case p.To != u.Version:
 		// Switched to p.To, and this program runs instead: the launcher found something wrong and could not
 		// say so, or a newer program was installed by hand. Either way that update did not happen.
-		// Going back drops program-current too, so the next start runs the launcher's own build again.
+		// Going back points program-current at the build it came from, or drops it; one that names this
+		// program, or prev, stays (the switch stopped between its two writes).
 		u.log().Warn("the update did not start", "to", p.To, "running", u.Version)
 		if err := rollBack(u.Dir, p, p.To, fmt.Sprintf("%s started instead of %s", u.Version, p.To), u.now()); err != nil {
 			u.log().Error("the failed update could not be recorded", "error", err.Error())
@@ -104,6 +123,7 @@ func (u *Updater) watch(ctx context.Context) {
 		return // healthy meanwhile
 	}
 	u.log().Warn("the update did not prove healthy in time: going back", "to", p.To)
+	u.launcher = p.Launcher
 	if err := rollBack(u.Dir, p, p.To, "no health check passed within 10 minutes", u.now()); err != nil {
 		u.log().Error("going back", "error", err.Error())
 	}
@@ -165,6 +185,16 @@ func (u *Updater) Refusal(a protocol.Update) string {
 	return ""
 }
 
+// Updating says an update is under way here: carried out, waiting for the switch, or switched to and not yet
+// healthy. The run manager refuses new work meanwhile (runs.Manager.Updating), so the machine is idle when the
+// program is replaced.
+func (u *Updater) Updating() bool {
+	u.mu.Lock()
+	working := u.working != "" || u.restart
+	u.mu.Unlock()
+	return working || readPending(u.Dir) != nil
+}
+
 func (u *Updater) busy() bool {
 	u.mu.Lock()
 	working := u.working != "" || u.restart
@@ -198,15 +228,24 @@ func (u *Updater) carry(ctx context.Context, orderID string, until time.Time, a 
 		return
 	}
 	u.working, u.state = "", nil
-	u.log().Warn("update failed", "to", a.Version, "order_id", orderID, "error", err.Error())
+	code := CodeFailed
+	var de downloadError
+	if errors.As(err, &de) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
+		code = CodeDownloadFailed
+	}
+	u.log().Warn("update failed", "to", a.Version, "order_id", orderID, "code", code, "error", err.Error())
 	now := u.now().UTC()
-	if e := writeJSON(filepath.Join(u.Dir, ResultFile), Result{OrderID: orderID, To: a.Version, Code: CodeFailed,
+	if e := writeJSON(filepath.Join(u.Dir, ResultFile), Result{OrderID: orderID, To: a.Version, Code: code,
 		Detail: err.Error(), At: now, Until: until}); e != nil {
-		// Not lost: the order is in the log as carried out, and a version other than this one is reported
-		// update_failed if Wedge sends it again (Outcome).
+		// Not lost: the order is in the log as carried out, and a version other than this one is refused if
+		// Wedge sends it again (Outcome).
 		u.log().Error("the failed update could not be recorded", "error", e.Error())
 	}
-	_ = writeJSON(filepath.Join(u.Dir, FailedFile), failed{To: a.Version, Code: CodeFailed, At: now})
+	if code == CodeFailed {
+		// Only the build's own failure is news for a day: a broken download is tried again by a new order.
+		_ = writeJSON(filepath.Join(u.Dir, FailedFile), failed{To: a.Version, Code: code, At: now,
+			Detail: err.Error(), Logged: true})
+	}
 }
 
 // install downloads, unpacks and checks the build, then switches to it on disk. Every step before the last
@@ -239,7 +278,10 @@ func (u *Updater) install(ctx context.Context, orderID string, until time.Time, 
 	defer os.RemoveAll(part) // gone by the rename when all went well
 	archive := filepath.Join(part, b.Archive)
 	if err := u.Download(ctx, b.Archive, b.SHA256, archive); err != nil {
-		return fmt.Errorf("download: %w", err)
+		if errors.Is(err, release.ErrBadArchive) {
+			return fmt.Errorf("download: %w", err)
+		}
+		return downloadError{fmt.Errorf("download: %w", err)}
 	}
 	bin := filepath.Join(part, exeName())
 	if err := unpack(archive, bin); err != nil {
@@ -256,11 +298,23 @@ func (u *Updater) install(ctx context.Context, orderID string, until time.Time, 
 	if err != nil {
 		return fmt.Errorf("the new build did not run: %w", err)
 	}
-	if f := strings.Fields(out); len(f) != 2 || f[0] != "ligax-node" || f[1] != b.Version {
+	// The first line only: a later line may say what else runs (`ligax-node version`).
+	if f := strings.Fields(firstLine(out)); len(f) != 2 || f[0] != "ligax-node" || f[1] != b.Version {
 		return fmt.Errorf("the new build says %q, not ligax-node %s", strings.TrimSpace(firstLine(out)), b.Version)
 	}
+	// Idle at the switch: new work is refused while this runs (Updating), but a chat or a run that began
+	// before may still be going. Wait for it until the order expires, then give up with nothing switched.
+	for u.Busy != nil && u.Busy() {
+		if ctx.Err() != nil {
+			return downloadError{ctx.Err()}
+		}
+		if !u.now().Before(until) {
+			return downloadError{errors.New("the machine stayed busy until the order expired")}
+		}
+		u.sleep(busyEvery)
+	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return downloadError{ctx.Err()}
 	}
 
 	u.mu.Lock()
@@ -281,15 +335,31 @@ func (u *Updater) install(ctx context.Context, orderID string, until time.Time, 
 	if u.Packs != nil {
 		keep = u.Packs()
 	}
-	p := Pending{OrderID: orderID, From: u.Version, To: b.Version, At: u.now().UTC(), Until: until, KeepPacks: keep}
+	// Going back returns to this build: to the kept build it is, or, when it is the installed program
+	// itself, to that. keep is its packs either way.
+	var prev *Current
+	var cur Current
+	if ok, err := readJSON(filepath.Join(u.Dir, CurrentFile), &cur); ok && err == nil && cur.Version == u.Version &&
+		intact(u.Dir, cur) {
+		prev = &cur
+	}
+	launcher := u.Self
+	if env := u.env(); getenv(env, EnvLaunched) == "1" && getenv(env, EnvLauncher) != "" {
+		launcher = getenv(env, EnvLauncher)
+	}
+	p := Pending{OrderID: orderID, From: u.Version, To: b.Version, At: u.now().UTC(), Until: until, KeepPacks: keep,
+		Prev: prev, Launcher: launcher}
 	if err := writeJSON(filepath.Join(u.Dir, PendingFile), p); err != nil {
 		return err
 	}
-	// program-current last: until it is written whole, the launcher runs itself.
+	// program-current last: until it is written whole, the launcher runs what it ran before.
 	if err := writeJSON(filepath.Join(u.Dir, CurrentFile), Current{Version: b.Version, SHA256: sum}); err != nil {
 		_ = remove(filepath.Join(u.Dir, PendingFile))
 		return err
 	}
+	u.mu.Lock()
+	u.launcher = launcher
+	u.mu.Unlock()
 	return nil
 }
 
@@ -348,20 +418,29 @@ func firstLine(s string) string {
 // Outcome is how to answer an update order the order log says was carried out, when Wedge sends it again:
 // "" (nothing yet: it is still under way or being checked), done (this program is that version), or refused
 // update_failed (it is not: the update failed, or was cut short by a stop before it could say so).
+//
+// A switch or a going back waiting for `run` to end is not settled either: this program is about to be
+// replaced. A result naming the order is the answer whatever this program's version is.
 func (u *Updater) Outcome(orderID string, a protocol.Update) (state, code string) {
 	u.mu.Lock()
-	working := u.working == orderID
+	unsettled := u.working == orderID || u.restart
 	u.mu.Unlock()
-	if working {
+	if unsettled {
 		return "", ""
 	}
 	if p := readPending(u.Dir); p != nil && p.OrderID == orderID {
 		return "", ""
 	}
+	var r Result
+	if ok, err := readJSON(filepath.Join(u.Dir, ResultFile), &r); ok && err == nil && r.OrderID == orderID {
+		return protocol.ReportRefused, r.Code
+	}
 	if a.Version == u.Version {
 		return protocol.ReportDone, ""
 	}
-	return protocol.ReportRefused, CodeFailed
+	// Carried out, and neither this version nor a recorded failure: a stop cut it short before it could say
+	// so. Nothing about the build is known, so Wedge may try again.
+	return protocol.ReportRefused, CodeDownloadFailed
 }
 
 // Results are the failed updates waiting to be reported: zero or one.
@@ -418,6 +497,31 @@ func (u *Updater) State() *protocol.UpdateState {
 	return nil
 }
 
+// Launcher is the installed program's path update-pending recorded, for ExecLauncher; "" when none was.
+func (u *Updater) Launcher() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.launcher
+}
+
+// logLast writes into the log file why the last update failed, once: a Mac's launcher writes to nowhere, so
+// a going back it decided on, with an order or without, is otherwise never seen.
+func (u *Updater) logLast() {
+	var r Result
+	if ok, err := readJSON(filepath.Join(u.Dir, ResultFile), &r); ok && err == nil {
+		u.log().Warn("the last update failed", "order_id", r.OrderID, "to", r.To, "code", r.Code, "detail", r.Detail)
+	}
+	var f failed
+	path := filepath.Join(u.Dir, FailedFile)
+	if ok, err := readJSON(path, &f); ok && err == nil && !f.Logged {
+		if r.OrderID == "" {
+			u.log().Warn("the last update failed", "to", f.To, "code", f.Code, "detail", f.Detail)
+		}
+		f.Logged = true
+		_ = writeJSON(path, f)
+	}
+}
+
 // Restarting says `run` should exec the launcher once it has stopped: to switch, or to go back.
 func (u *Updater) Restarting() bool {
 	u.mu.Lock()
@@ -448,12 +552,29 @@ func (u *Updater) probe(ctx context.Context, path string) (string, error) {
 		return u.Probe(ctx, path)
 	}
 	cmd := exec.CommandContext(ctx, path, "version")
-	cmd.Env = unsetenv(unsetenv(os.Environ(), EnvLaunched), EnvLauncher)
+	// A state folder that does not exist: the build says its own version and reads nothing of this machine's.
+	cmd.Env = setenv(unsetenv(unsetenv(os.Environ(), EnvLaunched), EnvLauncher), "LIGAX_NODE_STATE",
+		filepath.Join(filepath.Dir(path), "no-state"))
 	out, err := cmd.Output()
 	if len(out) > 4096 {
 		out = out[:4096]
 	}
 	return string(out), err
+}
+
+func (u *Updater) env() []string {
+	if u.Env != nil {
+		return u.Env
+	}
+	return os.Environ()
+}
+
+func (u *Updater) sleep(d time.Duration) {
+	if u.Sleep != nil {
+		u.Sleep(d)
+		return
+	}
+	time.Sleep(d)
 }
 
 func (u *Updater) now() time.Time {

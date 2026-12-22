@@ -709,14 +709,14 @@ func (f *fakeUpdater) Reported(id string)           { f.reported = append(f.repo
 func (f *fakeUpdater) State() *protocol.UpdateState { return f.state }
 
 func (r *rig) updateOrder(id string, seq int64) protocol.Signed {
-	return r.order(id, seq, "update", `{"version":"1.4.0","link":"https://storage.googleapis.com/ligax-releases/`+
+	return r.order(id, seq, "update", `{"version":"1.4.0","link":"https://storage.googleapis.com/example-releases/`+
 		`ligax-node-1.4.0-linux-amd64.tar.gz","sha256":"`+strings.Repeat("a", 64)+`"}`)
 }
 
 func newUpdateRig(t *testing.T) (*rig, *fakeUpdater) {
 	r := newRig(t)
 	r.wedge.set("approved")
-	r.agent.Machine.Storage = protocol.Storage{{Host: "storage.googleapis.com", Name: "ligax-releases"}}
+	r.agent.Machine.Storage = protocol.Storage{{Host: "storage.googleapis.com", Name: "example-releases"}}
 	f := &fakeUpdater{}
 	r.agent.Update = f
 	return r, f
