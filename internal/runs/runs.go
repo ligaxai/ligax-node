@@ -94,6 +94,9 @@ type Manager struct {
 	// else the code a train.start is refused with (update_needed, release_list_stale, no_release_list).
 	// Nil: no list is used (a test machine with `join --packs`).
 	Standing func() string
+	// Updating says a self-update is under way (update.Updater.Updating): new work is refused `busy` and no
+	// self-test starts, so the machine is idle when the program is replaced. Nil: never.
+	Updating func() bool
 
 	rmu sync.Mutex // guards Packs and Storage once SetRelease may run
 
@@ -242,6 +245,9 @@ func (m *Manager) Refusal(a protocol.TrainStart) string {
 }
 
 func (m *Manager) refusal(a protocol.TrainStart) string {
+	if m.updating() {
+		return CodeBusy
+	}
 	if m.Standing != nil {
 		if s := m.Standing(); s != "" {
 			return s

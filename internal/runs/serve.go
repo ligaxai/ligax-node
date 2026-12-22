@@ -187,6 +187,9 @@ func (m *Manager) ServeResume(ctx context.Context) {
 
 // LoadRefusal checks an adapter.load before it is logged as carried out: "" when it can be taken.
 func (m *Manager) LoadRefusal(a protocol.AdapterLoad) string {
+	if m.updating() {
+		return CodeBusy
+	}
 	if l := m.limits(); l != nil && l.NoChat {
 		return CodeNoChat
 	}
@@ -490,6 +493,9 @@ func (m *Manager) drop(name string) bool {
 // repo id. "" when done, else the refusal's code. A start of a server that runs, or a stop of one that is
 // stopped, changes nothing.
 func (m *Manager) ModelAction(action, name string) string {
+	if action != "model.stop" && m.updating() {
+		return CodeBusy // a server started now would be cut off by the switch
+	}
 	s := m.sv()
 	standing := ""
 	if action != "model.stop" && m.Standing != nil {

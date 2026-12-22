@@ -177,3 +177,31 @@ func (d Docker) Prune(ctx context.Context, keep map[string]bool) []string {
 	}
 	return gone
 }
+
+// PackRefs are the packs this program would run now, one per engine: what a self-update keeps on disk until
+// the new version has passed its health check, so a machine that goes back still has them
+// (docs/release-list.md, "Packs a machine no longer needs").
+func (m *Manager) PackRefs() []string {
+	var out []string
+	for _, ref := range m.packs() {
+		out = append(out, ref)
+	}
+	return out
+}
+
+func (m *Manager) updating() bool { return m.Updating != nil && m.Updating() }
+
+// Busy says whether replacing the program now would cut work short: a run, a base download, a self-test, or
+// a chat being answered. A self-update is refused `busy` meanwhile, and Wedge sends it again later.
+func (m *Manager) Busy() bool {
+	m.mu.Lock()
+	busy := m.cur != nil || m.chore != "" || m.fetch != ""
+	m.mu.Unlock()
+	if busy {
+		return true
+	}
+	s := m.sv()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inflight > 0
+}

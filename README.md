@@ -59,6 +59,12 @@ on its own and comes back after a crash:
 - **Mac:** a LaunchAgent, started when you sign in. Join as yourself, never with `sudo`; the state is in
   `~/Library/Application Support/ligax-node`.
 
+**Updates.** From 0.1.6 the program updates itself on Linux and Mac when LigaX asks and the machine is idle,
+only to a version in LigaX's signed release list. It keeps the new build in its state folder and never
+overwrites the installed program, which starts the new build; if the new build does not prove healthy within
+10 minutes, the machine goes back by itself to the build it ran before
+([`docs/release-list.md`](docs/release-list.md)). Windows, and 0.1.5 and older, are updated by hand.
+
 **The machine's own policy** (optional, owned by its administrator; `/etc/ligax-node/policy.yaml`) can only
 restrict what LigaX may do here, and LigaX cannot change it. A file the program cannot read fully means
 LigaX may do nothing until it is fixed, never "no limits".

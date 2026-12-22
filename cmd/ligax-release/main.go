@@ -9,7 +9,7 @@
 //	ligax-release pack   -version 1.4.0 -target linux-amd64 -bin ./ligax-node -out DIR
 //	ligax-release list   -dir DIR -serial N -storage host/bucket,… [-packs packs.json] [-days 30] > release-list.json
 //	ligax-release msg    -list release-list.json > msg.bin
-//	ligax-release sig    -list release-list.json -key <base64url public key> -raw sig.bin > release-list.json.sig
+//	ligax-release sig    -list release-list.json -key <base64url>[,<base64url>] -raw sig.bin[,sig2.bin] > release-list.json.sig
 //	ligax-release verify -list release-list.json -sig release-list.json.sig -keys <base64url>,…
 package main
 
@@ -288,17 +288,19 @@ func msg(args []string, w io.Writer) error {
 	return err
 }
 
-// sig wraps a raw 64-byte signature into release-list.json.sig, naming the key by its id, and refuses one
-// that does not check out against the list and the key given.
+// sig wraps raw 64-byte signatures into release-list.json.sig, naming each signature's key by its id. One
+// signature, or two during a key rotation (docs/release-list.md, "Rotation"): each must check out against
+// the list and one of the keys given, and no key may sign twice. The keys are the public halves machines
+// carry, so publish.sh can pass LIGAX_RELEASE_KEYS whole and the tool finds which key made each signature.
 func sig(args []string, w io.Writer) error {
 	fs := flag.NewFlagSet("sig", flag.ContinueOnError)
+	keyText := fs.String("key", "", "the release keys' public halves, base64url, comma-separated")
 	path := fs.String("list", "", "release-list.json")
-	keyText := fs.String("key", "", "the release key's public half, base64url")
-	rawPath := fs.String("raw", "", "the 64-byte signature the KMS made over `msg`'s bytes")
+	rawPaths := fs.String("raw", "", "the 64-byte signatures the KMS made over `msg`'s bytes, comma-separated")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	key, err := protocol.ParsePublicKey(*keyText)
+	keys, err := release.ParseKeys(*keyText)
 	if err != nil {
 		return err
 	}
@@ -306,15 +308,37 @@ func sig(args []string, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(*rawPath)
-	if err != nil {
-		return err
+	msg := append([]byte(domain), b...)
+	var sigs []map[string]string
+	used := map[string]bool{}
+	for _, rp := range strings.Split(*rawPaths, ",") {
+		if rp = strings.TrimSpace(rp); rp == "" {
+			continue
+		}
+		raw, err := os.ReadFile(rp)
+		if err != nil {
+			return err
+		}
+		id := ""
+		for _, k := range keys {
+			if len(raw) == ed25519.SignatureSize && ed25519.Verify(k, msg, raw) {
+				id = release.KeyID(k)
+			}
+		}
+		switch {
+		case id == "":
+			return fmt.Errorf("the signature in %s does not match this list and any key given", rp)
+		case used[id]:
+			// Two KMS versions of one key, or one version named twice: a rotation needs two keys.
+			return fmt.Errorf("two signatures by key %s: a rotation signs with two different keys", id)
+		}
+		used[id] = true
+		sigs = append(sigs, map[string]string{"key_id": id, "sig": protocol.B64.EncodeToString(raw)})
 	}
-	if len(raw) != ed25519.SignatureSize || !ed25519.Verify(key, append([]byte(domain), b...), raw) {
-		return errors.New("the signature does not match this list and key")
+	if len(sigs) == 0 || len(sigs) > release.MaxKeys {
+		return fmt.Errorf("one or %d signatures", release.MaxKeys)
 	}
-	out, _ := json.Marshal(map[string]any{"format": release.Format, "sigs": []map[string]string{
-		{"key_id": release.KeyID(key), "sig": protocol.B64.EncodeToString(raw)}}})
+	out, _ := json.Marshal(map[string]any{"format": release.Format, "sigs": sigs})
 	_, err = w.Write(out)
 	return err
 }

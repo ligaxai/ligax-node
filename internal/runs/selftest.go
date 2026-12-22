@@ -131,6 +131,9 @@ func (m *Manager) selftestPath() string { return filepath.Join(m.Dir, "runs", "s
 // it does (only not on the base being downloaded). A self-test reads the bases, so none starts meanwhile.
 func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 	m.init()
+	if m.updating() {
+		return CodeBusy // the program is being replaced: Wedge sends the prepare again later
+	}
 	if m.Standing != nil {
 		if s := m.Standing(); s != "" {
 			return s // a program the list no longer allows takes no work, a fetch included
@@ -400,6 +403,9 @@ func (m *Manager) Due(ctx context.Context) {
 	}
 	if m.barred() {
 		return // a self-test runs packs: not while the list allows this program no work
+	}
+	if m.updating() {
+		return // the program is being replaced; the new one tests when it is due
 	}
 	if m.MayTest != nil && !m.MayTest() {
 		return // M7d: a workspace's machine whose check nobody allowed (or was withdrawn) tests nothing

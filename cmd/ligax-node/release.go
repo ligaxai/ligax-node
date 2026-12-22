@@ -7,13 +7,17 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ligaxai/ligax-node/internal/host"
 	"github.com/ligaxai/ligax-node/internal/release"
 	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/state"
+	"github.com/ligaxai/ligax-node/internal/update"
+	"github.com/ligaxai/ligax-node/protocol"
 )
 
 // Set by release builds (docs/release-list.md): -X main.releaseKeys=<base64url>,<base64url>
@@ -67,7 +71,7 @@ func newHolder(dir string) (*release.Holder, error) {
 // packsFrom turns a list into this machine's pack per engine: its own system's builds, the highest spec it
 // speaks, the build for its hardware. A Linux image pack needs the registry built in; without one it is
 // left out (its work is then refused no_engine).
-func packsFrom(l *release.List, nvidia bool, log *slog.Logger) (map[string]string, []string) {
+func packsFrom(l *release.List, nvidia bool, log *slog.Logger) (map[string]string, []string, []protocol.PackChoice) {
 	target := runtime.GOOS + "-" + runtime.GOARCH
 	// Kept: every pack the list names for this system, every build and every spec, so an older program this
 	// machine goes back to still finds its own (docs/release-list.md, "Packs a machine no longer needs").
@@ -87,23 +91,32 @@ func packsFrom(l *release.List, nvidia bool, log *slog.Logger) (map[string]strin
 		keep = append(keep, p.Ref(packRegistry))
 	}
 	out := map[string]string{}
+	var chosen []protocol.PackChoice
 	for engine, p := range release.Choose(l.PacksFor(target, specs...), nvidia) {
 		if p.Image != "" && packRegistry == "" {
 			log.Warn("release list: an image pack, but this build has no registry", "engine", engine)
 			continue
 		}
 		out[engine] = p.Ref(packRegistry)
+		chosen = append(chosen, protocol.PackChoice{Engine: p.Engine, Version: p.Version, Target: p.Target})
 	}
-	return out, keep
+	// In engine order: the heartbeat says the same thing the same way each time.
+	sort.Slice(chosen, func(i, j int) bool { return chosen[i].Engine < chosen[j].Engine })
+	return out, keep, chosen
 }
 
 // wireRelease connects the holder to the run manager: every list taken (the held one at start too) sets
-// the packs and storage, and removes packs no longer named. Native packs the machine lacks are fetched
-// from the release address, checked by size and hash.
-func wireRelease(ctx context.Context, h *release.Holder, mgr *runs.Manager, log *slog.Logger) {
+// the packs and storage, and removes packs no longer named, except those a build being updated from ran
+// (upd.KeepPacks). Native packs the machine lacks are fetched from the release address, checked by size
+// and hash. It returns the packs chosen, for the heartbeat.
+func wireRelease(ctx context.Context, h *release.Holder, mgr *runs.Manager, upd *update.Updater,
+	log *slog.Logger) *choice {
 	nvidia := len(host.GPUs(ctx)) > 0
+	chosen := &choice{}
 	h.Took = func(l *release.List) {
-		packs, keep := packsFrom(l, nvidia, log)
+		packs, keep, picked := packsFrom(l, nvidia, log)
+		chosen.set(picked)
+		keep = append(keep, upd.KeepPacks()...)
 		mgr.SetRelease(packs, l.Storage)
 		log.Info("release list taken", "serial", l.Serial, "current", l.Current(), "packs", len(packs))
 		// Pruned out of the way of the caller: removing a pack can take a while.
@@ -121,6 +134,26 @@ func wireRelease(ctx context.Context, h *release.Holder, mgr *runs.Manager, log 
 		mgr.Launcher = l
 	}
 	mgr.Standing = h.Standing
+	return chosen
+}
+
+// choice is the packs the last list taken gives this machine, read by the heartbeat while a list is taken.
+type choice struct {
+	mu    sync.Mutex
+	packs []protocol.PackChoice
+}
+
+func (c *choice) set(p []protocol.PackChoice) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.packs = p
+}
+
+// Load is the heartbeat's `packs`.
+func (c *choice) Load() []protocol.PackChoice {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]protocol.PackChoice(nil), c.packs...)
 }
 
 // releaseLoop fetches the list at start, every release.Every, and sooner when Wedge names a higher serial.

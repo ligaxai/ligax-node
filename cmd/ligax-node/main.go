@@ -35,6 +35,7 @@ import (
 	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/service"
 	"github.com/ligaxai/ligax-node/internal/state"
+	"github.com/ligaxai/ligax-node/internal/update"
 	"github.com/ligaxai/ligax-node/internal/wedge"
 	"github.com/ligaxai/ligax-node/protocol"
 )
@@ -82,7 +83,16 @@ func main() {
 	case "join":
 		err = join(args)
 	case "run":
+		// The installed program first starts the newer build an update left, if there is one (M8); it
+		// returns when this build should run itself.
+		launch()
 		err = runService(run)
+		if errors.Is(err, errSwitch) {
+			// The run has stopped as on SIGTERM: the installed program now starts the new build, or the
+			// one this build goes back to.
+			dir, _ := state.Dir()
+			err = update.ExecLauncher(selfPath(), switchTo, dir, version, os.Geteuid() == 0, os.Args, os.Environ())
+		}
 	case "check":
 		err = checkCmd(args)
 	case "status":
@@ -96,7 +106,11 @@ func main() {
 	case "uninstall":
 		err = leave(true)
 	case "version", "--version":
+		// The first line is all an update's own check of a new build reads: keep it this shape.
 		fmt.Println("ligax-node", version)
+		if r := runningVersion(); r != "" {
+			fmt.Printf("installed %s, running %s (updated by LigaX)\n", version, r)
+		}
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:
@@ -308,37 +322,57 @@ func join(args []string) error {
 }
 
 func run() error {
+	// A build an update switched to, before its health check: anything that would end it here, before it
+	// has talked to Wedge, is a failed update and goes back. Stopping as removed would turn the service off
+	// on a machine nobody removed; only a removal Wedge confirms is final.
+	dir, _ := state.Dir()
+	checking := dir != "" && update.Checking(dir, version, os.Environ())
+	fail := func(err error, removed bool) error {
+		if checking {
+			if l, ok := update.GoBack(dir, version, "it could not start: "+err.Error(), time.Now()); ok {
+				fmt.Fprintln(os.Stderr, "ligax-node: this update could not start, going back:", err)
+				switchTo = l
+				return errSwitch
+			}
+		}
+		fmt.Fprintln(os.Stderr, "ligax-node:", err)
+		if removed {
+			return agent.ErrRemoved
+		}
+		return err
+	}
 	store, err := open("run")
 	if err != nil {
-		return err
+		return fail(err, false)
 	}
 	m, err := store.Machine()
 	if errors.Is(err, os.ErrNotExist) {
 		// Exits as removed, so a service left enabled after a removal does not restart forever.
-		fmt.Fprintln(os.Stderr, "ligax-node: this machine has not joined; run `ligax-node join <code>`")
-		return agent.ErrRemoved
+		return fail(errors.New("this machine has not joined; run `ligax-node join <code>`"), true)
 	}
 	if err != nil {
-		return err
+		return fail(err, false)
 	}
 	key, err := store.LoadKey()
 	if err != nil {
 		// Nothing a restart can mend: stop as removed, so the service does not loop.
-		fmt.Fprintln(os.Stderr, "ligax-node:", err)
-		return agent.ErrRemoved
+		return fail(err, true)
 	}
 	st, _ := store.Status()
 	client, err := runClient(m, st)
 	if err != nil {
-		return err
+		return fail(err, false)
 	}
 	logFile := &rotating{path: filepath.Join(store.Dir, state.LogFile)}
 	defer logFile.Close()
 	log := slog.New(slog.NewTextHandler(everyWriter{logFile, os.Stderr}, nil))
 	log.Info("started", "version", version, "machine_id", m.MachineID)
 
-	ctx, stop := signal.NotifyContext(runContext(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(runContext(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// An update ends the run the way a stop does, then the program is replaced (errSwitch).
+	ctx, restart := context.WithCancel(sigCtx)
+	defer restart()
 	mgr := &runs.Manager{
 		Dir: store.Dir, Storage: m.Storage, Packs: m.Packs, Launcher: runs.NewLauncher(ctx, store.Dir), Wedge: client,
 		Token: func(ctx context.Context) (string, error) { return client.Token(ctx, m.MachineID, key) },
@@ -391,10 +425,30 @@ func run() error {
 	a.Relay = rc
 	h, err := newHolder(store.Dir)
 	if err != nil {
-		return err
+		return fail(err, false)
 	}
+	upd := &update.Updater{Dir: store.Dir, Version: version, Target: runtime.GOOS + "-" + runtime.GOARCH,
+		GOOS: runtime.GOOS, Busy: mgr.Busy, Packs: mgr.PackRefs, Self: selfPath(), Log: log,
+		Restart: func() {
+			restart()
+			// A run that does not end in a minute is not waited for: exiting with an error has the service
+			// manager start the installed program, which starts the right build.
+			time.AfterFunc(switchWithin, func() {
+				log.Error("the program did not stop to switch in time; exiting")
+				os.Exit(1)
+			})
+		}}
+	mgr.Updating = upd.Updating
 	if h != nil {
-		wireRelease(ctx, h, mgr, log)
+		upd.List, upd.Download = h.List, h.Download
+		upd.OnHealthy = func() {
+			// The packs kept for going back are no longer needed: prune against the list as it is.
+			if l := h.List(); l != nil && h.Took != nil {
+				h.Took(l)
+			}
+		}
+		chosen := wireRelease(ctx, h, mgr, upd, log)
+		a.Packs = chosen.Load
 		if err := h.Open(); err != nil {
 			log.Warn("the held release list was not used", "error", err.Error())
 		}
@@ -408,13 +462,15 @@ func run() error {
 			}
 		}
 	}
+	upd.Open(ctx)
+	a.Update = upd
 	mgr.Resume(ctx)
 	mgr.ServeResume(ctx) // the model server comes back with what it served (M5-D7)
 	go mgr.Send(ctx)
 	err = a.Run(ctx)
 	// Told to stop, or the agent itself ended (the machine was removed, or it failed): the run saves a
 	// checkpoint and waits on disk for the next start. Its context is ended here so Wait cannot hang.
-	told := ctx.Err() != nil
+	told := sigCtx.Err() != nil
 	stop()
 	mgr.StopServing()
 	mgr.Wait()
@@ -422,7 +478,70 @@ func run() error {
 		log.Info("stopped")
 		return nil
 	}
+	if upd.Restarting() {
+		log.Info("stopped to switch the program")
+		switchTo = upd.Launcher()
+		return errSwitch
+	}
 	return err
+}
+
+// switchWithin is how long a run has to end once an update asked it to.
+const switchWithin = time.Minute
+
+// switchTo is the installed program as update-pending recorded it, for update.ExecLauncher after errSwitch.
+var switchTo string
+
+// selfPath is this program's own file, links followed.
+func selfPath() string {
+	self, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(self); err == nil {
+		return real
+	}
+	return self
+}
+
+// runningVersion is the build the installed program starts instead of itself, "" when it runs itself: for
+// `version` and `status`, since a person runs the installed program and would otherwise read its version.
+func runningVersion() string {
+	dirs := []string{}
+	if d, err := state.Dir(); err == nil {
+		dirs = append(dirs, d)
+	}
+	if runtime.GOOS == "linux" && os.Getenv("LIGAX_NODE_STATE") == "" {
+		dirs = append(dirs, service.SystemState) // the system service's, read as another user
+	}
+	for _, d := range dirs {
+		if r := update.Running(d, version); r != "" {
+			return r
+		}
+	}
+	return ""
+}
+
+// errSwitch ends `run` so the program can exec the installed program (update.ExecLauncher) once every
+// deferred clean-up has run: the log file closed, the relay sockets shut.
+var errSwitch = errors.New("switching the program")
+
+// launch is the installed program's first step (update.Launcher): it execs the newer build program-current
+// names, and returns when this build should run itself. Windows has no exec; it never has a newer build.
+func launch() {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	dir, err := state.Dir()
+	if err != nil {
+		return
+	}
+	self := selfPath()
+	if self == "" {
+		return
+	}
+	(&update.Launcher{Dir: dir, Version: version, Self: self, Args: os.Args, Env: os.Environ(), GOOS: runtime.GOOS,
+		Root: os.Geteuid() == 0, Exec: syscall.Exec, Say: os.Stderr}).Launch()
 }
 
 // maxLog keeps one old log beside the current one, so the folder never grows without end.
@@ -663,6 +782,9 @@ func status() error {
 		fmt.Println("Match code:", st.MatchCode)
 	}
 	fmt.Println("Machine:", m.MachineID)
+	if r := update.Running(store.Dir, version); r != "" {
+		fmt.Printf("Program: installed %s, running %s (updated by LigaX)\n", version, r)
+	}
 	if !st.LastBeatAt.IsZero() {
 		fmt.Println("Last heard by LigaX:", st.LastBeatAt.Local().Format(time.RFC1123))
 	}
@@ -790,11 +912,14 @@ func leave(uninstall bool) error {
 // taken; `uninstall` takes the program off, so it goes too. Missing one here made `uninstall` refuse the
 // folder as holding "files this program did not make" (live pass, a Mac, 2026-12-21).
 // Each package names its own files, so a file one adds later is not missed here.
-var ownFiles = append([]string{state.LogFile, state.LogFile + ".1"}, release.Files()...)
+var ownFiles = append(append([]string{state.LogFile, state.LogFile + ".1"}, release.Files()...), update.Files()...)
 
 // removeOwnFiles deletes ownFiles from dir, then dir itself, which must then be empty: anything else in it
 // is not this program's to delete.
 func removeOwnFiles(dir string) error {
+	if err := update.Forget(dir); err != nil {
+		return err
+	}
 	for _, name := range ownFiles {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err

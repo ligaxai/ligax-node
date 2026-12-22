@@ -163,3 +163,48 @@ func quoteAll(s []string) []string {
 	}
 	return out
 }
+
+// While the program is being replaced, no new work is taken: a run, a base download, an adapter or a model
+// server started now would be cut off by the switch.
+func TestNothingNewIsTakenWhileTheProgramUpdates(t *testing.T) {
+	r := newRig(t, "wait")
+	m := r.manager(t, t.TempDir())
+	updating := true
+	m.Updating = func() bool { return updating }
+	if c := m.Start(context.Background(), "o", r.order); c != CodeBusy {
+		t.Fatalf("train.start: %q", c)
+	}
+	if c := m.Prepare(context.Background(), protocol.Prepare{Base: r.order.Base}); c != CodeBusy {
+		t.Fatalf("prepare: %q", c)
+	}
+	if c := m.LoadRefusal(protocol.AdapterLoad{Name: "a"}); c != CodeBusy {
+		t.Fatalf("adapter.load: %q", c)
+	}
+	if c := m.ModelAction("model.start", "o/m"); c != CodeBusy {
+		t.Fatalf("model.start: %q", c)
+	}
+	if c := m.ModelAction("model.stop", "o/m"); c == CodeBusy {
+		t.Fatal("a stop was refused busy")
+	}
+	updating = false
+	if c := m.Start(context.Background(), "o", r.order); c == CodeBusy {
+		t.Fatal("refused once the update was over")
+	}
+	m.Stop("o-stop", r.order.JobID, r.order.Attempt)
+	m.Wait()
+}
+
+func TestBusyCountsARunInHand(t *testing.T) {
+	r := newRig(t, "wait")
+	if r.m.Busy() {
+		t.Fatal("busy with nothing")
+	}
+	if c := r.m.Start(context.Background(), "o-1", r.order); c != "" {
+		t.Fatal(c)
+	}
+	if !r.m.Busy() {
+		t.Fatal("a run is not busy")
+	}
+	r.m.Stop("o-2", r.order.JobID, r.order.Attempt)
+	r.m.Wait()
+}

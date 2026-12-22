@@ -439,3 +439,41 @@ func TestAMachineChoosesTheBuildForItsHardware(t *testing.T) {
 		t.Fatalf("spec %d", got.Spec)
 	}
 }
+
+// A self-update fetches its program build the same way: by the list's name, size and hash, never the order's.
+func TestAProgramArchiveIsDownloadedOnlyAsTheListNamesIt(t *testing.T) {
+	pub, priv := key(t)
+	a := &address{files: map[string][]byte{}}
+	dir := t.TempDir()
+	h, _ := newHolder(t, dir, pub, a, &clock{during})
+	h.Open()
+	body := []byte("ligax-node 1.4.0")
+	sum := sha256.Sum256(body)
+	name := "ligax-node-1.4.0-linux-amd64.tar.gz"
+	a.publish(t, priv, func(m map[string]any) {
+		for _, p := range m["programs"].([]any) {
+			if p := p.(map[string]any); p["archive"] == name {
+				p["sha256"], p["size"] = hex.EncodeToString(sum[:]), len(body)
+			}
+		}
+	})
+	if err := h.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dir, name)
+	want := hex.EncodeToString(sum[:])
+	a.files[name] = append(body, '!')
+	if err := h.Download(context.Background(), name, want, dest); err == nil {
+		t.Fatal("a larger program archive was kept")
+	}
+	a.files[name] = body
+	if err := h.Download(context.Background(), name, strings.Repeat("a", 64), dest); err == nil {
+		t.Fatal("a program archive was fetched for a hash the list does not name")
+	}
+	if err := h.Download(context.Background(), name, want, dest); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); string(got) != string(body) {
+		t.Fatal("archive")
+	}
+}
