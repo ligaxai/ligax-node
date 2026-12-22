@@ -70,12 +70,13 @@ Every connection is opened **by the machine**. A machine never listens on a publ
 ```json
 {"protocol": 1, "join_code": "…", "public_key": "<base64url, 32 bytes>", "version": "0.1.3",
  "name": "workstation-7", "system": {"os": "linux", "os_name": "Ubuntu 24.04", "arch": "arm64", "gpu": "…",
- "shared_memory": true, "is_laptop": false}, "match_commit": "<base64url, 32 bytes>"}
+ "gpu_driver": "580.95.05", "shared_memory": true, "is_laptop": false}, "match_commit": "<base64url, 32 bytes>"}
 ```
 
 `201` → `{"protocol": 1, "machine_id": "…", "match_salt": "<base64url>", "state": "waiting_approval",
 "order_key": "<base64url>", "poll_seconds": 10}`. A join without `match_commit` (an older program) also gets
-`"match_code"`, Wedge's v2 copy.
+`"match_code"`, Wedge's v2 copy. `system.gpu_driver` is the NVIDIA driver version, left out when there is no
+NVIDIA GPU or it cannot be read.
 
 The machine works the match code out itself from `match_salt` and its own nonce and prints its own, never one from
 the answer: a code copied from the answer would prove nothing, and reading it would let Wedge choose v2 (rule 1
@@ -172,7 +173,8 @@ Wedge drops a machine still waiting after an hour.
 {"protocol": 1, "version": "0.1.0", "readings": {…}, "models": […], "bases": […], "self_test": {…} | null,
  "running": [{"order_id": "…", "attempt": 1, "state": "training", "progress": 42}],
  "paused": false, "limits": {"no_training": false, "no_chat": false, "memory_cap_bytes": 8589934592} | null,
- "on_mains": true, "list_serial": 42, "release_problem": "update_needed"}
+ "on_mains": true, "list_serial": 42, "release_problem": "update_needed",
+ "fetching": {"repo_id": "…", "revision": "…", "bytes_done": 1048576, "bytes_total": 3758096384} | null}
 ```
 
 `readings`, `models`, `bases` and `self_test` have the shapes of the same fields in Wedge's machines contract
@@ -186,9 +188,14 @@ list or takes no new work under it (`update_needed`, `release_list_stale`, `rele
 and both are left out by a test build that uses no list ([`docs/release-list.md`](../docs/release-list.md)). Wedge
 places no run on a machine whose `release_problem` is `update_needed`, `release_list_stale` or `no_release_list`:
 the machine would refuse it.
-`200` → `{"protocol": 1, "orders": [SignedOrder], "next_seconds": 20, "release_serial": 42}`. `release_serial`
+`fetching` is the base download under way (always sent, `null` when none): bytes so far and the base's whole
+size, `bytes_total` `null` while it is being sized or when storage does not say.
+`200` → `{"protocol": 1, "orders": [SignedOrder], "next_seconds": 20, "release_serial": 42, "may_test": true}`. `release_serial`
 (optional) is the highest list serial Wedge holds: a machine below it fetches the list sooner. It is a hint;
-the machine takes only a list it fetched from the release address and checked itself.
+the machine takes only a list it fetched from the release address and checked itself. `may_test` (optional)
+says whether the machine may run its own self-test: a workspace's machine is tested only once a person in that
+workspace allows it. The machine keeps the last value; until its first answer since it started it runs no
+self-test, and an answer without the field allows (a Wedge that does not send it).
 
 Refusals: `401 token_invalid` (ask for a new token once; if the new one is refused too, wait as for an unreachable
 Wedge), `403 removed` (as for a token). On every route: `422 invalid` (a body Wedge cannot read) and

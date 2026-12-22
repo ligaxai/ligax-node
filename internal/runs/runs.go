@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ligaxai/ligax-node/engine"
@@ -78,8 +79,8 @@ type Manager struct {
 	// waits while it is high. Nil, or nil returned: not known, which holds nothing back.
 	CPULoad func() *float64
 	// MayTest is Wedge's last word on whether this machine may run its self-test (M7d `may_test`): false
-	// for a workspace's machine whose check nobody allowed, or one withdrawn. Nil, or an answer without
-	// it, allows (an older Wedge).
+	// for a workspace's machine whose check nobody allowed, or one withdrawn, and until Wedge's first
+	// answer since the program started (agent.MayTest). Nil allows (tests).
 	MayTest func() bool
 	// SocketDir, when set, is where the model server's socket folder goes instead of the state folder (tests:
 	// a Unix socket's path is limited to about 100 bytes).
@@ -107,6 +108,8 @@ type Manager struct {
 	// already proved the base a run needs. One download at a time, and never the base a run is using.
 	fetch     string
 	stopFetch context.CancelFunc
+	// fetching is the base download now going, with how far it has come; nil when none (M7d).
+	fetching  atomic.Pointer[fetchProgress]
 	gone      bool
 	rechecks  int       // recheck orders taken: a self-test that began before the last one is not saved
 	cutAt     time.Time // when the last self-test was cut short: the next waits cutAgainAfter

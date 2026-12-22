@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"sync/atomic"
 	"time"
 
 	"github.com/ligaxai/ligax-node/internal/host"
@@ -78,7 +79,17 @@ type Agent struct {
 	status  state.Status
 	printed string
 	refused bool // the last heartbeat's token was refused
+	// mayTest is Wedge's last word on the self-test (M7d): 0 no answer since the program started, 1
+	// allowed, 2 held. No answer is held, not allowed: an update restarts the program, and the re-test it
+	// owes must wait for the workspace's word, which lives only at Wedge. An answer without the field
+	// (a Wedge from before M7d) allows, so the test waits one heartbeat at most.
+	mayTest atomic.Int32
 }
+
+// MayTest reports Wedge's last word on whether this machine may run its own self-test: false until
+// the first answer since start, and while the workspace has not allowed its check or has withdrawn
+// it. runs.Manager.MayTest reads it.
+func (a *Agent) MayTest() bool { return a.mayTest.Load() == 1 }
 
 // Run returns ErrRemoved, or ctx's error when the program is told to stop.
 func (a *Agent) Run(ctx context.Context) error {
@@ -158,6 +169,11 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 		return 0, err
 	}
 	a.refused = false
+	if answer.MayTest == nil || *answer.MayTest {
+		a.mayTest.Store(1)
+	} else {
+		a.mayTest.Store(2) // kept until an answer says otherwise
+	}
 	if answer.ReleaseSerial != nil && a.Hint != nil {
 		a.Hint(*answer.ReleaseSerial)
 	}
@@ -197,10 +213,12 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 	}
 	readings, _ := json.Marshal(r)
 	bases, selfTest, models := json.RawMessage("[]"), json.RawMessage("null"), json.RawMessage("[]")
+	fetching := json.RawMessage("null")
 	if a.Runs != nil {
 		a.Runs.Due(ctx)      // owed after joining, an update, a new base or a recheck; returns at once
 		a.Runs.ServePolicy() // the policy file now says no chat, or allows it again
 		bases, selfTest, models = a.Runs.Bases(), a.Runs.SelfTestReport(), a.Runs.Models()
+		fetching = a.Runs.FetchingReport()
 	}
 	// Other programs' model servers the administrator lists: shown with their health, never controlled.
 	models = others.Append(models, listed, others.Check(ctx, listed))
@@ -214,6 +232,7 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		Models:         models,
 		Bases:          bases,
 		SelfTest:       selfTest,
+		Fetching:       fetching,
 		Running:        a.running(),
 		Paused:         a.Store.Paused(),
 		Limits:         limits,

@@ -378,6 +378,9 @@ func run() error {
 	}
 	a := &agent.Agent{Store: store, Client: client, Key: key, Machine: *m, Log: log, Out: os.Stdout,
 		PolicyPath: policy.Path(), Runs: mgr, OnMains: host.OnMains}
+	// The self-test waits for the workspace's word, which reaches the machine in Wedge's heartbeat answer
+	// (M7d `may_test`); the agent is made after the manager, so this is set here.
+	mgr.MayTest = a.MayTest
 	// Chats come down these sockets and go to the model server on its local chat route only (M5c); the
 	// sockets also make the machine present and let a removal cut it off (4001 → the next token request is
 	// refused as removed).

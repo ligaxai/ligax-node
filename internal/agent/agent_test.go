@@ -37,6 +37,7 @@ type fakeWedge struct {
 	badTokens int    // answer this many heartbeats with token_invalid
 	down      bool   // answer everything with a 503 page, as a load balancer does
 	release   *int64 // the release_serial the heartbeat answer names; nil: left out
+	mayTest   *bool  // the may_test the heartbeat answer names; nil: left out
 }
 
 func (f *fakeWedge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -78,7 +79,7 @@ func (f *fakeWedge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewDecoder(r.Body).Decode(&hb)
 		f.beats = append(f.beats, hb)
 		json.NewEncoder(w).Encode(protocol.HeartbeatAnswer{Protocol: 1, Orders: f.orders, NextSeconds: 20,
-			ReleaseSerial: f.release})
+			ReleaseSerial: f.release, MayTest: f.mayTest})
 		f.orders = nil
 	case "/machines/agent/v1/report":
 		var rep protocol.Report
@@ -519,6 +520,40 @@ func TestTheHeartbeatCarriesTheReleaseListAndPassesOnTheHint(t *testing.T) {
 	}
 	if len(heard) != 1 || heard[0] != 42 {
 		t.Fatalf("hint = %v", heard)
+	}
+}
+
+// Wedge's may_test is kept until an answer says otherwise. Before the first answer since start the test
+// is held (an update restarts the program, and its re-test waits for the workspace's word); an answer
+// without the field, from a Wedge before M7d, allows (M7d).
+func TestMayTestKeepsWedgesLastWordAndHoldsUntilTheFirstAnswer(t *testing.T) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	if r.agent.MayTest() {
+		t.Fatal("allowed before any answer")
+	}
+	no, yes := false, true
+	set := func(v *bool) {
+		r.wedge.mu.Lock()
+		r.wedge.mayTest = v
+		r.wedge.mu.Unlock()
+	}
+	set(&no)
+	r.run(1)
+	if r.agent.MayTest() {
+		t.Fatal("may_test false was not kept")
+	}
+	set(&yes)
+	r.run(1)
+	if !r.agent.MayTest() {
+		t.Fatal("may_test true did not lift the hold")
+	}
+	set(&no)
+	r.run(1)
+	set(nil)
+	r.run(1)
+	if !r.agent.MayTest() {
+		t.Fatal("an answer without may_test (a Wedge before M7d) did not allow")
 	}
 }
 

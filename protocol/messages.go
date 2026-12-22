@@ -5,10 +5,13 @@ import "encoding/json"
 // These are read loosely: an unknown field is ignored (SPEC "Rules" 2). Only orders are strict.
 
 type System struct {
-	OS           string `json:"os"`
-	OSName       string `json:"os_name"` // what a person reads: "Ubuntu 24.04", "macOS 15.2", "Windows 11"
-	Arch         string `json:"arch"`
-	GPU          string `json:"gpu,omitempty"`
+	OS     string `json:"os"`
+	OSName string `json:"os_name"` // what a person reads: "Ubuntu 24.04", "macOS 15.2", "Windows 11"
+	Arch   string `json:"arch"`
+	GPU    string `json:"gpu,omitempty"`
+	// GPUDriver is the NVIDIA driver version ("580.95.05"); left out without one. Wedge tells a person
+	// before anything is downloaded that a driver older than the packs need cannot run them (M7d).
+	GPUDriver    string `json:"gpu_driver,omitempty"`
 	SharedMemory *bool  `json:"shared_memory"`
 	IsLaptop     *bool  `json:"is_laptop"`
 }
@@ -80,6 +83,8 @@ type Heartbeat struct {
 	Models   json.RawMessage `json:"models"`
 	Bases    json.RawMessage `json:"bases"`
 	SelfTest json.RawMessage `json:"self_test"`
+	// Fetching is the base download going now, with its progress, or null (M7d).
+	Fetching json.RawMessage `json:"fetching"`
 	Running  []Running       `json:"running"`
 	// Paused is true when someone paused LigaX's work on the machine itself (ligax-node pause).
 	Paused bool `json:"paused"`
@@ -195,6 +200,12 @@ type HeartbeatAnswer struct {
 	// ReleaseSerial is the highest release-list serial Wedge holds. A hint only: a machine below it fetches
 	// the list from the release address and checks it itself. Left out by a Wedge that does not send it.
 	ReleaseSerial *int64 `json:"release_serial,omitempty"`
+	// MayTest says whether the machine may run its own self-test now (M7d). A workspace's machine is
+	// tested only after a person in that workspace allows it, and Wedge's consent otherwise reaches the
+	// machine only as a download order: without this a re-test after an update would run unasked. Nil
+	// from a Wedge that does not send it, which the program reads as allowed, as before; until the first
+	// answer since it started, the program reads held.
+	MayTest *bool `json:"may_test,omitempty"`
 }
 
 // ErrorBody is every error, from Wedge and from the relays. Retry false means do not try again.
