@@ -10,6 +10,8 @@
 //	memory_cap_gb: 8
 //	# other programs' model servers LigaX may show (never control), each by a local address
 //	other_models: my-llm=http://127.0.0.1:8001/health, vision=http://127.0.0.1:8002/v1/models
+//	# a second LigaX program on this machine (a dev one beside production) trains only when this one does not
+//	box_train_lock: /var/lib/ligax-node-box/train.lock
 package policy
 
 import (
@@ -23,6 +25,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -70,6 +73,17 @@ const maxOthers = 8
 // started (those are named by their base's owner/name).
 var otherName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
+// File is everything the policy file says.
+type File struct {
+	Limits *protocol.Limits // nil: no limits
+	Others []Other
+	// BoxTrainLock is the box-wide training lock (internal/boxlock): an absolute path every LigaX program on
+	// this machine names, so two of them (a dev and a production one) never train at the same time. "": off.
+	// Only the administrator's file sets it, never Wedge or the environment: what decides whether this
+	// machine trains twice at once must not be steerable from outside it.
+	BoxTrainLock string
+}
+
 // Load reads the file at path. No file: no limits (nil). A file that does not parse: an error that
 // names the line.
 func Load(path string) (*protocol.Limits, error) {
@@ -79,16 +93,28 @@ func Load(path string) (*protocol.Limits, error) {
 
 // LoadAll reads the file's limits and its other_models. No file: neither.
 func LoadAll(path string) (*protocol.Limits, []Other, error) {
-	b, err := read(path)
-	if b == nil || err != nil {
+	f, err := LoadFile(path)
+	if err != nil {
 		return nil, nil, err
 	}
-	lim, others, err := ParseAll(b)
+	return f.Limits, f.Others, nil
+}
+
+// LoadFile reads the whole file. No file: an empty File, never nil.
+func LoadFile(path string) (*File, error) {
+	b, err := read(path)
+	if err != nil {
+		return nil, err
+	}
+	if b == nil {
+		return &File{}, nil
+	}
+	f, err := ParseFile(b)
 	if err != nil {
 		// Parse's own words name a line and a setting, never anything from outside the file's keys.
-		return nil, nil, &Error{path, err.Error(), err}
+		return nil, &Error{path, err.Error(), err}
 	}
-	return lim, others, nil
+	return f, nil
 }
 
 // read is the file's bytes; nil and no error when there is no file.
@@ -125,8 +151,18 @@ func Parse(text []byte) (*protocol.Limits, error) {
 // ParseAll is Parse with the file's other_models. A wrong other_models line is an error like any
 // other: the administrator meant something by it.
 func ParseAll(text []byte) (*protocol.Limits, []Other, error) {
+	f, err := ParseFile(text)
+	if err != nil {
+		return nil, nil, err
+	}
+	return f.Limits, f.Others, nil
+}
+
+// ParseFile reads the whole file's text.
+func ParseFile(text []byte) (*File, error) {
 	var lim protocol.Limits
 	var others []Other
+	lock := ""
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(bytes.NewReader(text))
 	for n := 1; sc.Scan(); n++ {
@@ -137,17 +173,17 @@ func ParseAll(text []byte) (*protocol.Limits, []Other, error) {
 		key, value, ok := strings.Cut(line, ":")
 		key, value = strings.TrimSpace(key), unquote(strings.TrimSpace(value))
 		if !ok || key == "" || value == "" {
-			return nil, nil, fmt.Errorf("line %d: write it as key: value", n)
+			return nil, fmt.Errorf("line %d: write it as key: value", n)
 		}
 		if seen[key] {
-			return nil, nil, fmt.Errorf("line %d: %s is set twice", n, key)
+			return nil, fmt.Errorf("line %d: %s is set twice", n, key)
 		}
 		seen[key] = true
 		switch key {
 		case "no_training", "no_chat":
 			on, err := boolean(value)
 			if err != nil {
-				return nil, nil, fmt.Errorf("line %d: %s must be true or false", n, key)
+				return nil, fmt.Errorf("line %d: %s must be true or false", n, key)
 			}
 			if key == "no_training" {
 				lim.NoTraining = on
@@ -158,31 +194,54 @@ func ParseAll(text []byte) (*protocol.Limits, []Other, error) {
 			gb, err := strconv.ParseFloat(value, 64)
 			// The cap is GiB; 4096 GiB is far past any machine and keeps the bytes in range.
 			if err != nil || math.IsNaN(gb) || gb <= 0 || gb > 4096 {
-				return nil, nil, fmt.Errorf("line %d: memory_cap_gb must be a number of GiB above 0", n)
+				return nil, fmt.Errorf("line %d: memory_cap_gb must be a number of GiB above 0", n)
 			}
 			lim.MemoryCap = int64(gb * (1 << 30))
 			if lim.MemoryCap < 1<<20 {
 				// Rounded to nothing it would read as "no cap": the opposite of what was written.
-				return nil, nil, fmt.Errorf("line %d: memory_cap_gb is too small to run anything", n)
+				return nil, fmt.Errorf("line %d: memory_cap_gb is too small to run anything", n)
 			}
 		case "other_models":
 			list, err := parseOthers(value)
 			if err != nil {
-				return nil, nil, fmt.Errorf("line %d: other_models: %v", n, err)
+				return nil, fmt.Errorf("line %d: other_models: %v", n, err)
 			}
 			others = list
+		case "box_train_lock":
+			p, err := lockPath(value)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: box_train_lock: %v", n, err)
+			}
+			lock = p
 		default:
-			return nil, nil, fmt.Errorf(
-				"line %d: %s is not a setting (no_training, no_chat, memory_cap_gb, other_models)", n, key)
+			return nil, fmt.Errorf(
+				"line %d: %s is not a setting (no_training, no_chat, memory_cap_gb, other_models, box_train_lock)", n, key)
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if lim == (protocol.Limits{}) {
-		return nil, others, nil
+	f := &File{Others: others, BoxTrainLock: lock}
+	if lim != (protocol.Limits{}) {
+		f.Limits = &lim
 	}
-	return &lim, others, nil
+	return f, nil
+}
+
+// lockPath checks box_train_lock: an absolute path, written as its clean form, to a file (not a folder).
+// Clean, so two programs that mean the same file cannot name it two ways and both believe they hold it;
+// absolute, so it never depends on the folder a program was started in. Whether it is a link is checked
+// when it is opened (internal/boxlock), since only then does it count.
+func lockPath(value string) (string, error) {
+	switch {
+	case !filepath.IsAbs(value):
+		return "", errors.New("must be an absolute path")
+	case filepath.Clean(value) != value:
+		return "", errors.New("write the path in its plain form (no .., no double or trailing separators)")
+	case filepath.Dir(value) == value:
+		return "", errors.New("must name a file, not the root folder")
+	}
+	return value, nil
 }
 
 // parseOthers reads "name=url, name=url". Each url is plain http to a loopback address written as one

@@ -112,3 +112,33 @@ func TestAWrongEntryIsNamedByPlaceNeverEchoed(t *testing.T) {
 		}
 	}
 }
+
+func TestBoxTrainLock(t *testing.T) {
+	abs := filepath.Join(t.TempDir(), "train.lock") // absolute on every OS
+	f, err := ParseFile([]byte("box_train_lock: " + abs + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.BoxTrainLock != abs || f.Limits != nil {
+		t.Fatalf("file = %+v", f)
+	}
+	// It limits nothing by itself: the limits stay "none".
+	if lim, err := Parse([]byte("box_train_lock: " + abs + "\n")); err != nil || lim != nil {
+		t.Fatalf("limits = %+v, %v", lim, err)
+	}
+	for text, want := range map[string]string{
+		"box_train_lock: train.lock":                                               "absolute",
+		"box_train_lock: " + abs + string(filepath.Separator):                      "plain form",
+		"box_train_lock: " + filepath.Dir(abs) + "/../x/train.lock":                "plain form",
+		"box_train_lock: " + abs + "\nbox_train_lock: " + abs:                      "set twice",
+		"box_train_lock: " + filepath.VolumeName(abs) + string(filepath.Separator): "not the root",
+	} {
+		if _, err := ParseFile([]byte(text)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want %q", text, err, want)
+		}
+	}
+	// No file: an empty File, so a caller reads "" (off).
+	if f, err := LoadFile(filepath.Join(t.TempDir(), "none.yaml")); err != nil || f == nil || f.BoxTrainLock != "" {
+		t.Fatalf("no file = %+v, %v", f, err)
+	}
+}
