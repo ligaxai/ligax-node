@@ -13,12 +13,21 @@ func TestInBackgroundRunsFOnceAndWaitsForIt(t *testing.T) {
 	}
 }
 
-// The lowered thread belongs to a helper goroutine that ends with f: the caller, which goes on to start
-// the self-test, is never put on it.
-func TestInBackgroundsHelperEnds(t *testing.T) {
-	before := runtime.NumGoroutine()
-	inBackground(func() {})
-	if after := runtime.NumGoroutine(); after > before {
-		t.Fatalf("goroutines %d after, %d before: the helper did not end", after, before)
+// Only the helper's thread is lowered: the caller, which goes on to start the self-test, keeps its own.
+func TestInBackgroundLowersOnlyItsOwnThread(t *testing.T) {
+	runtime.LockOSThread() // read this goroutine's own thread before and after
+	defer runtime.UnlockOSThread()
+	before, ok := threadPriority()
+	if !ok {
+		t.Skip("no per-thread priority here")
+	}
+	var inside int
+	inBackground(func() { inside, _ = threadPriority() })
+	after, _ := threadPriority()
+	if inside == before {
+		t.Fatalf("the helper's thread was not lowered: %d inside, %d outside", inside, before)
+	}
+	if after != before {
+		t.Fatalf("the caller's thread changed: %d before, %d after", before, after)
 	}
 }

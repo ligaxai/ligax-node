@@ -2,8 +2,9 @@ package runs
 
 import "syscall"
 
-// Linux keeps nice and the I/O class per thread: nice 10 for the CPU, and the idle I/O class, which
-// reads and writes only when no other program wants the disk (ioprio_set(2)).
+// Linux keeps nice and the I/O class per thread: nice 10 for the copying and hashing, and the idle I/O
+// class for the thread's own reads (ioprio_set(2)). Buffered writes reach the disk through the kernel's
+// writeback, and HTTP/2 reads run on net/http's goroutines: neither is lowered.
 const (
 	ioprioWhoProcess = 1
 	ioprioClassIdle  = 3

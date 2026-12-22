@@ -840,3 +840,82 @@ func TestARecheckIsNotHeldForAQuietMachine(t *testing.T) {
 	until(t, r.m, "the recheck", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
 	r.m.Wait()
 }
+
+// Only the bases changed (a base someone's consent or run brought): waited on, so it starts on a busy machine.
+func TestANewBaseOnTheSameMachineIsTestedThoughItIsBusy(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Version = "1.0.0"
+	ctx := context.Background()
+	small := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_700_000), "config.json": []byte(`{}`)})
+	if code := r.m.Prepare(ctx, small); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the first test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+	r.m.CPULoad = func() *float64 { v := 0.9; return &v }
+	r.m.mu.Lock()
+	r.m.askedTest = false // only the bases may make it asked here
+	r.m.mu.Unlock()
+	big := r.prepare(t, "t/big", map[string][]byte{"model.safetensors": safetensors(4_000_000), "config.json": []byte(`{}`)})
+	if code := r.m.Prepare(ctx, big); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	r.m.mu.Lock()
+	r.m.askedTest = false
+	r.m.mu.Unlock()
+	until(t, r.m, "the larger base's test", func() bool {
+		s := selftestOf(t, r.m)
+		return s != nil && s.State == "passed" && s.TrainUpToB != nil && *s.TrainUpToB == 4
+	})
+	r.m.Wait()
+}
+
+// Allow after an update, the base already held: Wedge sends a prepare, so the test is waited on.
+func TestAPrepareForAHeldBaseAfterAnUpdateIsTestedThoughItIsBusy(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Version = "1.0.0"
+	ctx := context.Background()
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_700_000), "config.json": []byte(`{}`)})
+	if code := r.m.Prepare(ctx, p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the first test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+	r.m.CPULoad = func() *float64 { v := 0.9; return &v }
+	r.m.Version = "1.1.0"
+	r.m.Due(ctx)
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("the update's test ran on a busy machine before anyone asked: %+v", s)
+	}
+	if code := r.m.Prepare(ctx, p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the asked-for test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+// Time the test could not have run anyway does not count: a gap in busy readings starts the wait again,
+// and so does another machine key.
+func TestTheQuietWaitStartsAgainAfterAGapOrAnotherUpdate(t *testing.T) {
+	m := &Manager{Log: slog.New(slog.DiscardHandler)}
+	m.CPULoad = func() *float64 { v := 0.9; return &v }
+	if m.quietEnough("a") {
+		t.Fatal("busy, and no wait yet")
+	}
+	m.busySince = time.Now().Add(-busyWaitMax - time.Minute)
+	m.busyLast = time.Now().Add(-busyGap - time.Minute) // on battery meanwhile: no busy reading
+	if m.quietEnough("a") {
+		t.Fatal("hours unseen counted toward the wait")
+	}
+	m.busySince = time.Now().Add(-busyWaitMax - time.Minute)
+	m.busyLast = time.Now()
+	if m.quietEnough("b") {
+		t.Fatal("another update's wait was taken over")
+	}
+	m.busySince = time.Now().Add(-busyWaitMax - time.Minute)
+	m.busyLast = time.Now()
+	if !m.quietEnough("b") {
+		t.Fatal("waited busyWaitMax while busy: it runs")
+	}
+}

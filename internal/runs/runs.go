@@ -108,7 +108,10 @@ type Manager struct {
 	cutAt     time.Time // when the last self-test was cut short: the next waits cutAgainAfter
 	cuts      int       // self-tests cut short in a row with cutKey: after cutsForVerdict, low memory is saved
 	cutKey    string
-	busySince time.Time // when a test nobody asked for first found the machine busy (quietEnough)
+	busySince time.Time // when a test nobody asked for began waiting for a quiet machine (quietEnough)
+	busyLast  time.Time // the last busy reading: a gap over busyGap starts the wait again
+	busyKey   string    // the machine key the wait is for
+	askedTest bool      // a prepare was taken: the next test is waited on, not held for a quiet machine
 
 	// Hardware names the machine's GPUs and memory (main: host.System and Memory), read at most every
 	// hwEvery: a self-test proved on other hardware is not sent. Nil: not part of the key (tests).
