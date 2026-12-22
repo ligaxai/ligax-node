@@ -936,7 +936,8 @@ func (m *Manager) Models() json.RawMessage {
 	switch {
 	case s.set.Stopped:
 		state = "stopped"
-	case s.cur == nil && s.heldFor != "":
+	case s.heldFor != "" && (s.cur == nil || s.draining):
+		// Also while a running server drains after a hold began: new chats are already refused (review nit).
 		// Held, not starting: it starts again only once the policy or the list allows it (ServePolicy).
 		state, heldFor = "held", s.heldFor
 	case s.cur != nil:
