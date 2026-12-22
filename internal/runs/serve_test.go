@@ -239,7 +239,13 @@ func (r *serveRig) adapter(name string) protocol.AdapterLoad {
 type served struct {
 	Name     string   `json:"name"`
 	State    *string  `json:"state"`
+	HeldFor  *string  `json:"held_for"`
 	Adapters []string `json:"adapters"`
+}
+
+// held says the set server is held back for this reason, not starting (null) or anything else.
+func held(ms []served, why string) bool {
+	return len(ms) == 1 && ms[0].State != nil && *ms[0].State == "held" && ms[0].HeldFor != nil && *ms[0].HeldFor == why
 }
 
 func (r *serveRig) models(t *testing.T) []served {
@@ -544,10 +550,10 @@ func TestTheServerStopsWhenThePolicySaysNoChatAndStartsWhenItAllowsChatAgain(t *
 		defer mu.Unlock()
 		return &protocol.Limits{NoChat: noChat}
 	}
-	until(t, r.m, "stopped for no_chat", func() bool {
+	// Held, with its reason: never null, which the platform reads as starting (2026-12-22).
+	until(t, r.m, "held for no_chat", func() bool {
 		r.m.ServePolicy()
-		ms := r.models(t)
-		return len(ms) == 1 && ms[0].State == nil
+		return held(r.models(t), "no_chat")
 	})
 	if _, _, err := r.chat(context.Background(), "m-1"); refusal(err) != CodeNoChat {
 		t.Fatalf("a chat under no_chat: %v", err)
@@ -558,7 +564,34 @@ func TestTheServerStopsWhenThePolicySaysNoChatAndStartsWhenItAllowsChatAgain(t *
 	until(t, r.m, "started again", func() bool {
 		r.m.ServePolicy()
 		ms := r.models(t)
-		return len(ms) == 1 && ms[0].State != nil && *ms[0].State == "running"
+		return len(ms) == 1 && ms[0].State != nil && *ms[0].State == "running" && ms[0].HeldFor == nil
+	})
+}
+
+// A list that allows this program no work holds the server as "barred" and says so, and the server starts
+// again once the list allows it.
+func TestAServerTheListBarsIsReportedHeldNotStarting(t *testing.T) {
+	r := newServeRig(t)
+	r.m.Load(r.adapter("m-1"))
+	r.running(t, "m-1")
+	var mu sync.Mutex
+	standing := "update_needed"
+	r.m.Standing = func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return standing
+	}
+	until(t, r.m, "held as barred", func() bool {
+		r.m.ServePolicy()
+		return held(r.models(t), "barred")
+	})
+	mu.Lock()
+	standing = ""
+	mu.Unlock()
+	until(t, r.m, "started again", func() bool {
+		r.m.ServePolicy()
+		ms := r.models(t)
+		return len(ms) == 1 && ms[0].State != nil && *ms[0].State == "running" && ms[0].HeldFor == nil
 	})
 }
 
