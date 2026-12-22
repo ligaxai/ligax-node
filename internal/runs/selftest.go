@@ -464,13 +464,16 @@ func (m *Manager) Due(ctx context.Context) {
 	}
 	// A self-test that trains is training (D14): it takes the box lock like a run, and waits for a later
 	// heartbeat while the other LigaX program on this machine trains or has its turn. One that only serves
-	// does not: answering is not locked.
-	locked := false
-	if slices.ContainsFunc(m.testPacks(), func(eng string) bool { return strings.HasPrefix(eng, "train-") }) {
+	// does not: answering is not locked. The packs are worked out once, here under m.mu, and the test runs
+	// exactly these: worked out again in the goroutine, a new release list or a policy change in between
+	// could add a trainer the lock was never taken for.
+	packs := m.testPacks()
+	mayTrain, locked := false, false
+	if slices.ContainsFunc(packs, func(eng string) bool { return strings.HasPrefix(eng, "train-") }) {
 		if m.takeTrainLock("self-test") != "" {
 			return
 		}
-		locked = m.TrainLock.Held()
+		mayTrain, locked = true, m.TrainLock.Held() // no lock named: may train, nothing to release
 	}
 	began := m.rechecks
 	cctx := m.startChore(ctx, "selftest")
@@ -485,7 +488,7 @@ func (m *Manager) Due(ctx context.Context) {
 				defer release()
 			}
 		}
-		res, cut, partial, owed := m.selftest(cctx, floor)
+		res, cut, partial, owed := m.selftest(cctx, floor, packs, mayTrain)
 		// Cut short (the guard, too little memory free to cap it) before anything passed: not saved,
 		// and owed again, until cutsForVerdict in a row save low memory. The program stopping, the
 		// machine leaving or a recheck while it ran: never saved. The check and the write hold the lock
@@ -667,13 +670,18 @@ func (m *Manager) carryInto(s savedTest, key string) {
 // cut is true when a pack was stopped for what the machine was doing before it proved anything: nothing is
 // decided. partial is true when a larger base was cut short after a smaller one passed: the pass stands.
 // floor, when set, is the size an earlier test proved: only larger bases are tried, and it stands as passed.
-func (m *Manager) selftest(ctx context.Context, floor *float64) (_ SelfTest, cut, partial, owed bool) {
+// packs are the packs to test, as Due worked them out; mayTrain says Due took the box lock for them (or none
+// is named). Without it no trainer is tested, whatever packs says.
+func (m *Manager) selftest(ctx context.Context, floor *float64, packs []string, mayTrain bool) (_ SelfTest, cut, partial, owed bool) {
 	out := SelfTest{State: "failed", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}}
 	bases := m.held()
 	sort.SliceStable(bases, func(i, j int) bool { return bases[i].ParamsB < bases[j].ParamsB })
 	proved := map[string]bool{}
 	var failed *engine.Event
-	for _, eng := range m.testPacks() {
+	for _, eng := range packs {
+		if strings.HasPrefix(eng, "train-") && !mayTrain {
+			continue // belt and braces: a trainer is never tested without the box lock (D14)
+		}
 		var best *float64
 		var wordMS *int
 		if floor != nil && strings.HasPrefix(eng, "train-") {

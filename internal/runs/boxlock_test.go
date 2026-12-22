@@ -148,3 +148,37 @@ func TestASelfTestThatTrainsTakesTheLock(t *testing.T) {
 		t.Fatalf("just after its self-test: %q, want busy", c)
 	}
 }
+
+// The self-test runs the packs Due worked out, and only with the box lock Due took for them: a trainer that
+// appears in between (a new release list, a policy now allowing training) is not tested without it.
+func TestASelfTestTestsOnlyThePacksDueTookTheLockFor(t *testing.T) {
+	r := newRig(t, "ok")
+	boxLocks(t, r.m)
+	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{NoTraining: true} }
+	ctx := context.Background()
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(ctx, p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the base", func() bool { return string(r.m.Bases()) != "[]" })
+	r.m.Wait()
+	// Between Due and the test the policy allows training again: m.testPacks() now lists the trainer.
+	r.m.Limits = func() *protocol.Limits { return &protocol.Limits{} }
+	if len(r.m.testPacks()) == 0 {
+		t.Fatal("setup: the trainer should be testable now")
+	}
+	if res, _, _, _ := r.m.selftest(ctx, nil, nil, false); len(res.Proved) != 0 {
+		t.Fatalf("tested packs Due never listed: %+v", res)
+	}
+	// Listed, but without the lock: still not tested.
+	if res, _, _, _ := r.m.selftest(ctx, nil, []string{"train-torch"}, false); len(res.Proved) != 0 {
+		t.Fatalf("a trainer tested without the box lock: %+v", res)
+	}
+	if started, _ := r.l.counts(); started != 0 {
+		t.Fatalf("a trainer ran: %d", started)
+	}
+	// With it, it is.
+	if res, _, _, _ := r.m.selftest(ctx, nil, []string{"train-torch"}, true); len(res.Proved) != 1 {
+		t.Fatalf("with the lock: %+v", res)
+	}
+}
