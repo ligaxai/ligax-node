@@ -284,7 +284,12 @@ first moves it to `~/Library/Application Support/LigaX/bin/ligax-node`. Linux ne
 signatures. That lands before the first rotation.
 
 **Making a release.** `release/build.sh` builds every target with one environment's values built in
-(reproducibly); the native packs come only from CI's pack jobs, which keep each archive they built and
+(reproducibly). Mac and Windows builds are signed in place between the build and the pack, by the programs
+named in `LIGAX_SIGN_DARWIN` and `LIGAX_SIGN_WINDOWS` (`release/sign-darwin.sh` signs with the Developer ID and
+notarises), so each archive's sha256 in the list covers the signed bytes. A production release sets
+`LIGAX_REQUIRE_SIGNED=1`, and the build stops rather than ship an unsigned Mac or Windows program. A signature
+is not reproducible, so `unsigned.sha256` beside the archives keeps every build's hash before signing, to check
+against a rebuild from source. The native packs come only from CI's pack jobs, which keep each archive they built and
 checked. `release/publish.sh` builds the list from those archives (`cmd/ligax-release`, read back by
 `internal/release`), has the KMS key sign it, checks it as a machine would, and publishes the archives, then
 the signature, then the list.

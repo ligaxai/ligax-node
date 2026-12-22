@@ -13,9 +13,19 @@
 #   LIGAX_RELAY_HOSTS      the two chat relays' host names, comma-separated
 #   LIGAX_PACK_REGISTRY    the registry Linux image packs are pulled from by digest (may be empty)
 #   LIGAX_TARGETS          optional: the targets to build, space-separated (default: all six)
+#   LIGAX_SIGN_DARWIN      optional: a program that signs (and notarises) a Mac build in place, given its path
+#   LIGAX_SIGN_WINDOWS     optional: a program that signs a Windows build in place, given its path
+#   LIGAX_REQUIRE_SIGNED   optional: 1 refuses to build a Mac or Windows target with no signing program
+#
+# Signing runs between `go build` and `pack`, so the archive's sha256 in the signed release list covers the
+# signed bytes (publish.sh only hashes and uploads archives that exist). Each program is run directly, never
+# through a shell, with one argument: the built file. It must change the file in place and exit 0, or the build
+# stops. Unset, the build is unsigned, as dev's is; a production release sets LIGAX_REQUIRE_SIGNED=1 so a
+# missing key cannot ship an unsigned build. release/sign-darwin.sh is the Mac program.
 #
 # Builds are reproducible (-trimpath, no build id, no VCS stamp): the same commit and values make the same
-# bytes, so anyone can check a published archive against the source.
+# bytes, so anyone can check a published archive against the source. A signature is not reproducible, so
+# OUT/unsigned.sha256 keeps each build's hash before signing: rebuild from source and compare with it.
 set -euo pipefail
 out=${1:?output folder}
 : "${LIGAX_VERSION:?}" "${LIGAX_WEDGE:?}" "${LIGAX_ORDER_KEY:?}" "${LIGAX_RELEASE_KEYS:?}"
@@ -25,6 +35,25 @@ for v in LIGAX_WEDGE LIGAX_RELEASE_ADDRESS; do
   [[ ${!v} == https://* ]] || { echo "$v must be https://" >&2; exit 1; }
 done
 targets=${LIGAX_TARGETS:-linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64}
+# sha256 of a file: sha256sum on Linux, shasum on a Mac (darwin targets are signed on one).
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# Checked before anything is built: a release that must be signed fails at once, not after four targets.
+signer_for() {
+  case $1 in
+    darwin) printf '%s' "${LIGAX_SIGN_DARWIN:-}" ;;
+    windows) printf '%s' "${LIGAX_SIGN_WINDOWS:-}" ;;
+  esac
+}
+for t in $targets; do
+  os=${t%/*}
+  case $os in darwin | windows) ;; *) continue ;; esac
+  signer=$(signer_for "$os")
+  if [ -z "$signer" ]; then
+    [ "${LIGAX_REQUIRE_SIGNED:-}" = 1 ] && { echo "LIGAX_REQUIRE_SIGNED=1 but no signing program for $os" >&2; exit 1; }
+  elif [ ! -x "$signer" ]; then
+    echo "the $os signing program is not an executable file: $signer" >&2; exit 1
+  fi
+done
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -43,12 +72,23 @@ ldflags=$(echo $ldflags)
 
 cd "$here"
 go build -trimpath -o "$work/ligax-release" ./cmd/ligax-release
+: >"$out/unsigned.sha256"
 for t in $targets; do
   os=${t%/*} arch=${t#*/}
   exe=ligax-node; [ "$os" = windows ] && exe=ligax-node.exe
   mkdir -p "$work/$os-$arch"
   GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "$ldflags" \
     -o "$work/$os-$arch/$exe" ./cmd/ligax-node
+  before=$(sha256 "$work/$os-$arch/$exe")
+  echo "$before  ligax-node-$LIGAX_VERSION-$os-$arch/$exe" >>"$out/unsigned.sha256"
+  signer=$(signer_for "$os")
+  if [ -n "$signer" ]; then
+    "$signer" "$work/$os-$arch/$exe"
+    after=$(sha256 "$work/$os-$arch/$exe")
+    # A program that exits 0 and signs nothing would ship an unsigned build as a signed one.
+    [ "$after" != "$before" ] || { echo "the $os signing program left $exe unchanged" >&2; exit 1; }
+    echo "signed ligax-node $LIGAX_VERSION $os-$arch"
+  fi
   "$work/ligax-release" pack -version "$LIGAX_VERSION" -target "$os-$arch" -bin "$work/$os-$arch/$exe" -out "$out"
   echo "built ligax-node $LIGAX_VERSION $os-$arch"
 done
