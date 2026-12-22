@@ -191,19 +191,107 @@ func TestABaseWhoseFileIsWrongIsNotHeldAndNotTested(t *testing.T) {
 	}
 }
 
-func TestNoRunStartsWhileABaseIsFetchedAndNoBaseWhileARunGoes(t *testing.T) {
+func TestABaseDownloadsWhileARunGoesButNotTheRunsOwnBase(t *testing.T) {
 	r := newRig(t, "wait")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if code := r.m.Start(ctx, "o-1", r.order); code != "" {
 		t.Fatalf("start refused: %s", code)
 	}
+	own := protocol.Prepare{Base: r.order.Base}
+	if code := r.m.Prepare(ctx, own); code != CodeBusy {
+		t.Fatalf("the run's own base, which the run is fetching into the same folder: got %q", code)
+	}
 	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
-	if code := r.m.Prepare(ctx, p); code != CodeBusy {
-		t.Fatalf("a base while a run goes: got %q", code)
+	if code := r.m.Prepare(ctx, p); code != "" {
+		t.Fatalf("another base while a run goes: got %q", code)
 	}
 	r.m.Stop("o-2", r.order.JobID, r.order.Attempt)
 	until(t, r.m, "the run to stop", func() bool { return len(r.m.Running()) == 0 })
+	r.m.Wait()
+}
+
+func TestADownloadIsNotASelfTestARunStartsMeanwhileButNotOnThatBase(t *testing.T) {
+	r := newRig(t, "wait")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	release := r.st.hold("/ligax-test/bases/t/big/")
+	defer release()
+	big := r.prepare(t, "t/big", map[string][]byte{"model.safetensors": safetensors(4_000_000)})
+	if code := r.m.Prepare(ctx, big); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a download was reported as a self-test: %+v", s)
+	}
+	other := r.prepare(t, "t/other", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
+	if code := r.m.Prepare(ctx, other); code != CodeBusy {
+		t.Fatalf("a second download at once: got %q", code)
+	}
+	onBig := r.order
+	onBig.Base = big.Base
+	if code := r.m.Refusal(onBig); code != CodeBusy {
+		t.Fatalf("a run on the base being downloaded: got %q", code)
+	}
+	if code := r.m.Start(ctx, "o-1", r.order); code != "" {
+		t.Fatalf("a run on another base while a download goes: got %q", code)
+	}
+	release()
+	r.m.Stop("o-2", r.order.JobID, r.order.Attempt)
+	until(t, r.m, "the run to stop", func() bool { return len(r.m.Running()) == 0 })
+	r.m.Wait()
+}
+
+func TestAPassStandsWhileALargerBaseArrivesUntilItsOwnTestAndNotOnceATestedBaseIsGone(t *testing.T) {
+	r := newRig(t, "ok")
+	ctx := context.Background()
+	small := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_700_000)})
+	if code := r.m.Prepare(ctx, small); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+
+	release := r.st.hold("/ligax-test/bases/t/big/")
+	defer release()
+	big := r.prepare(t, "t/big", map[string][]byte{"model.safetensors": safetensors(4_000_000)})
+	if code := r.m.Prepare(ctx, big); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	passed := func() bool {
+		s := selftestOf(t, r.m)
+		return s != nil && s.State == "passed" && s.TrainUpToB != nil && *s.TrainUpToB == 1.7
+	}
+	if !passed() {
+		t.Fatalf("the 1.7B pass was not sent while the larger base downloads: %s", r.m.SelfTestReport())
+	}
+	// Paused once the download was taken: the larger base arrives, and its own test waits.
+	var paused atomic.Bool
+	paused.Store(true)
+	r.m.Paused = paused.Load
+	release()
+	r.m.Wait()
+	var bases []heldBase
+	if err := json.Unmarshal(r.m.Bases(), &bases); err != nil || len(bases) != 2 {
+		t.Fatalf("bases %s", r.m.Bases())
+	}
+	if !passed() {
+		t.Fatalf("a base that arrived undid the pass of the ones tested: %s", r.m.SelfTestReport())
+	}
+	// A tested base gone: the result no longer says what this machine can do.
+	if err := os.RemoveAll(r.m.baseDir("t/small", "r1")); err != nil {
+		t.Fatal(err)
+	}
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a result was sent for a base no longer here: %+v", s)
+	}
+	// And the larger base is tested at the next idle moment.
+	paused.Store(false)
+	r.m.Due(ctx)
+	until(t, r.m, "the larger base's test", func() bool {
+		s := selftestOf(t, r.m)
+		return s != nil && s.State == "passed" && s.TrainUpToB != nil && *s.TrainUpToB == 4
+	})
 	r.m.Wait()
 }
 
