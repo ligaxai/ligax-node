@@ -18,6 +18,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # Hosted macOS is killed at 15 minutes; internal/runs with -race can outgrow that on a cold runner.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 14 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -29,7 +31,13 @@ jobs:
       - run: go vet ./...
       - name: Test
         shell: bash
-        run: go test -race -count=1 ./...
+        run: |
+          if [ "${{ runner.os }}" = macOS ]; then
+            # Race stays on Linux and Windows; macOS re-runs the suite here without -race under GHA's 15m cap.
+            go test -count=1 -timeout 12m ./...
+          else
+            go test -race -count=1 ./...
+          fi
       - name: Build for every system
         if: runner.os == 'Linux'
         run: |

@@ -184,11 +184,34 @@ type storage struct {
 	mu    sync.Mutex
 	files map[string][]byte
 	puts  map[string]http.Header
+	// held: a GET under this prefix waits for gate to close, outside mu, so a download can be held open.
+	held string
+	gate chan struct{}
+}
+
+// hold keeps every download under prefix open until the returned func is called.
+func (s *storage) hold(prefix string) (release func()) {
+	s.mu.Lock()
+	s.held, s.gate = prefix, make(chan struct{})
+	gate := s.gate
+	s.mu.Unlock()
+	var once sync.Once
+	return func() { once.Do(func() { close(gate) }) }
 }
 
 func newStorage(t *testing.T) *storage {
 	s := &storage{files: map[string][]byte{}, puts: map[string]http.Header{}}
 	s.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		held, gate := s.held, s.gate
+		s.mu.Unlock()
+		if r.Method == http.MethodGet && held != "" && strings.HasPrefix(r.URL.Path, held) {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		switch r.Method {

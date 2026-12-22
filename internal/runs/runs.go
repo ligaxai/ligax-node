@@ -91,10 +91,15 @@ type Manager struct {
 
 	mu    sync.Mutex
 	cur   *active
-	chore string         // "prepare" or "selftest" while one goes: no run starts meanwhile, and no second chore
-	wg    sync.WaitGroup // the chore's goroutine
+	chore string         // "selftest" while one goes: no run starts meanwhile, and no second chore
+	wg    sync.WaitGroup // the chore's and the download's goroutines
 	// stopChore ends the chore (the machine is leaving); gone: it left, so no chore starts again.
 	stopChore context.CancelFunc
+	// fetch names the base a `prepare` is downloading (repo@revision), "" when none. A download is not a
+	// self-test: a run or a model server may go meanwhile, so a slow line does not hold a machine that has
+	// already proved the base a run needs. One download at a time, and never the base a run is using.
+	fetch     string
+	stopFetch context.CancelFunc
 	gone      bool
 	rechecks  int       // recheck orders taken: a self-test that began before the last one is not saved
 	cutAt     time.Time // when the last self-test was cut short: the next waits cutAgainAfter
@@ -193,7 +198,7 @@ func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainSta
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cur != nil || m.chore != "" {
+	if m.cur != nil || m.chore != "" || m.fetch == baseName(a.Base) {
 		return CodeBusy
 	}
 	rec := record{OrderID: orderID, Args: a}
@@ -215,7 +220,8 @@ func (m *Manager) Refusal(a protocol.TrainStart) string {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cur != nil || m.chore != "" {
+	// The base being downloaded is not whole yet, and the run would fetch into the same folder.
+	if m.cur != nil || m.chore != "" || m.fetch == baseName(a.Base) {
 		return CodeBusy
 	}
 	return ""
@@ -426,10 +432,13 @@ func (m *Manager) Forget() {
 	// (Windows cannot delete one) and no part file is left behind.
 	m.mu.Lock()
 	m.gone = true
-	stop := m.stopChore
+	stop, stopFetch := m.stopChore, m.stopFetch
 	m.mu.Unlock()
 	if stop != nil {
 		stop()
+	}
+	if stopFetch != nil {
+		stopFetch()
 	}
 	m.wg.Wait()
 	m.StopServing() // its files are open while it runs

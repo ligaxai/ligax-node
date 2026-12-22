@@ -302,9 +302,9 @@ the signature, then the list.
 5. The signer publishes each native pack archive next to the list, under its archive name.
 6. The signer writes both list objects with `Cache-Control: no-store` (M8); archives are content-addressed and keep
    normal caching.
-7. Pruning and lane 1's self-test (`prepare`/`selftest` chores, M4d) share one guard: `Prune` does nothing while
-   `m.chore != ""` (read under `m.mu`) and leaves the clean-up to the next list or start. Whichever branch reaches
-   main second adds the check.
+7. Pruning and lane 1's self-test and base downloads (M4d) share one guard: `Prune` does nothing while a self-test
+   (`m.chore`) or a `prepare` download (`m.fetch`) goes (read under `m.mu`), and leaves the clean-up to the next
+   list or start.
 8. No two pack entries name the same `archive`; Wedge's reader refuses such a list too, and the signer checks before
    signing. The signer names pack archives by content, `<pack>-<version>-<os>-<arch>-<sha256 prefix>.tar.gz` (or
    `.zip`), which `native.go`'s name rule accepts.

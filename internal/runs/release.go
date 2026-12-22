@@ -89,7 +89,7 @@ func (m *Manager) Prune(ctx context.Context, keep []string) []string {
 	// A base fetch or a self-test may be using a pack that is not a run's: nothing is removed while one
 	// goes. The next list, or the next start, cleans up.
 	m.mu.Lock()
-	chore := m.chore
+	chore := m.chore + m.fetch
 	m.mu.Unlock()
 	if chore != "" {
 		m.rmu.Unlock()

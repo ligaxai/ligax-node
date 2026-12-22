@@ -48,6 +48,16 @@ type SelfTest struct {
 	TrainUpToB  *float64 `json:"train_up_to_b"`
 	RunUpToB    *float64 `json:"run_up_to_b"`
 	FirstWordMS *int     `json:"first_word_ms"`
+	// TestedBases are the bases this result was proved on, sent with a stored result (M7c). A base held
+	// and not listed has not been tested yet: Wedge holds it owed, not failed. Absent from a result saved
+	// before M7c, which stands only while exactly the bases it tested are held.
+	TestedBases []BaseRef `json:"tested_bases,omitempty"`
+}
+
+// BaseRef names a base: its repo id and revision.
+type BaseRef struct {
+	RepoID   string `json:"repo_id"`
+	Revision string `json:"revision"`
 }
 
 // heldBase is a base whose every file arrived and checked out.
@@ -59,8 +69,12 @@ type heldBase struct {
 
 // savedTest is the stored result and what it was proved with.
 type savedTest struct {
-	Key    string   `json:"key"`
-	Result SelfTest `json:"result"`
+	Key string `json:"key"`
+	// Machine is the key without the bases, and Bases the bases the test held (repo@revision): a base
+	// that arrives later leaves the result standing (stillHolds) until the base's own test runs.
+	Machine string   `json:"machine,omitempty"`
+	Bases   []string `json:"bases,omitempty"`
+	Result  SelfTest `json:"result"`
 	// Partial: a larger base was cut short for want of memory after a smaller one passed. The pass stands
 	// (the machine trains what it proved), and the larger bases alone are tried again after lowMemoryFor.
 	Partial bool `json:"partial,omitempty"`
@@ -111,8 +125,10 @@ func (m *Manager) basesPath() string    { return filepath.Join(m.Dir, "bases", "
 func (m *Manager) selftestPath() string { return filepath.Join(m.Dir, "runs", "selftest.json") }
 
 // Prepare takes a `prepare` order: it fetches the base, checks every file's hash, and then runs the
-// self-test again. It returns a refusal code, or "" when it was taken; the heartbeat's `bases` says when
-// the base has arrived, so a fetch that failed is simply sent again by Wedge.
+// self-test again once the machine is idle. It returns a refusal code, or "" when it was taken; the
+// heartbeat's `bases` says when the base has arrived, so a fetch that failed is simply sent again by Wedge.
+// The download is not a self-test: it does not report `running`, and a run or a model server may go while
+// it does (only not on the base being downloaded). A self-test reads the bases, so none starts meanwhile.
 func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 	m.init()
 	if m.Standing != nil {
@@ -128,23 +144,31 @@ func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.gone {
+	if m.gone || m.chore != "" || m.fetch != "" {
 		return CodeBusy
 	}
-	if m.cur != nil || m.chore != "" {
-		return CodeBusy
+	if m.cur != nil && baseName(m.cur.rec.Args.Base) == baseName(p.Base) {
+		return CodeBusy // the run is fetching it into the same folder: it is held once the run has it
 	}
-	cctx := m.startChore(ctx, "prepare")
+	fctx, cancel := context.WithCancel(ctx)
+	m.fetch, m.stopFetch = baseName(p.Base), cancel
+	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		ok := m.fetchBase(cctx, p.Base)
-		m.endChore()
+		ok := m.fetchBase(fctx, p.Base)
+		m.mu.Lock()
+		cancel()
+		m.fetch, m.stopFetch = "", nil
+		m.mu.Unlock()
 		if ok {
 			m.Due(ctx)
 		}
 	}()
 	return ""
 }
+
+// baseName is how a base is named while it downloads: its repo id and revision.
+func baseName(b protocol.BaseFiles) string { return b.RepoID + "@" + b.Revision }
 
 // startChore marks a chore as going and gives it a context Forget can end. Called with m.mu held.
 func (m *Manager) startChore(ctx context.Context, what string) context.Context {
@@ -236,19 +260,54 @@ func (m *Manager) Bases() json.RawMessage {
 func (m *Manager) SelfTestReport() json.RawMessage {
 	m.init()
 	m.mu.Lock()
-	chore := m.chore
+	chore, fetch := m.chore, m.fetch
 	m.mu.Unlock()
-	// While a base is fetched the machine is checking too: a run handed to it now would be refused
-	// as busy, and the result it held may be about to change.
-	if chore != "" {
+	running := func() json.RawMessage {
 		b, _ := json.Marshal(SelfTest{State: "running", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}})
 		return b
 	}
-	if s, ok := m.saved(); ok && s.Key == m.testKey(context.Background()) {
-		b, _ := json.Marshal(s.Result)
+	if chore != "" {
+		return running()
+	}
+	// A base being downloaded is not a self-test: what the machine proved still holds, and Wedge places a
+	// run on a base it proved while a larger one arrives.
+	if s, ok := m.saved(); ok && m.stillHolds(context.Background(), s) {
+		r := s.Result
+		r.TestedBases = nil
+		for _, name := range s.Bases {
+			if i := strings.LastIndex(name, "@"); i > 0 {
+				r.TestedBases = append(r.TestedBases, BaseRef{RepoID: name[:i], Revision: name[i+1:]})
+			}
+		}
+		b, _ := json.Marshal(r)
 		return b
 	}
+	// Nothing proved yet and the first base on its way: the test is under way, not missing. Null would say
+	// the program does not test itself, and nothing can be placed here either way.
+	if fetch != "" {
+		return running()
+	}
 	return json.RawMessage("null")
+}
+
+// stillHolds says whether a stored result is true of the machine as it is now: the same program, packs,
+// hardware and policy, and every base it tested still here. A base that arrived since does not undo it:
+// the result claims nothing about that base (its sizes are what the tested bases proved), and the base is
+// tested at the next idle moment. A tested base removed does undo it.
+func (m *Manager) stillHolds(ctx context.Context, s savedTest) bool {
+	key, machine, bases := m.keys(ctx)
+	if s.Key == key {
+		return true
+	}
+	if s.Machine == "" || s.Machine != machine || len(s.Bases) == 0 {
+		return false // saved before results named their bases: only the exact key says it still holds
+	}
+	for _, b := range s.Bases {
+		if !slices.Contains(bases, b) {
+			return false
+		}
+	}
+	return true
 }
 
 // Recheck forgets the stored result, so the self-test runs again at the next chance (a `recheck` order).
@@ -287,7 +346,7 @@ func (m *Manager) Due(ctx context.Context) {
 	if _, known := m.hardware(ctx); !known {
 		return // tried again at a later heartbeat
 	}
-	key := m.testKey(ctx)
+	key, machine, bases := m.keys(ctx)
 	// A day-later try for a larger base starts above what was proved: the smaller base is not trained
 	// again, and a try cut short keeps the pass (it is the floor): the pass is kept across the retry, though
 	// the machine reports `running`, with no size, while the larger base is tried.
@@ -305,8 +364,8 @@ func (m *Manager) Due(ctx context.Context) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.gone || m.cur != nil || m.chore != "" || ctx.Err() != nil {
-		return
+	if m.gone || m.cur != nil || m.chore != "" || m.fetch != "" || ctx.Err() != nil {
+		return // a download changes the bases: the test runs once it ends (Prepare calls Due again)
 	}
 	// Cut short for want of memory lately: the owner is using it. Not every heartbeat: each try trains.
 	if !m.cutAt.IsZero() && time.Since(m.cutAt) < cutAgainAfter {
@@ -356,7 +415,7 @@ func (m *Manager) Due(ctx context.Context) {
 		if prev, ok := m.saved(); ok && run == nil && owed {
 			run = prev.lastRun()
 		}
-		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Result: res, Partial: partial, RunOwed: owed, Run: run}); err != nil {
+		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Machine: machine, Bases: bases, Result: res, Partial: partial, RunOwed: owed, Run: run}); err != nil {
 			m.Log.Error("self-test not saved", "error", err.Error())
 		}
 		m.Log.Info("self-test", "state", res.State, "proved", strings.Join(res.Proved, ","))
@@ -751,27 +810,44 @@ func (m *Manager) hardware(ctx context.Context) (string, bool) {
 // testKey names what a result was proved with: this program, each pack, each base, the hardware and the
 // machine's own policy. Any of them changed, the stored result is not sent and the test runs again.
 func (m *Manager) testKey(ctx context.Context) string {
-	h := sha256.New()
+	key, _, _ := m.keys(ctx)
+	return key
+}
+
+// keys names what a self-test result is about. machine covers the program, hardware, packs and policy;
+// key adds the bases held, which is what a test is run against; bases lists those bases (repo@revision,
+// sorted). All three come from one reading of the held bases.
+func (m *Manager) keys(ctx context.Context) (key, machine string, bases []string) {
 	hw, _ := m.hardware(ctx)
-	fmt.Fprintf(h, "v2\x00%s\x00hw\x00%s\x00", m.Version, hw)
 	packs := m.packs()
-	for _, eng := range sortedKeys(packs) {
-		fmt.Fprintf(h, "pack\x00%s\x00%s\x00", eng, packs[eng])
-	}
-	bases := m.held()
-	sort.Slice(bases, func(i, j int) bool {
-		return bases[i].RepoID+"@"+bases[i].Revision < bases[j].RepoID+"@"+bases[j].Revision
-	})
-	for _, b := range bases {
-		fmt.Fprintf(h, "base\x00%s\x00%s\x00", b.RepoID, b.Revision)
-	}
+	policy := ""
 	if m.Limits != nil {
 		if l := m.Limits(); l != nil {
 			// A smaller cap may train less; a policy that now allows training needs a test that trained.
-			fmt.Fprintf(h, "policy\x00%d\x00%t\x00%t\x00", l.MemoryCap, l.NoTraining, l.NoChat)
+			policy = fmt.Sprintf("policy\x00%d\x00%t\x00%t\x00", l.MemoryCap, l.NoTraining, l.NoChat)
 		}
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	held := m.held()
+	sort.Slice(held, func(i, j int) bool {
+		return held[i].RepoID+"@"+held[i].Revision < held[j].RepoID+"@"+held[j].Revision
+	})
+	// key keeps the layout results were saved with before machine and bases were split out, so an update
+	// does not throw away every machine's pass.
+	k, mh := sha256.New(), sha256.New()
+	for _, h := range []io.Writer{k, mh} {
+		fmt.Fprintf(h, "v2\x00%s\x00hw\x00%s\x00", m.Version, hw)
+		for _, eng := range sortedKeys(packs) {
+			fmt.Fprintf(h, "pack\x00%s\x00%s\x00", eng, packs[eng])
+		}
+	}
+	bases = []string{}
+	for _, b := range held {
+		fmt.Fprintf(k, "base\x00%s\x00%s\x00", b.RepoID, b.Revision)
+		bases = append(bases, b.RepoID+"@"+b.Revision)
+	}
+	io.WriteString(k, policy)
+	io.WriteString(mh, policy)
+	return hex.EncodeToString(k.Sum(nil)), hex.EncodeToString(mh.Sum(nil)), bases
 }
 
 func (m *Manager) saved() (savedTest, bool) {
