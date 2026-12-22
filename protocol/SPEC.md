@@ -174,7 +174,9 @@ Wedge drops a machine still waiting after an hour.
  "running": [{"order_id": "…", "attempt": 1, "state": "training", "progress": 42}],
  "paused": false, "limits": {"no_training": false, "no_chat": false, "memory_cap_bytes": 8589934592} | null,
  "on_mains": true, "list_serial": 42, "release_problem": "update_needed",
- "fetching": {"repo_id": "…", "revision": "…", "bytes_done": 1048576, "bytes_total": 3758096384} | null}
+ "fetching": {"repo_id": "…", "revision": "…", "bytes_done": 1048576, "bytes_total": 3758096384} | null,
+ "update": {"to": "0.1.7", "state": "downloading", "since": "2027-01-20T12:00:00Z"},
+ "packs": [{"engine": "train-torch", "version": "0.5.1", "target": "linux-amd64-cuda13"}]}
 ```
 
 `readings`, `models`, `bases` and `self_test` have the shapes of the same fields in Wedge's machines contract
@@ -190,6 +192,14 @@ places no run on a machine whose `release_problem` is `update_needed`, `release_
 the machine would refuse it.
 `fetching` is the base download under way (always sent, `null` when none): bytes so far and the base's whole
 size, `bytes_total` `null` while it is being sized or when storage does not say.
+`update` (optional, from 0.1.6) is a self-update ([`docs/release-list.md`](../docs/release-list.md), "How a
+machine updates itself"): `{"to", "state", "since"}` while one is under way, `state` being `downloading`
+(download, unpack and the new build's own check), `switching` (moving to it) or `checking` (the new build, until
+its health check passes); or `{"to", "state": "failed", "code", "at"}` for 24 hours after one failed or went
+back. Left out otherwise. `packs` (optional) are the engine packs the release list gives this machine, one per
+engine, as the list names them (R1.4's engine ↔ hardware table is checked against them); left out by a build
+that uses no list, or when the list gives this machine none. Both are new optional fields: a Wedge that does not
+read them ignores them.
 `200` → `{"protocol": 1, "orders": [SignedOrder], "next_seconds": 20, "release_serial": 42, "may_test": true}`. `release_serial`
 (optional) is the highest list serial Wedge holds: a machine below it fetches the list sooner. It is a hint;
 the machine takes only a list it fetched from the release address and checked itself. `may_test` (optional)
@@ -233,7 +243,7 @@ The order itself, every field required, no others allowed:
 | `adapter.unload` | `{"name"}` |
 | `adapter.delete` | `{"name"}`: unload it if loaded, delete its files, and report `deleted` |
 | `recheck` | `{}` |
-| `update` | `{"version", "link", "sha256"}`. Checked against the signed release list: the hash and archive name come from it ([`docs/release-list.md`](../docs/release-list.md), "The `update` order") |
+| `update` | `{"version", "link", "sha256"}`. Checked against the signed release list: the hash and archive name come from it, and the archive is fetched from the release address, never from `link` ([`docs/release-list.md`](../docs/release-list.md), "The `update` order"). Carried out from 0.1.6, not on Windows |
 | `remove` | `{}`. The machine stops everything, deletes its key and LigaX's files, and stops asking |
 
 `Base` is `{"repo_id", "revision", "files": [{"name", "link", "sha256"}]}`: 1 to 64 files, each name a plain
@@ -281,7 +291,11 @@ Refusal codes: `bad_encoding`, `bad_signature`, `bad_order`, `bad_version`, `wro
 ```
 
 `state` is one of `preparing`, `training`, `saving`, `uploading`, `done`, `failed`, `stopped`, and for
-`adapter.delete` `deleted`. An order that is not a run's is reported as `{"protocol": 1, "order_id", "state": "done"}`,
+`adapter.delete` `deleted`. An `update` is reported once it is settled: `done` by the new build when its health
+check passes, or `refused` with `update_failed` by whichever build runs after it failed or went back. Before
+that it may be refused with the release list's codes (`not_in_release_list`, `downgrade`,
+`release_list_expired`, `mismatch`, `no_release_list`), `not_in_this_version` (Windows, and 0.1.5 and older), or
+`busy` (work is under way; this one alone is not logged, so the same order may be sent again later). An order that is not a run's is reported as `{"protocol": 1, "order_id", "state": "done"}`,
 or `"state": "refused"` with a `code` when it checked out but is not carried out (`not_in_this_version` for an action
 this version does not do yet). An order that fails its checks is not reported: it may not be Wedge's. Wedge hands out
 an order until it is reported or expires; one carried out whose report was lost is reported `done` again, from the

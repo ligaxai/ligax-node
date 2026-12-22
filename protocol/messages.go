@@ -99,6 +99,37 @@ type Heartbeat struct {
 	// when there is none, or the program uses no list (a test build).
 	ListSerial     *int64 `json:"list_serial,omitempty"`
 	ReleaseProblem string `json:"release_problem,omitempty"`
+	// Update is a self-update under way, or one that failed in the last 24 hours (docs/release-list.md, "The
+	// update order"); left out otherwise.
+	Update *UpdateState `json:"update,omitempty"`
+	// Packs are the engine packs the release list gives this machine, one per engine (release.Choose): what
+	// Wedge's engine ↔ hardware table is checked against (R1.4). Left out by a build that uses no list.
+	Packs []PackChoice `json:"packs,omitempty"`
+}
+
+// UpdateState is the heartbeat's `update`. While one is under way: To, State (downloading, switching,
+// checking) and Since. For 24 hours after one failed: To, State "failed", Code and At.
+type UpdateState struct {
+	To    string `json:"to"`
+	State string `json:"state"`
+	Since string `json:"since,omitempty"`
+	Code  string `json:"code,omitempty"`
+	At    string `json:"at,omitempty"`
+}
+
+// The states an UpdateState may carry.
+const (
+	UpdateDownloading = "downloading"
+	UpdateSwitching   = "switching"
+	UpdateChecking    = "checking"
+	UpdateFailed      = "failed"
+)
+
+// PackChoice names one pack the machine runs, as the release list names it.
+type PackChoice struct {
+	Engine  string `json:"engine"`
+	Version string `json:"version"`
+	Target  string `json:"target"`
 }
 
 // Report tells Wedge what became of an order, or how a run is going (SPEC "Reports"). An order that
