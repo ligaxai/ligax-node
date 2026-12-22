@@ -147,7 +147,13 @@ func (l *Lock) Take(readopt bool) error {
 // Release lets the lock go, if this program holds it, and starts the other program's turn. Closing the
 // file alone would release it too (and the operating system does when the process ends, however it
 // ends); the explicit unlock makes the moment exact.
-func (l *Lock) Release() {
+func (l *Lock) Release() { l.let(true) }
+
+// Drop lets the lock go without starting the other program's turn: for work taken and then given up before
+// anything trained (its record could not be written), which used none of this program's turn.
+func (l *Lock) Drop() { l.let(false) }
+
+func (l *Lock) let(turn bool) {
 	if l == nil {
 		return
 	}
@@ -159,7 +165,9 @@ func (l *Lock) Release() {
 	unlock(l.f)
 	l.f.Close()
 	l.f = nil
-	l.releasedAt = l.now()
+	if turn {
+		l.releasedAt = l.now()
+	}
 }
 
 // Held says whether this program holds the lock now.

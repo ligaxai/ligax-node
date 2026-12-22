@@ -156,3 +156,23 @@ func TestUsableDoesNotDropAHeldLock(t *testing.T) {
 		t.Fatalf("after Usable: %v, want still held", err)
 	}
 }
+
+func TestDropStartsNoTurn(t *testing.T) {
+	path := filepath.Join(seal(t), "train.lock")
+	dev, prod, _ := two(t, path)
+	if err := dev.Take(false); err != nil {
+		t.Fatal(err)
+	}
+	dev.Drop()
+	if dev.Held() {
+		t.Fatal("held after drop")
+	}
+	if err := prod.Take(false); err != nil {
+		t.Fatalf("other after drop: %v", err)
+	}
+	prod.Release()
+	if err := dev.Take(false); err != nil {
+		t.Fatalf("a drop is not a turn given: %v", err)
+	}
+	dev.Release()
+}

@@ -230,7 +230,7 @@ func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainSta
 	}
 	rec := record{OrderID: orderID, Args: a}
 	if err := m.saveRecord(&rec); err != nil {
-		m.TrainLock.Release()
+		m.TrainLock.Drop() // nothing trained: the turn rule does not start
 		m.Log.Error("run not taken: its record cannot be written", "error", err.Error())
 		return CodeBusy
 	}
