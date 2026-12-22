@@ -219,10 +219,65 @@ name from the list, never from the order. It refuses the order with:
 | `mismatch` | the last part of the order's `link` path is not the list's archive name (the query, where a signed storage link keeps its signature, is not read), or its `sha256` differs |
 
 Format 1 keeps `link` and `sha256` in the order so the protocol does not change. Protocol v3 can drop them.
+The order's `link` is only checked (it must name the list's archive); the program downloads the archive from
+the release address, as it does a native pack (`release.Holder.Download`), reading at most the listed size and
+keeping it only when its SHA-256 is the listed one. The link must still point into a bucket in the list's
+`storage` (every order link does), so from 0.1.6 `release/publish.sh` adds the release bucket to it.
 
-The update itself follows R6.2: download, check the hash and size, switch, health check, and go back to the
-version it had if the health check fails. Going back is local and needs no order, and is not a downgrade: the
-program goes back to the build it was already running, which it kept.
+Two more refusals are the program's own:
+
+| Code | When |
+|---|---|
+| `busy` | a run, a base download, a self-test, a chat being answered, or another update is under way. Not logged as refused: Wedge may send the same order again later, or a new one |
+| `not_in_this_version` | Windows, which has no exec (lane 2's service manager will do the switch), and a test build that holds no list |
+
+**0.1.6 is the first version that updates itself.** 0.1.5 and older refuse every `update` order
+(`not_in_this_version`), so they move to 0.1.6 by hand, once: either remove the machine and run the install
+command from LigaX's screen again (a new join and approval), or keep it and put the 0.1.6 program, checked
+against the list's SHA-256, in place of the installed one, then restart its service. From 0.1.6 on, nobody
+needs to be at the machine.
+
+### How a machine updates itself (R6.2)
+
+The installed program is never overwritten. On Linux the system service may write only its state folder
+(`ProtectSystem=strict`), and a file replaced under a running program could leave a machine that does not start.
+So a new build lives in the state folder, and the installed program becomes the **launcher**
+(`internal/update`):
+
+1. **Download** the archive into `programs/<version>.part/`, unpack its one file (`ligax-node`, nothing else),
+   mode 0755; folders 0700.
+2. **Check** it runs here: `<new> version`, within 10 seconds, must print `ligax-node <version>`. Otherwise the
+   order fails `update_failed` and nothing changes.
+3. **Switch on disk**: rename the folder to `programs/<version>/`, write `update-pending`
+   (`{order_id, from, to, at, starts: 0}`), then `program-current` (`{version, sha256}` of the program file).
+   Each file is written whole (temp, then rename): until `program-current` is, the old build is what runs.
+4. **Restart**: the run stops as it does for a service stop (a run left saves a checkpoint), then the program
+   execs the launcher (the installed program, `LIGAX_NODE_LAUNCHER`) with the same arguments. No service
+   manager is needed, so a machine whose program was started by hand updates the same way.
+
+The launcher is the first thing `run` does, before it opens anything. When `program-current` names a version
+newer than its own whose file still has the listed SHA-256, it counts the start in `update-pending` and execs
+that build with `LIGAX_NODE_LAUNCHED=1`. A `program-current` not newer than the launcher (a newer program was
+installed by hand) is deleted, and the launcher runs itself.
+
+**Health check.** The new build is healthy once Wedge has answered one of its heartbeats (2xx) and the list it
+holds supports its version. It then reports the order `done`, deletes `update-pending`, and removes every other
+build under `programs/`.
+
+**Going back.** Local, needing no order, and not a downgrade: the launcher's own build never went anywhere.
+`program-current` is deleted, `update-result` written (`{order_id, to, code: "update_failed", detail}`) and
+`update-pending` removed, when:
+- the new build is not healthy within 10 minutes of starting (it then execs the launcher);
+- it has been started 3 times without passing its health check (it crashed, or the machine restarted);
+- its file's SHA-256 no longer matches, or it cannot be started.
+
+The program that runs next reports the order `refused` with `update_failed`, logs it as refused (so the same
+order sent again is refused again, never reported done), and deletes `update-result`. Wedge does not retry that
+version on that machine by itself. An update cut short by a stop before it could say so is caught the same way:
+an `update` order the log says was carried out is reported `done` only by a program of that version.
+
+While an update is under way, and for 24 hours after one failed, the heartbeat says so (`update`, protocol SPEC
+"Heartbeat").
 
 ## Rollout is outside the signed bytes, on purpose
 
@@ -246,10 +301,9 @@ program can fetch `Current()` from the release address on its own, which R6.2 br
 After a new list is taken, the program removes from `packs/` every archive and unpacked folder that this list does
 not name for this target (every build and spec of it), except:
 - what a run is using;
-- the packs the running program uses, until a new version has passed its health check, so a machine that goes back
-  after a failed update still has its packs. This exception comes with lane 1's update work (the update order and
-  its health check); until then a machine never runs a program other than the one the list's packs are chosen for,
-  so the keep set above is enough.
+- the packs the program that switched was running, until the new version has passed its health check, so a
+  machine that goes back after a failed update still has its packs. They are kept in `update-pending`
+  (`keep_packs`); once the update is healthy the next prune, run at once, removes what no list names.
 
 Pruning removes only what the program put there: archives under their listed names, unpacked folders named by a
 hash, and, on Linux, images from the built-in registry by digest. It never removes another program's images or
@@ -279,9 +333,11 @@ Where the program goes: Linux and Windows copy it in `join` (`/usr/local/lib/lig
 first moves it to `~/Library/Application Support/LigaX/bin/ligax-node`. Linux needs root, the Mac refuses sudo
 (the agent would land in root's session), and Windows needs an administrator PowerShell.
 
-**Rotation, still to build.** `publish.sh` signs with one KMS key version, so step 2 of the rotation above
-(every list signed by both keys) needs it to take two versions and `ligax-release sig` to write two
-signatures. That lands before the first rotation.
+**Rotation.** `LIGAX_RELEASE_KMS_KEY` names one KMS key version, or two (comma-separated) for step 2 of the
+rotation above. `publish.sh` has each sign the list, and `ligax-release sig` wraps both signatures into
+`release-list.json.sig`, each under the built-in key it checks out against; a signature by a key not in
+`LIGAX_RELEASE_KEYS`, or two by one key, stops the release. With one key version the file is exactly what it
+was before.
 
 **Making a release.** `release/build.sh` builds every target with one environment's values built in
 (reproducibly). Mac and Windows builds are signed in place between the build and the pack, by the programs
