@@ -221,8 +221,10 @@ func TestADownloadIsNotASelfTestARunStartsMeanwhileButNotOnThatBase(t *testing.T
 	if code := r.m.Prepare(ctx, big); code != "" {
 		t.Fatalf("prepare refused: %s", code)
 	}
-	if s := selftestOf(t, r.m); s != nil {
-		t.Fatalf("a download was reported as a self-test: %+v", s)
+	// Nothing proved yet: the first download is the test under way (state running), never null, which
+	// would read as a program that does not test itself. Placement is the same either way: nothing passed.
+	if s := selftestOf(t, r.m); s == nil || s.State != "running" {
+		t.Fatalf("the first download: got %s", r.m.SelfTestReport())
 	}
 	other := r.prepare(t, "t/other", map[string][]byte{"model.safetensors": safetensors(1_000_000)})
 	if code := r.m.Prepare(ctx, other); code != CodeBusy {
@@ -277,6 +279,10 @@ func TestAPassStandsWhileALargerBaseArrivesUntilItsOwnTestAndNotOnceATestedBaseI
 	}
 	if !passed() {
 		t.Fatalf("a base that arrived undid the pass of the ones tested: %s", r.m.SelfTestReport())
+	}
+	// It names what it tested, so Wedge holds the larger base owed its test, not failed.
+	if s := selftestOf(t, r.m); len(s.TestedBases) != 1 || s.TestedBases[0] != (BaseRef{RepoID: "t/small", Revision: "r1"}) {
+		t.Fatalf("tested_bases: %+v", s.TestedBases)
 	}
 	// A tested base gone: the result no longer says what this machine can do.
 	if err := os.RemoveAll(r.m.baseDir("t/small", "r1")); err != nil {

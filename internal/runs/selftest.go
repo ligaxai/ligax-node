@@ -48,6 +48,16 @@ type SelfTest struct {
 	TrainUpToB  *float64 `json:"train_up_to_b"`
 	RunUpToB    *float64 `json:"run_up_to_b"`
 	FirstWordMS *int     `json:"first_word_ms"`
+	// TestedBases are the bases this result was proved on, sent with a stored result (M7c). A base held
+	// and not listed has not been tested yet: Wedge holds it owed, not failed. Absent from a result saved
+	// before M7c, which stands only while exactly the bases it tested are held.
+	TestedBases []BaseRef `json:"tested_bases,omitempty"`
+}
+
+// BaseRef names a base: its repo id and revision.
+type BaseRef struct {
+	RepoID   string `json:"repo_id"`
+	Revision string `json:"revision"`
 }
 
 // heldBase is a base whose every file arrived and checked out.
@@ -250,17 +260,32 @@ func (m *Manager) Bases() json.RawMessage {
 func (m *Manager) SelfTestReport() json.RawMessage {
 	m.init()
 	m.mu.Lock()
-	chore := m.chore
+	chore, fetch := m.chore, m.fetch
 	m.mu.Unlock()
-	// Only a self-test is `running`. A base being downloaded is not: what the machine proved still holds,
-	// and Wedge places a run on a base it proved while a larger one arrives.
-	if chore != "" {
+	running := func() json.RawMessage {
 		b, _ := json.Marshal(SelfTest{State: "running", At: time.Now().UTC().Format(time.RFC3339), Proved: []string{}})
 		return b
 	}
+	if chore != "" {
+		return running()
+	}
+	// A base being downloaded is not a self-test: what the machine proved still holds, and Wedge places a
+	// run on a base it proved while a larger one arrives.
 	if s, ok := m.saved(); ok && m.stillHolds(context.Background(), s) {
-		b, _ := json.Marshal(s.Result)
+		r := s.Result
+		r.TestedBases = nil
+		for _, name := range s.Bases {
+			if i := strings.LastIndex(name, "@"); i > 0 {
+				r.TestedBases = append(r.TestedBases, BaseRef{RepoID: name[:i], Revision: name[i+1:]})
+			}
+		}
+		b, _ := json.Marshal(r)
 		return b
+	}
+	// Nothing proved yet and the first base on its way: the test is under way, not missing. Null would say
+	// the program does not test itself, and nothing can be placed here either way.
+	if fetch != "" {
+		return running()
 	}
 	return json.RawMessage("null")
 }
