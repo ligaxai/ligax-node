@@ -788,3 +788,55 @@ func TestABarredProgramDoesNotTestABaseItHolds(t *testing.T) {
 	until(t, r.m, "the self-test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
 	r.m.Wait()
 }
+
+// M7d: a test someone is waiting on (the first, after the person allowed it) starts on a busy machine; a
+// test nobody asked for (after an update) waits for a quiet one, and runs anyway after busyWaitMax.
+func TestATestNobodyAskedForWaitsForAQuietMachineAndTheFirstDoesNot(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Version = "1.0.0"
+	load := 0.9
+	r.m.CPULoad = func() *float64 { v := load; return &v }
+	ctx := context.Background()
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_700_000), "config.json": []byte(`{}`)})
+	if code := r.m.Prepare(ctx, p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the first test, busy or not", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+
+	r.m.Version = "1.1.0" // an update: nobody is waiting on this test
+	r.m.Due(ctx)
+	r.m.Wait()
+	if s := selftestOf(t, r.m); s != nil {
+		t.Fatalf("a test nobody asked for ran on a busy machine: %+v", s)
+	}
+	r.m.mu.Lock()
+	r.m.busySince = time.Now().Add(-busyWaitMax - time.Minute) // busy all this while
+	r.m.mu.Unlock()
+	r.m.Due(ctx)
+	until(t, r.m, "the test after waiting long enough", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+
+	r.m.Version = "1.2.0"
+	load = 0.2 // quiet: it runs at once
+	r.m.Due(ctx)
+	until(t, r.m, "the test on a quiet machine", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}
+
+// A recheck forgets the result: someone asked, so it is not held for a quiet machine.
+func TestARecheckIsNotHeldForAQuietMachine(t *testing.T) {
+	r := newRig(t, "ok")
+	r.m.Version = "1.0.0"
+	r.m.CPULoad = func() *float64 { v := 5.0; return &v }
+	ctx := context.Background()
+	p := r.prepare(t, "t/small", map[string][]byte{"model.safetensors": safetensors(1_700_000), "config.json": []byte(`{}`)})
+	if code := r.m.Prepare(ctx, p); code != "" {
+		t.Fatalf("prepare refused: %s", code)
+	}
+	until(t, r.m, "the first test", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+	r.m.Recheck(ctx)
+	until(t, r.m, "the recheck", func() bool { s := selftestOf(t, r.m); return s != nil && s.State == "passed" })
+	r.m.Wait()
+}

@@ -354,6 +354,10 @@ func (m *Manager) Due(ctx context.Context) {
 	// again, and a try cut short keeps the pass (it is the floor): the pass is kept across the retry, though
 	// the machine reports `running`, with no size, while the larger base is tried.
 	var floor *float64
+	// Asked for: no result yet (a first test after the person allowed it, or a recheck), or only the bases
+	// changed (a base someone's consent or run brought). Nobody waits on the rest (an update, a day-later
+	// retry, a server's own test), so those wait for a quiet machine (M7d).
+	asked := true
 	if s, ok := m.saved(); ok && s.Key == key {
 		if s.RunOwed && !slices.Contains(s.Result.Proved, "run") {
 			m.carryInto(s, key) // nothing is run: the stored result takes the proof of a ready server
@@ -364,12 +368,19 @@ func (m *Manager) Due(ctx context.Context) {
 		if s.Partial && s.Result.State == "passed" {
 			floor = s.Result.TrainUpToB
 		}
+		asked = false
+	} else if ok && (s.Machine == "" || s.Machine != machine) {
+		asked = false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.gone || m.cur != nil || m.chore != "" || m.fetch != "" || ctx.Err() != nil {
 		return // a download changes the bases: the test runs once it ends (Prepare calls Due again)
 	}
+	if !asked && !m.quietEnough() {
+		return
+	}
+	m.busySince = time.Time{}
 	// Cut short for want of memory lately: the owner is using it. Not every heartbeat: each try trains.
 	if !m.cutAt.IsZero() && time.Since(m.cutAt) < cutAgainAfter {
 		return
@@ -423,6 +434,32 @@ func (m *Manager) Due(ctx context.Context) {
 		}
 		m.Log.Info("self-test", "state", res.State, "proved", strings.Join(res.Proved, ","))
 	}()
+}
+
+// busyLoad is the load, per processor, above which the owner is taken to be using the machine: more than
+// half its processors kept busy over the last minute.
+const busyLoad = 0.5
+
+// busyWaitMax bounds how long a test nobody asked for waits for a quiet machine: an updated machine takes
+// no work until its test passes again, so a machine always busy is tested anyway after this (the memory
+// cap and guard still hold the test back from what the owner uses).
+const busyWaitMax = 2 * time.Hour
+
+// quietEnough says whether a test nobody is waiting on may start now: the machine's load is low, or it
+// cannot be read, or the test has waited busyWaitMax. Called with m.mu held.
+func (m *Manager) quietEnough() bool {
+	if m.CPULoad == nil {
+		return true
+	}
+	l := m.CPULoad()
+	if l == nil || *l <= busyLoad {
+		return true
+	}
+	if m.busySince.IsZero() {
+		m.busySince = time.Now()
+		m.Log.Info("self-test waits for a quiet machine", "load_per_cpu", *l)
+	}
+	return time.Since(m.busySince) >= busyWaitMax
 }
 
 // testPacks are the packs whose self-test may run here: trainers, unless the machine's own policy allows

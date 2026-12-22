@@ -74,6 +74,9 @@ type Manager struct {
 	// OnMains says whether the machine runs on mains power (host.OnMains): nil when it cannot tell, which
 	// counts as mains (a desktop). Nil func: never checked.
 	OnMains func() *bool
+	// CPULoad is the machine's load over the last minute per processor (host.Load): a test nobody asked for
+	// waits while it is high. Nil, or nil returned: not known, which holds nothing back.
+	CPULoad func() *float64
 	// SocketDir, when set, is where the model server's socket folder goes instead of the state folder (tests:
 	// a Unix socket's path is limited to about 100 bytes).
 	SocketDir string
@@ -105,6 +108,7 @@ type Manager struct {
 	cutAt     time.Time // when the last self-test was cut short: the next waits cutAgainAfter
 	cuts      int       // self-tests cut short in a row with cutKey: after cutsForVerdict, low memory is saved
 	cutKey    string
+	busySince time.Time // when a test nobody asked for first found the machine busy (quietEnough)
 
 	// Hardware names the machine's GPUs and memory (main: host.System and Memory), read at most every
 	// hwEvery: a self-test proved on other hardware is not sent. Nil: not part of the key (tests).
