@@ -189,6 +189,8 @@ func (m *Manager) PackRefs() []string {
 	return out
 }
 
+func (m *Manager) updating() bool { return m.Updating != nil && m.Updating() }
+
 // Busy says whether replacing the program now would cut work short: a run, a base download, a self-test, or
 // a chat being answered. A self-update is refused `busy` meanwhile, and Wedge sends it again later.
 func (m *Manager) Busy() bool {
