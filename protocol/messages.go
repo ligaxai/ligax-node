@@ -203,7 +203,8 @@ type HeartbeatAnswer struct {
 	// MayTest says whether the machine may run its own self-test now (M7d). A workspace's machine is
 	// tested only after a person in that workspace allows it, and Wedge's consent otherwise reaches the
 	// machine only as a download order: without this a re-test after an update would run unasked. Nil
-	// from a Wedge that does not send it, which the program reads as allowed, as before.
+	// from a Wedge that does not send it, which the program reads as allowed, as before; until the first
+	// answer since it started, the program reads held.
 	MayTest *bool `json:"may_test,omitempty"`
 }
 
