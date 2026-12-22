@@ -730,6 +730,16 @@ func logs() error {
 	return sc.Err()
 }
 
+// leftWords is what `leave` says once the key is gone. A machine LigaX removed already (its last status
+// says so) is not on any screen to remove (live pass, 2026-12-22); any other is shown offline until a
+// manager removes it.
+func leftWords(st *state.Status) string {
+	if st != nil && st.State == "removed" {
+		return "Left. LigaX had already removed this machine, and its key is deleted."
+	}
+	return "Left. This machine's key is deleted; LigaX shows it offline until someone removes it there."
+}
+
 func leave(uninstall bool) error {
 	cmd := "leave"
 	if uninstall {
@@ -746,11 +756,13 @@ func leave(uninstall bool) error {
 	} else if !errors.Is(err, service.ErrUnsupported) {
 		return err
 	}
+	// Read before Forget deletes it: a machine LigaX already removed is not left waiting there.
+	st, _ := store.Status()
 	if err := store.Forget(); err != nil {
 		return err
 	}
 	runs.ForgetFiles(store.Dir, uninstall) // the service is stopped: no run is using them
-	fmt.Println("Left. This machine's key is deleted; LigaX shows it offline until someone removes it there.")
+	fmt.Println(leftWords(st))
 	if !uninstall {
 		return nil
 	}
