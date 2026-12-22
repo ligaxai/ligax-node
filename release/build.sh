@@ -24,8 +24,10 @@
 # missing key cannot ship an unsigned build. release/sign-darwin.sh is the Mac program.
 #
 # Builds are reproducible (-trimpath, no build id, no VCS stamp): the same commit and values make the same
-# bytes, so anyone can check a published archive against the source. A signature is not reproducible, so
-# OUT/unsigned.sha256 keeps each build's hash before signing: rebuild from source and compare with it.
+# bytes, so anyone can check a published Linux archive against the source. A signature is not reproducible, so
+# OUT/ligax-node-<version>.unsigned.sha256 keeps each program's hash before signing, one line per target;
+# publish.sh publishes it beside the archives. Rebuilding with no signer and comparing proves the source makes
+# those bytes. It does not prove a signed program was signed from them: that rests on the release identity.
 set -euo pipefail
 out=${1:?output folder}
 : "${LIGAX_VERSION:?}" "${LIGAX_WEDGE:?}" "${LIGAX_ORDER_KEY:?}" "${LIGAX_RELEASE_KEYS:?}"
@@ -50,10 +52,14 @@ for t in $targets; do
   signer=$(signer_for "$os")
   if [ -z "$signer" ]; then
     [ "${LIGAX_REQUIRE_SIGNED:-}" = 1 ] && { echo "LIGAX_REQUIRE_SIGNED=1 but no signing program for $os" >&2; exit 1; }
-  elif [ ! -x "$signer" ]; then
+  elif [ ! -f "$signer" ] || [ ! -x "$signer" ]; then
     echo "the $os signing program is not an executable file: $signer" >&2; exit 1
   fi
 done
+# Absolute now, before `cd "$here"`: a path checked from the caller's folder is the one run, never another file
+# of the same relative name in the repository (review, 2026-12-22).
+[ -n "${LIGAX_SIGN_DARWIN:-}" ] && LIGAX_SIGN_DARWIN=$(cd "$(dirname "$LIGAX_SIGN_DARWIN")" && pwd)/$(basename "$LIGAX_SIGN_DARWIN")
+[ -n "${LIGAX_SIGN_WINDOWS:-}" ] && LIGAX_SIGN_WINDOWS=$(cd "$(dirname "$LIGAX_SIGN_WINDOWS")" && pwd)/$(basename "$LIGAX_SIGN_WINDOWS")
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -72,7 +78,10 @@ ldflags=$(echo $ldflags)
 
 cd "$here"
 go build -trimpath -o "$work/ligax-release" ./cmd/ligax-release
-: >"$out/unsigned.sha256"
+# One file per version. A release is often built in parts (Mac targets on a Mac): each run replaces only the
+# lines of the targets it builds, and keeps the rest.
+hashes=$out/ligax-node-$LIGAX_VERSION.unsigned.sha256
+touch "$hashes"
 for t in $targets; do
   os=${t%/*} arch=${t#*/}
   exe=ligax-node; [ "$os" = windows ] && exe=ligax-node.exe
@@ -80,7 +89,8 @@ for t in $targets; do
   GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "$ldflags" \
     -o "$work/$os-$arch/$exe" ./cmd/ligax-node
   before=$(sha256 "$work/$os-$arch/$exe")
-  echo "$before  ligax-node-$LIGAX_VERSION-$os-$arch/$exe" >>"$out/unsigned.sha256"
+  { grep -v " $os-$arch/$exe\$" "$hashes" || true; echo "$before  $os-$arch/$exe"; } | sort -k2 >"$work/hashes"
+  cp "$work/hashes" "$hashes"
   signer=$(signer_for "$os")
   if [ -n "$signer" ]; then
     "$signer" "$work/$os-$arch/$exe"

@@ -58,6 +58,18 @@ print(next(p["sha256"] for p in l["programs"]+l["packs"] if p.get("archive")==sy
     gcloud storage cp --no-clobber "$dir/$name" "$LIGAX_RELEASE_BUCKET/$name"
   fi
 done
+# Each version's pre-signing hashes (build.sh) beside its archives, under the same rule: never replaced. A rebuild
+# from source is checked against them; the list ignores the file.
+for v in $(printf '%s\n' $names | sed -n 's/^ligax-node-\([0-9][0-9.]*[0-9]\)-.*/\1/p' | sort -u); do
+  f=ligax-node-$v.unsigned.sha256
+  [ -f "$dir/$f" ] || continue
+  if gcloud storage objects describe "$LIGAX_RELEASE_BUCKET/$f" --format='value(name)' >/dev/null 2>&1; then
+    [ "$(gcloud storage cat "$LIGAX_RELEASE_BUCKET/$f" | shasum -a 256)" = "$(shasum -a 256 <"$dir/$f")" ] ||
+      { echo "$f is published already with other lines: give the build a new version" >&2; exit 1; }
+  else
+    gcloud storage cp --no-clobber --content-type=text/plain "$dir/$f" "$LIGAX_RELEASE_BUCKET/$f"
+  fi
+done
 # The signature before the list: a machine that reads between the two gets a mismatch and tries again in a
 # minute, never a list it takes under an old signature. Both never cached on the way.
 gcloud storage cp --cache-control=no-store --content-type=application/json "$work/release-list.json.sig" "$LIGAX_RELEASE_BUCKET/release-list.json.sig"
