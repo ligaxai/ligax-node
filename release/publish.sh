@@ -63,6 +63,13 @@ done
 for v in $(printf '%s\n' $names | sed -n 's/^ligax-node-\([0-9][0-9.]*[0-9]\)-.*/\1/p' | sort -u); do
   f=ligax-node-$v.unsigned.sha256
   [ -f "$dir/$f" ] || continue
+  # Whole, or not at all: a release built on two machines has two partial files, and one published half
+  # could never be completed (it is never replaced). Every program archive of v must have its line.
+  for name in $(printf '%s\n' $names | grep "^ligax-node-$v-"); do
+    t=${name#ligax-node-$v-}; t=${t%.tar.gz}; t=${t%.zip}
+    exe=ligax-node; case $t in windows-*) exe=ligax-node.exe ;; esac
+    grep -q "  $t/$exe\$" "$dir/$f" || { echo "$f has no line for $t: merge the parts' files (sort -u -k2) first" >&2; exit 1; }
+  done
   if gcloud storage objects describe "$LIGAX_RELEASE_BUCKET/$f" --format='value(name)' >/dev/null 2>&1; then
     [ "$(gcloud storage cat "$LIGAX_RELEASE_BUCKET/$f" | shasum -a 256)" = "$(shasum -a 256 <"$dir/$f")" ] ||
       { echo "$f is published already with other lines: give the build a new version" >&2; exit 1; }

@@ -20,9 +20,11 @@ file=${1:?file}
 
 # Hardened runtime and a secure timestamp: notarisation refuses a build without either.
 codesign --force --options runtime --timestamp --sign "$LIGAX_APPLE_IDENTITY" "$file"
-# Changed bytes are not enough (build.sh's check): an ad-hoc or another team's signature would pass that.
+# Changed bytes are not enough (build.sh's check): an ad-hoc or another team's signature would pass that. The
+# two fields are Apple's Developer ID markers (intermediate and leaf), so a Development or App Store
+# certificate of the same team is refused here too, not only later by notarisation.
 codesign --verify --strict --verbose=2 \
-  -R="anchor apple generic and certificate leaf[subject.OU] = \"$LIGAX_APPLE_TEAM_ID\"" "$file"
+  -R="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$LIGAX_APPLE_TEAM_ID\"" "$file"
 
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
