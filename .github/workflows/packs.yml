@@ -1,0 +1,133 @@
+name: packs
+
+# Publishes the Linux image packs (serve-vllm, train-torch) to LigaX's public registry, by digest
+# (wedge-compute M4-D1, M7b-D3). Each is built natively on amd64 and arm64 (a DGX Spark), pushed with
+# no tag, then joined into one index; the index digest is what the signed release list names. Only
+# `main` can publish: the cloud side trusts this repository's id, `main` and this file, nothing else.
+#
+# Repository variables (not secrets; kept out of the code so no project names live in it):
+#   PACKS_REGISTRY      <region>-docker.pkg.dev/<project>/<repository>
+#   PACKS_WIF_PROVIDER  projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<id>
+#   PACKS_SA            the service account that may write to that repository, and nothing else
+on:
+  push:
+    branches: [main]
+    paths:
+      - "engines/serve-vllm/**"
+      - "engines/train-torch/**"
+      - "engine/**"
+      - ".github/workflows/packs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packs
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'ligaxai/ligax-node' && github.ref == 'refs/heads/main' && vars.PACKS_REGISTRY != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [serve-vllm, train-torch]
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Room for a model-server image
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af
+          df -h /
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.PACKS_WIF_PROVIDER }}
+          service_account: ${{ vars.PACKS_SA }}
+          token_format: access_token
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ vars.PACKS_REGISTRY }}
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: engines/${{ matrix.engine }}
+          file: engines/${{ matrix.engine }}/package/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          outputs: type=image,name=${{ vars.PACKS_REGISTRY }}/${{ matrix.engine }},push-by-digest=true,name-canonical=true,push=true
+      - name: Keep the digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest"; exit 1; }
+          mkdir -p digests && echo "$DIGEST" > "digests/${{ matrix.engine }}-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.engine }}-${{ matrix.arch }}
+          path: digests/
+          retention-days: 7
+
+  index:
+    needs: build
+    strategy:
+      matrix:
+        engine: [serve-vllm, train-torch]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ matrix.engine }}-*
+          path: digests
+          merge-multiple: true
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ vars.PACKS_WIF_PROVIDER }}
+          service_account: ${{ vars.PACKS_SA }}
+          token_format: access_token
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ vars.PACKS_REGISTRY }}
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: One index for both systems
+        env:
+          IMAGE: ${{ vars.PACKS_REGISTRY }}/${{ matrix.engine }}
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          set -euo pipefail
+          refs=()
+          for arch in amd64 arm64; do
+            d=$(cat "digests/$ENGINE-$arch")
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "bad digest for $arch"; exit 1; }
+            refs+=("$IMAGE@$d")
+          done
+          # Tags are immutable in the registry; this one only says where the index came from. Machines
+          # pull by the index digest below, never by a tag.
+          tag="$IMAGE:${GITHUB_SHA::12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx imagetools create --tag "$tag" "${refs[@]}"
+          index=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$index" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no index digest"; exit 1; }
+          {
+            echo "### $ENGINE"
+            echo ""
+            echo "For the release list: \`\"image\": \"$index\"\` (linux-amd64 and linux-arm64)."
+          } >> "$GITHUB_STEP_SUMMARY"
