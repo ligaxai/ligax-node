@@ -234,6 +234,7 @@ func (m *Manager) fetchBase(ctx context.Context, b protocol.BaseFiles) bool {
 		return false
 	}
 	prog := &fetchProgress{RepoID: b.RepoID, Revision: b.Revision}
+	prog.total.Store(-1) // unknown while the files are sized, never 0 of 0
 	m.fetching.Store(prog)
 	defer m.fetching.Store(nil)
 	f := &fetcher{HTTP: m.HTTP, Free: m.Free, Sleep: m.Sleep, Got: func(n int64) { prog.done.Add(n) }}

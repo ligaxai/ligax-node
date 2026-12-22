@@ -523,33 +523,37 @@ func TestTheHeartbeatCarriesTheReleaseListAndPassesOnTheHint(t *testing.T) {
 	}
 }
 
-// Wedge's may_test is kept until an answer says otherwise; a program that has heard none, or hears an
-// answer without it, tests as before (M7d).
-func TestMayTestKeepsWedgesLastWordAndAllowsWhenNoneWasSaid(t *testing.T) {
+// Wedge's may_test is kept until an answer says otherwise. Before the first answer since start the test
+// is held (an update restarts the program, and its re-test waits for the workspace's word); an answer
+// without the field, from a Wedge before M7d, allows (M7d).
+func TestMayTestKeepsWedgesLastWordAndHoldsUntilTheFirstAnswer(t *testing.T) {
 	r := newRig(t)
 	r.wedge.set("approved")
-	if !r.agent.MayTest() {
-		t.Fatal("held before any answer")
+	if r.agent.MayTest() {
+		t.Fatal("allowed before any answer")
 	}
 	no, yes := false, true
-	r.wedge.mayTest = &no
+	set := func(v *bool) {
+		r.wedge.mu.Lock()
+		r.wedge.mayTest = v
+		r.wedge.mu.Unlock()
+	}
+	set(&no)
 	r.run(1)
 	if r.agent.MayTest() {
 		t.Fatal("may_test false was not kept")
 	}
-	r.wedge.mu.Lock()
-	r.wedge.mayTest = nil
-	r.wedge.mu.Unlock()
-	r.run(1)
-	if r.agent.MayTest() {
-		t.Fatal("an answer without may_test lifted the hold")
-	}
-	r.wedge.mu.Lock()
-	r.wedge.mayTest = &yes
-	r.wedge.mu.Unlock()
+	set(&yes)
 	r.run(1)
 	if !r.agent.MayTest() {
 		t.Fatal("may_test true did not lift the hold")
+	}
+	set(&no)
+	r.run(1)
+	set(nil)
+	r.run(1)
+	if !r.agent.MayTest() {
+		t.Fatal("an answer without may_test (a Wedge before M7d) did not allow")
 	}
 }
 

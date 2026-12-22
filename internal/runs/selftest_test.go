@@ -1013,7 +1013,7 @@ func TestABaseDownloadShowsHowFarItHasComeAndNothingOnceItIsDone(t *testing.T) {
 	// Sized before the first byte, so the time left can be shown from the start.
 	until(t, r.m, "the download's size", func() bool {
 		f := fetchingOf(t, r.m)
-		return f != nil && f["bytes_total"] != nil
+		return f != nil && f["bytes_total"] == float64(len(weights)+2)
 	})
 	f := fetchingOf(t, r.m)
 	if f["repo_id"] != "t/small" || f["bytes_total"] != float64(len(weights)+2) || f["bytes_done"] != float64(0) {
