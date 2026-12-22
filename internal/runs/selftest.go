@@ -155,10 +155,24 @@ func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		ok := m.fetchBase(fctx, p.Base)
+		// At low priority: nobody waits on a self-test base as on a run's (M7d, c). The test after it
+		// is not: it measures this machine, and a throttled test would under-report it.
+		var ok bool
+		inBackground(func() { ok = m.fetchBase(fctx, p.Base) })
+		// Wedge sends a prepare when someone asked for the check (Allow, or a run that needs the base), even
+		// for a base already held: the test of the machine as it now is, is waited on, and does not wait
+		// for a quiet machine. Kept for that key until its result is saved, so a test cut short or held back
+		// keeps it, and a later update (another key) is nobody's ask.
+		var asked string
+		if ok {
+			asked, _, _ = m.keys(ctx)
+		}
 		m.mu.Lock()
 		cancel()
 		m.fetch, m.stopFetch = "", nil
+		if asked != "" {
+			m.askedKey = asked
+		}
 		m.mu.Unlock()
 		if ok {
 			m.Due(ctx)
@@ -335,6 +349,9 @@ func (m *Manager) Due(ctx context.Context) {
 	if m.barred() {
 		return // a self-test runs packs: not while the list allows this program no work
 	}
+	if m.MayTest != nil && !m.MayTest() {
+		return // M7d: a workspace's machine whose check nobody allowed (or was withdrawn) tests nothing
+	}
 	if m.Paused != nil && m.Paused() || m.onBattery() {
 		return
 	}
@@ -351,22 +368,38 @@ func (m *Manager) Due(ctx context.Context) {
 	// again, and a try cut short keeps the pass (it is the floor): the pass is kept across the retry, though
 	// the machine reports `running`, with no size, while the larger base is tried.
 	var floor *float64
+	// Asked for: no result yet (a first test after the person allowed it, or a recheck), or only the bases
+	// changed (a base someone's consent or run brought). Nobody waits on the rest (an update, a day-later
+	// retry, a server's own test), so those wait for a quiet machine (M7d).
+	asked := true
 	if s, ok := m.saved(); ok && s.Key == key {
 		if s.RunOwed && !slices.Contains(s.Result.Proved, "run") {
 			m.carryInto(s, key) // nothing is run: the stored result takes the proof of a ready server
 		}
 		if !s.retryDue() && !(s.RunOwed && m.serverIdle()) {
+			m.mu.Lock()
+			if m.fetch == "" && m.askedKey == key {
+				m.askedKey = "" // what was asked for is proved already
+			}
+			m.mu.Unlock()
 			return
 		}
 		if s.Partial && s.Result.State == "passed" {
 			floor = s.Result.TrainUpToB
 		}
+		asked = false
+	} else if ok && (s.Machine == "" || s.Machine != machine) {
+		asked = false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.gone || m.cur != nil || m.chore != "" || m.fetch != "" || ctx.Err() != nil {
 		return // a download changes the bases: the test runs once it ends (Prepare calls Due again)
 	}
+	if !asked && m.askedKey != key && !m.quietEnough(machine) {
+		return
+	}
+	m.busySince, m.busyLast, m.busyKey = time.Time{}, time.Time{}, ""
 	// Cut short for want of memory lately: the owner is using it. Not every heartbeat: each try trains.
 	if !m.cutAt.IsZero() && time.Since(m.cutAt) < cutAgainAfter {
 		return
@@ -417,9 +450,44 @@ func (m *Manager) Due(ctx context.Context) {
 		}
 		if err := writeJSON(m.selftestPath(), savedTest{Key: key, Machine: machine, Bases: bases, Result: res, Partial: partial, RunOwed: owed, Run: run}); err != nil {
 			m.Log.Error("self-test not saved", "error", err.Error())
+		} else if m.askedKey == key {
+			m.askedKey = "" // answered
 		}
 		m.Log.Info("self-test", "state", res.State, "proved", strings.Join(res.Proved, ","))
 	}()
+}
+
+// busyLoad is the load, per processor, above which the owner is taken to be using the machine: more than
+// half its processors kept busy over the last minute.
+const busyLoad = 0.5
+
+// busyWaitMax bounds how long a test nobody asked for waits for a quiet machine: an updated machine takes
+// no work until its test passes again, so a machine always busy is tested anyway after this (the memory
+// cap and guard still hold the test back from what the owner uses).
+const busyWaitMax = 2 * time.Hour
+
+// busyGap is how long without a busy reading starts the wait again: time the test could not have run
+// anyway (on battery, a run going, a download) does not count toward busyWaitMax.
+const busyGap = 5 * time.Minute
+
+// quietEnough says whether a test nobody is waiting on may start now: the machine's load is low, or it
+// cannot be read, or this machine's test has been held back by load for busyWaitMax. The wait belongs to
+// one machine key: an update after another starts it again. Called with m.mu held.
+func (m *Manager) quietEnough(machine string) bool {
+	if m.CPULoad == nil {
+		return true
+	}
+	l := m.CPULoad()
+	if l == nil || *l <= busyLoad {
+		return true
+	}
+	now := time.Now()
+	if m.busyKey != machine || m.busySince.IsZero() || now.Sub(m.busyLast) > busyGap {
+		m.busySince, m.busyKey = now, machine
+		m.Log.Info("self-test waits for a quiet machine", "load_per_cpu", *l)
+	}
+	m.busyLast = now
+	return now.Sub(m.busySince) >= busyWaitMax
 }
 
 // testPacks are the packs whose self-test may run here: trainers, unless the machine's own policy allows
@@ -638,7 +706,8 @@ var errTooLittleFree = &engine.Event{T: "error", Code: "selftest_failed", Reason
 // cutAgainAfter is how long after a self-test cut short the next is tried (a var for tests).
 var cutAgainAfter = 15 * time.Minute
 
-// cutsForVerdict self-tests cut short in a row, on the same machine and bases, about an hour apart, and
+// cutsForVerdict self-tests cut short in a row, on the same machine and bases, about an hour apart (a test nobody asked for also waits up to
+// busyWaitMax for a quiet machine before each try, so its verdict can take most of a day), and
 // low memory is the machine's: saved as failed until something changes or a recheck comes.
 const cutsForVerdict = 4
 

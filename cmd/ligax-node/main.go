@@ -353,6 +353,7 @@ func run() error {
 		Paused:    store.Paused,
 		KeepAwake: host.KeepAwake,
 		OnMains:   host.OnMains,
+		CPULoad:   host.Load,
 		Version:   version,
 		Hardware: func(ctx context.Context) (string, bool) {
 			gpus, ok := host.ReadGPUs(ctx)
