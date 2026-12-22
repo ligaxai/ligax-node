@@ -54,7 +54,7 @@ func TestHealthIsOneGetAndOnlyA2xxIsRunning(t *testing.T) {
 
 func TestAppendedModelsSayNameAndStateNeverTheAddress(t *testing.T) {
 	ours := json.RawMessage(`[{"name":"Qwen/Qwen3-1.7B","kind":"lora_server","started_by_ligax":true}]`)
-	list := []policy.Other{{Name: "muse-glimmer", URL: "http://127.0.0.1:8001/health"}}
+	list := []policy.Other{{Name: "my-llm", URL: "http://127.0.0.1:8001/health"}}
 	out := Append(ours, list, []string{"running"})
 	if strings.Contains(string(out), "127.0.0.1") || strings.Contains(string(out), "8001") {
 		t.Fatalf("the address was sent: %s", out)
@@ -63,7 +63,7 @@ func TestAppendedModelsSayNameAndStateNeverTheAddress(t *testing.T) {
 	if err := json.Unmarshal(out, &all); err != nil || len(all) != 2 {
 		t.Fatalf("models = %s, %v", out, err)
 	}
-	if all[0]["name"] != "Qwen/Qwen3-1.7B" || all[1]["name"] != "muse-glimmer" ||
+	if all[0]["name"] != "Qwen/Qwen3-1.7B" || all[1]["name"] != "my-llm" ||
 		all[1]["started_by_ligax"] != false || all[1]["state"] != "running" || all[1]["kind"] != "other" {
 		t.Fatalf("models = %s", out)
 	}

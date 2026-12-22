@@ -57,14 +57,14 @@ func TestLoadFile(t *testing.T) {
 
 func TestOtherModelsAreListedNeverLimits(t *testing.T) {
 	lim, others, err := ParseAll([]byte(
-		"no_chat: true\nother_models: muse-glimmer=http://127.0.0.1:8001/health, qwen3-vl=http://[::1]:8005/v1/models\n"))
+		"no_chat: true\nother_models: my-llm=http://127.0.0.1:8001/health, vision=http://[::1]:8002/v1/models\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if lim == nil || !lim.NoChat || len(others) != 2 {
 		t.Fatalf("limits = %+v, others = %+v", lim, others)
 	}
-	if others[0] != (Other{"muse-glimmer", "http://127.0.0.1:8001/health"}) || others[1].URL != "http://[::1]:8005/v1/models" {
+	if others[0] != (Other{"my-llm", "http://127.0.0.1:8001/health"}) || others[1].URL != "http://[::1]:8002/v1/models" {
 		t.Fatalf("others = %+v", others)
 	}
 	// Only a list: no limits, and the limits Parse gives are unchanged by it.
@@ -98,4 +98,17 @@ func many(n int) string {
 		parts = append(parts, "m"+string(rune('a'+i))+"=http://127.0.0.1:1/")
 	}
 	return strings.Join(parts, ", ")
+}
+
+func TestAWrongEntryIsNamedByPlaceNeverEchoed(t *testing.T) {
+	// A URL written without "name=" splits at the query's "=": its host and path must not reach LigaX.
+	_, _, err := ParseAll([]byte("other_models: http://10.1.2.3:8000/v1/models?api_key=sk-abc\n"))
+	if err == nil || !strings.Contains(err.Error(), "entry 1") {
+		t.Fatalf("err = %v", err)
+	}
+	for _, leaked := range []string{"10.1.2.3", "api_key", "sk-abc", "v1/models"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("the error echoes %q: %v", leaked, err)
+		}
+	}
 }

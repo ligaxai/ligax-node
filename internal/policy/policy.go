@@ -9,7 +9,7 @@
 //	no_chat: false
 //	memory_cap_gb: 8
 //	# other programs' model servers LigaX may show (never control), each by a local address
-//	other_models: muse-glimmer=http://127.0.0.1:8001/health, qwen3-vl=http://127.0.0.1:8005/v1/models
+//	other_models: my-llm=http://127.0.0.1:8001/health, vision=http://127.0.0.1:8002/v1/models
 package policy
 
 import (
@@ -191,14 +191,15 @@ func ParseAll(text []byte) (*protocol.Limits, []Other, error) {
 func parseOthers(value string) ([]Other, error) {
 	var out []Other
 	seen := map[string]bool{}
-	for _, item := range strings.Split(value, ",") {
+	for i, item := range strings.Split(value, ",") {
+		n := i + 1 // said by position: an entry that does not parse is never echoed, and its text can hold a secret
 		name, raw, ok := strings.Cut(strings.TrimSpace(item), "=")
 		name, raw = strings.TrimSpace(name), strings.TrimSpace(raw)
 		if !ok || name == "" || raw == "" {
-			return nil, errors.New("write each as name=http://127.0.0.1:port/path, separated by commas")
+			return nil, fmt.Errorf("entry %d: write each as name=http://127.0.0.1:port/path, separated by commas", n)
 		}
 		if !otherName.MatchString(name) {
-			return nil, fmt.Errorf("%q: a name is letters, digits, dot, dash or underscore, up to 64", name)
+			return nil, fmt.Errorf("entry %d: a name is letters, digits, dot, dash or underscore, up to 64", n)
 		}
 		if seen[name] {
 			return nil, fmt.Errorf("%s is listed twice", name)
