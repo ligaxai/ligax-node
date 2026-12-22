@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ligaxai/ligax-node/internal/host"
+	"github.com/ligaxai/ligax-node/internal/others"
 	"github.com/ligaxai/ligax-node/internal/policy"
 	"github.com/ligaxai/ligax-node/internal/relay"
 	"github.com/ligaxai/ligax-node/internal/runs"
@@ -178,7 +179,7 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 	r := a.Read(ctx)
 	a.window.Add(time.Now(), &r)
-	limits, err := policy.Load(a.PolicyPath)
+	limits, listed, err := policy.LoadAll(a.PolicyPath)
 	if err != nil {
 		// Broken: allow nothing, and say why on the screen (R1.7). Never "no limits".
 		a.Log.Error("policy file", "error", err.Error())
@@ -201,6 +202,8 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		a.Runs.ServePolicy() // the policy file now says no chat, or allows it again
 		bases, selfTest, models = a.Runs.Bases(), a.Runs.SelfTestReport(), a.Runs.Models()
 	}
+	// Other programs' model servers the administrator lists: shown with their health, never controlled.
+	models = others.Append(models, listed, others.Check(ctx, listed))
 	var serial *int64
 	problem := ""
 	if a.Release != nil {
