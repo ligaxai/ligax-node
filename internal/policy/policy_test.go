@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ligaxai/ligax-node/protocol"
 )
 
 func TestPolicyOnlyRestricts(t *testing.T) {
@@ -140,5 +142,27 @@ func TestBoxTrainLock(t *testing.T) {
 	// No file: an empty File, so a caller reads "" (off).
 	if f, err := LoadFile(filepath.Join(t.TempDir(), "none.yaml")); err != nil || f == nil || f.BoxTrainLock != "" {
 		t.Fatalf("no file = %+v, %v", f, err)
+	}
+}
+
+func TestALockThatCannotBeUsedMeansNoTraining(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("LIGAX_NODE_STATE", filepath.Join(dir, "state"))
+	t.Setenv("HOME", filepath.Join(dir, "home"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "xdg"))
+	ok := &File{BoxTrainLock: filepath.Join(dir, "train.lock")}
+	if lim, problem := ok.Effective(); lim != nil || problem != "" {
+		t.Fatalf("usable lock: %+v, %q", lim, problem)
+	}
+	bad := &File{BoxTrainLock: filepath.Join(dir, "missing", "train.lock"), Limits: &protocol.Limits{MemoryCap: 1 << 30}}
+	lim, problem := bad.Effective()
+	if lim == nil || !lim.NoTraining || lim.NoChat || lim.MemoryCap != 1<<30 || problem == "" {
+		t.Fatalf("unusable lock: %+v, %q (training refused, chat and the cap as written)", lim, problem)
+	}
+	if strings.Contains(problem, dir) {
+		t.Fatalf("the problem names the path: %q", problem)
+	}
+	if bad.Limits.NoTraining {
+		t.Fatal("the file's own limits were changed")
 	}
 }
