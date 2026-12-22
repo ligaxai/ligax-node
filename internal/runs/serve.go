@@ -129,6 +129,10 @@ type serving struct {
 	pending  map[protocol.Base]int // loads taken and not yet in the set, by base
 	deleting map[string]bool       // adapter.delete orders being carried out
 	closed   bool                  // StopServing ran: the program is stopping or the machine left
+	// heldFor is why no server runs though one is set: "no_chat" (this machine's policy) or "barred" (the
+	// release list allows this program no work); "" when nothing holds it. Set by apply and ServePolicy, which
+	// read the policy and the list outside s.mu; Models reports it, so "starting" is never said of a hold.
+	heldFor string
 }
 
 func (m *Manager) modelsDir() string { return filepath.Join(m.Dir, "models") }
@@ -585,9 +589,11 @@ func (m *Manager) apply() bool {
 	set := s.set
 	run := set != nil && !set.Stopped && len(set.Adapters) > 0 && !s.closed
 	withheld := barred
+	noChat := false
 	if l := m.limits(); l != nil && l.NoChat {
-		withheld = true
+		withheld, noChat = true, true
 	}
+	s.heldFor = heldReason(noChat, barred)
 	if withheld {
 		// Started again by ServePolicy once the policy and the list allow it; a crash count left from
 		// before would keep it from ever doing so (it waits for crashes == 0, which only a start resets).
@@ -842,6 +848,7 @@ func (m *Manager) ServePolicy() {
 	}
 	barred := m.barred()
 	s.mu.Lock()
+	s.heldFor = heldReason(noChat, barred)
 	stop := (noChat || barred) && s.cur != nil
 	start := !noChat && !barred && s.cur == nil && s.ctx != nil && s.crashes == 0 &&
 		s.set != nil && !s.set.Stopped && len(s.set.Adapters) > 0
@@ -923,11 +930,15 @@ func (m *Manager) Models() json.RawMessage {
 	if s.set == nil {
 		return json.RawMessage("[]")
 	}
-	var state any // null: starting, or between starts
+	var state any // null: starting, or between starts (never a hold: that is "held")
 	var adapters []string
+	heldFor := ""
 	switch {
 	case s.set.Stopped:
 		state = "stopped"
+	case s.cur == nil && s.heldFor != "":
+		// Held, not starting: it starts again only once the policy or the list allows it (ServePolicy).
+		state, heldFor = "held", s.heldFor
 	case s.cur != nil:
 		select {
 		case <-s.cur.ready:
@@ -946,12 +957,28 @@ func (m *Manager) Models() json.RawMessage {
 		adapters = []string{}
 	}
 	sort.Strings(adapters)
-	b, _ := json.Marshal([]map[string]any{{
+	row := map[string]any{
 		"name": s.set.Base.RepoID, "kind": "lora_server", "base_repo": s.set.Base.RepoID,
 		"revision": s.set.Base.Revision, "state": state, "started_by_ligax": true, "adapters": adapters,
 		"requests_running": s.inflight,
-	}})
+	}
+	if heldFor != "" {
+		row["held_for"] = heldFor // only with "held": absent otherwise (wedge-machines-v1)
+	}
+	b, _ := json.Marshal([]map[string]any{row})
 	return b
+}
+
+// heldReason names what holds a set server back. The machine's own policy first: it is the owner's choice and
+// outlasts an update, so it is what a person must change.
+func heldReason(noChat, barred bool) string {
+	switch {
+	case noChat:
+		return "no_chat"
+	case barred:
+		return "barred"
+	}
+	return ""
 }
 
 // Refused is a chat refused before any part of its answer, with the relay's code (relay.Refused's twin, so
