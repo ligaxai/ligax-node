@@ -90,7 +90,8 @@ func main() {
 		if errors.Is(err, errSwitch) {
 			// The run has stopped as on SIGTERM: the installed program now starts the new build, or the
 			// one this build goes back to.
-			err = update.ExecLauncher(selfPath(), switchTo, os.Geteuid() == 0, os.Args, os.Environ())
+			dir, _ := state.Dir()
+			err = update.ExecLauncher(selfPath(), switchTo, dir, version, os.Geteuid() == 0, os.Args, os.Environ())
 		}
 	case "check":
 		err = checkCmd(args)

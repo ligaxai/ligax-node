@@ -286,8 +286,10 @@ not newer than the launcher (a newer program was installed by hand) is deleted, 
 `programs/`, the build's folder and the file are each root's, not a link, and writable by nobody else; anything
 else would let another user swap the build and be root at the next start. A Mac's program never runs as root
 (without `LIGAX_NODE_STATE` it launches nothing). A launched build execs the launcher its environment names only
-when it is the path `update-pending` recorded at the switch (and, as root, only when root alone can change it);
-otherwise it execs itself.
+when it is the path `update-pending` recorded at the switch (and, as root, only when root alone can change it).
+Otherwise, switching forward, it execs itself, which then starts the new build as the launcher would; going back,
+it exits with an error rather than run the failed build again, and the service manager (systemd, launchd) starts
+the installed program. A program a person ran by hand then simply stops, and the person starts it again.
 
 **Health check.** The new build is healthy once Wedge has answered one of its heartbeats (2xx) and the list it
 holds supports its version. It then reports the order `done`, deletes `update-pending`, and removes every other

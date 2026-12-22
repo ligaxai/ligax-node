@@ -188,20 +188,70 @@ func TestAsRootABuildInAFolderAnotherUserOwnsIsNotStarted(t *testing.T) {
 
 func TestALaunchedBuildExecsOnlyTheRecordedLauncher(t *testing.T) {
 	self := "/state/programs/1.4.0/ligax-node"
-	if got := launcherFor(self, installed, false, rootFacts(), launched()); got != installed {
-		t.Fatal(got)
+	for _, c := range []struct {
+		name     string
+		recorded string
+		root     bool
+		lstat    func(string) (Facts, error)
+		env      []string
+		want     string
+		refused  bool
+	}{
+		{"recorded", installed, false, rootFacts(), launched(), installed, false},
+		{"not recorded", "/somewhere/else", false, rootFacts(), launched(), self, true},
+		{"root, another user's", installed, true, rootFacts(installed), launched(), self, true},
+		{"root, root's", installed, true, rootFacts(), launched(), installed, false},
+		{"not launched", installed, false, rootFacts(), nil, self, false},
+	} {
+		if got, refused := launcherFor(self, c.recorded, c.root, c.lstat, c.env); got != c.want || refused != c.refused {
+			t.Errorf("%s: %s %t", c.name, got, refused)
+		}
 	}
-	if got := launcherFor(self, "/somewhere/else", false, rootFacts(), launched()); got != self {
-		t.Fatalf("an unrecorded launcher was taken: %s", got)
+}
+
+// A launched build whose launcher is refused execs itself only for a switch forward. Going back, it would run
+// the failed build again: it exits instead, and the service manager starts the installed program.
+func TestGoingBackWithARefusedLauncherExitsInsteadOfRunningItself(t *testing.T) {
+	self := "/state/programs/1.4.0/ligax-node"
+	dir := t.TempDir()
+	cases := map[string]func(){
+		"no program-current":      func() { os.Remove(filepath.Join(dir, CurrentFile)) },
+		"program-current is prev": func() { writeJSON(filepath.Join(dir, CurrentFile), Current{Version: "1.3.2"}) },
+		"program-current is this": func() { writeJSON(filepath.Join(dir, CurrentFile), Current{Version: "1.4.0"}) },
 	}
-	if got := launcherFor(self, installed, true, rootFacts(installed), launched()); got != self {
-		t.Fatalf("as root, a launcher another user owns was taken: %s", got)
+	for name, set := range cases {
+		set()
+		if _, err := execTarget(self, "/somewhere/else", dir, "1.4.0", false, rootFacts(), launched()); !errors.Is(err, ErrNoLauncher) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
-	if got := launcherFor(self, installed, true, rootFacts(), launched()); got != installed {
-		t.Fatal(got)
+	// Forward: program-current names a newer build, which this one, as launcher, starts.
+	writeJSON(filepath.Join(dir, CurrentFile), Current{Version: "1.5.0"})
+	if got, err := execTarget(self, "/somewhere/else", dir, "1.4.0", false, rootFacts(), launched()); err != nil || got != self {
+		t.Fatalf("forward: %s %v", got, err)
 	}
-	if got := launcherFor(self, installed, false, rootFacts(), nil); got != self {
-		t.Fatalf("not launched: %s", got)
+	// The recorded launcher is taken going back as forward.
+	os.Remove(filepath.Join(dir, CurrentFile))
+	if got, err := execTarget(self, installed, dir, "1.4.0", false, rootFacts(), launched()); err != nil || got != installed {
+		t.Fatalf("recorded: %s %v", got, err)
+	}
+}
+
+// The launcher's second look, going back again with no order, keeps the failure a moment ago: that is the
+// one worth showing.
+func TestTheLaunchersSecondPassKeepsTheFirstFailure(t *testing.T) {
+	dir := t.TempDir()
+	writeJSON(filepath.Join(dir, FailedFile), failed{To: "1.4.0", Code: CodeFailed, At: now.Add(-30 * time.Second), Detail: "first"})
+	rollBack(dir, nil, "1.3.2", "second", now)
+	var f failed
+	readJSON(filepath.Join(dir, FailedFile), &f)
+	if f.Detail != "first" {
+		t.Fatalf("overwritten: %+v", f)
+	}
+	rollBack(dir, nil, "1.3.2", "later", now.Add(2*time.Minute))
+	readJSON(filepath.Join(dir, FailedFile), &f)
+	if f.Detail != "later" {
+		t.Fatalf("an old failure was kept: %+v", f)
 	}
 }
 

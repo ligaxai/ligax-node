@@ -1,6 +1,7 @@
 package update
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -127,25 +128,54 @@ func (l *Launcher) say(format string, a ...any) {
 	}
 }
 
+// ErrNoLauncher: a launched build going back that cannot trust the launcher it was given. It exits with an
+// error instead, so the service manager starts the installed program; a program a person ran by hand stops,
+// and they start it again.
+var ErrNoLauncher = errors.New("going back needs the installed program, and the one this build was given is not the recorded one or not root's alone; exiting so it is started")
+
 // ExecLauncher replaces this process with the installed program, same arguments, to switch to a new build or
-// go back from one. LIGAX_NODE_LAUNCHED is taken out, so the launcher looks at program-current again. Returns
-// only on failure.
-func ExecLauncher(self, recorded string, root bool, args, env []string) error {
-	path := launcherFor(self, recorded, root, lstatFacts, env)
+// go back from one. LIGAX_NODE_LAUNCHED is taken out, so the launcher looks at program-current again. dir and
+// v (the state folder, this build's version) say whether this is a going back. Returns only on failure.
+func ExecLauncher(self, recorded, dir, v string, root bool, args, env []string) error {
+	path, err := execTarget(self, recorded, dir, v, root, lstatFacts, env)
+	if err != nil {
+		return err
+	}
 	argv := append([]string{path}, args[1:]...)
 	return syscall.Exec(path, argv, unsetenv(env, EnvLaunched))
 }
 
-// launcherFor is the program to exec. A launched build takes the launcher its environment names only when it
-// is the one recorded in update-pending at the switch, and, as root, only when root alone can change it and
-// its folder: the environment is otherwise nobody's word. Anything else execs this program itself.
-func launcherFor(self, recorded string, root bool, lstat func(string) (Facts, error), env []string) string {
+// execTarget is the program ExecLauncher execs. A launched build whose launcher is refused (launcherFor)
+// execs itself only for a switch forward, where it is the build that ran and starts the new one as the
+// launcher would. Going back (program-current gone, or naming an older build than this one), executing itself
+// would only run the build that failed again: it returns ErrNoLauncher.
+func execTarget(self, recorded, dir, v string, root bool, lstat func(string) (Facts, error), env []string) (string, error) {
+	path, refused := launcherFor(self, recorded, root, lstat, env)
+	if !refused {
+		return path, nil
+	}
+	var cur Current
+	if ok, err := readJSON(filepath.Join(dir, CurrentFile), &cur); ok && err == nil && version.MatchString(cur.Version) &&
+		release.Compare(cur.Version, v) > 0 {
+		return self, nil // forward: this build, as launcher, starts the newer one program-current names
+	}
+	return "", ErrNoLauncher
+}
+
+// launcherFor is the program to exec, and whether a launched build's launcher was refused. A launched build
+// takes the launcher its environment names only when it is the one recorded in update-pending at the switch,
+// and, as root, only when root alone can change it and its folder: the environment is otherwise nobody's
+// word. A program that was not launched is its own launcher.
+func launcherFor(self, recorded string, root bool, lstat func(string) (Facts, error), env []string) (string, bool) {
 	named := getenv(env, EnvLauncher)
-	if getenv(env, EnvLaunched) != "1" || named == "" || named != recorded {
-		return self
+	if getenv(env, EnvLaunched) != "1" {
+		return self, false
+	}
+	if named == "" || named != recorded {
+		return self, true
 	}
 	if root && rootSafe(lstat, filepath.Dir(named), named) != nil {
-		return self
+		return self, true
 	}
-	return named
+	return named, false
 }
