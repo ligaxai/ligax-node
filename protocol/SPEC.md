@@ -182,6 +182,8 @@ Wedge drops a machine still waiting after an hour.
 `readings`, `models`, `bases` and `self_test` have the shapes of the same fields in Wedge's machines contract
 (`wedge-machines-v1`). `paused` is true when someone paused LigaX's work on the machine itself; `limits` is what
 the machine's own policy file allows (`null`: no limits; `memory_cap_bytes` left out: no cap). Wedge sends no order the limits refuse.
+`no_training` is also true while the box training lock the policy file names cannot be used (README, "Two LigaX
+programs on one machine"); the readings' `fault` then says why, as for a policy file that cannot be read.
 `on_mains` says whether the machine runs on mains power, and is left out when the machine cannot tell (most
 desktops): a laptop trains only plugged in (R3.4a), so Wedge places no run on a machine with `on_mains: false`.
 `list_serial` is the serial of the release list the machine holds, and `release_problem` why it cannot use a
@@ -306,7 +308,8 @@ files against it (R5.5a) before it accepts the run. `409 attempt_superseded` mea
 delete its files. Reports that could not be sent are kept and sent in order when Wedge is back (R1.9).
 
 A `train.start` is taken by the run's first report (`preparing`, with the order's `order_id`), or refused with a
-code Wedge reads as "place it elsewhere": `busy` (a run is already here), `no_engine` (no pack for that engine on
+code Wedge reads as "place it elsewhere": `busy` (a run is already here, or another LigaX program on the
+machine is training or has its turn under the box training lock), `no_engine` (no pack for that engine on
 this machine), `no_training` (the machine's own policy), `paused`, `on_battery` (a backstop to `on_mains`: once the
 machine reports `on_mains` again, Wedge makes a new order), or the release list's `no_release_list`, `update_needed`
 and `release_list_stale` (a backstop to the heartbeat's `release_problem`, which already says them). A refusal is decided before the order is

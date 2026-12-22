@@ -215,8 +215,24 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 	r := a.Read(ctx)
 	a.window.Add(time.Now(), &r)
-	limits, listed, err := policy.LoadAll(a.PolicyPath)
-	if err != nil {
+	var limits *protocol.Limits
+	var listed []policy.Other
+	file, err := policy.LoadFile(a.PolicyPath)
+	if err == nil {
+		var problem string
+		limits, problem = file.Effective()
+		listed = file.Others
+		if problem != "" {
+			// The box training lock the administrator named cannot be used: no training (Effective), and the
+			// screen says why. Chat goes on: answering is not locked (D14).
+			a.Log.Error("box training lock", "problem", problem)
+			fault := "This machine's box training lock cannot be used: " + problem
+			if f := []rune(fault); len(f) > 200 {
+				fault = string(f[:200])
+			}
+			r.Fault = &fault
+		}
+	} else {
 		// Broken: allow nothing, and say why on the screen (R1.7). Never "no limits".
 		a.Log.Error("policy file", "error", err.Error())
 		why := "the file cannot be read"
