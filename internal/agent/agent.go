@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"sync/atomic"
 	"time"
 
 	"github.com/ligaxai/ligax-node/internal/host"
@@ -78,7 +79,14 @@ type Agent struct {
 	status  state.Status
 	printed string
 	refused bool // the last heartbeat's token was refused
+	// testHeld is Wedge's last may_test, inverted so the zero value allows: a program that has not
+	// heard an answer yet, or hears one from a Wedge that does not send it, tests as before (M7d).
+	testHeld atomic.Bool
 }
+
+// MayTest reports Wedge's last word on whether this machine may run its own self-test: false while
+// the workspace has not allowed its check, or has withdrawn it. runs.Manager.MayTest reads it.
+func (a *Agent) MayTest() bool { return !a.testHeld.Load() }
 
 // Run returns ErrRemoved, or ctx's error when the program is told to stop.
 func (a *Agent) Run(ctx context.Context) error {
@@ -158,6 +166,9 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 		return 0, err
 	}
 	a.refused = false
+	if answer.MayTest != nil {
+		a.testHeld.Store(!*answer.MayTest) // kept until an answer says otherwise
+	}
 	if answer.ReleaseSerial != nil && a.Hint != nil {
 		a.Hint(*answer.ReleaseSerial)
 	}
