@@ -64,9 +64,13 @@ func Run(ctx context.Context, e Env) []Problem {
 		add(Stop, fmt.Sprintf("The program cannot write its folder %s.", e.StateDir),
 			"Run it as the user who owns that folder, or set LIGAX_NODE_STATE to a folder that user can write.")
 	}
-	if _, err := policy.Load(e.PolicyPath); err != nil {
+	if f, err := policy.LoadFile(e.PolicyPath); err != nil {
 		add(Stop, "The policy file cannot be read: "+err.Error()+".",
 			"Fix that line, or remove the file to have no limits.")
+	} else if _, problem := f.Effective(); problem != "" {
+		// A note, not a stop: the machine can join and answer chats; it trains nothing until it is fixed.
+		add(Note, "The box training lock the policy file names cannot be used: "+problem+", so this machine trains nothing.",
+			"Make the file (or its folder) readable by every LigaX program's user, or remove box_train_lock.")
 	}
 	if e.GOOS == "linux" && !e.Exists("/run/systemd/system") {
 		add(Note, "systemd is not running, so the program cannot start itself with the machine.",

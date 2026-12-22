@@ -76,7 +76,34 @@ memory_cap_gb: 8       # the most memory LigaX's work may hold
 # Other programs' model servers LigaX may show with their health, never start or stop. Each is
 # asked one GET at its address on this machine (127.0.0.1 or ::1); only its name and state are sent.
 other_models: my-llm=http://127.0.0.1:8001/health, vision=http://127.0.0.1:8002/v1/models
+# One file every LigaX program on this machine locks while it trains (see below). An absolute path.
+box_train_lock: /var/lib/ligax-node-box/train.lock
 ```
+
+**Two LigaX programs on one machine** (a development one beside production, each installed on its own with
+its own state folder, `LIGAX_NODE_STATE`, as the same OS user or two) each keep to one run at a time, but
+neither sees the other's run: both would read the memory free before either trainer had taken any, and both
+would start. `box_train_lock` stops that. Every program on the machine names the same file (they read the same
+policy file), and a program trains only while it holds an exclusive lock on it: a run from its first download
+to its last report, and a self-test while it trains. Answering chats is not locked.
+
+- A training order that comes while the other program trains is refused `busy`, and LigaX places it elsewhere
+  or sends it again later. After a program's run ends it takes no new training for 45 seconds, so the other
+  side's waiting work gets its turn. A run the program goes on with after a restart takes the lock again (it
+  is not made to wait its turn), and waits, shown as preparing, if the other program took it in between.
+- The lock goes when the run ends, however it ends, and with the program's process if that is killed.
+- Only the policy file sets it: never LigaX, never an environment variable. It only guards anything when
+  every LigaX program on the machine names the same path.
+- **Permissions.** The lock is taken through the file opened read-only, so every program's user needs only to
+  read it. A program that has to create the file makes it readable by everyone (`0644`), whatever its umask,
+  so a second program running as another user can lock it too; anyone on the machine could then hold it and
+  keep LigaX from training, which is no more than anyone can do by filling the GPU's memory. To narrow it,
+  create the file yourself first, for example `sudo install -d -m 0755 /var/lib/ligax-node-box` and
+  `sudo install -m 0640 -g <group both users are in> /dev/null /var/lib/ligax-node-box/train.lock`: a file
+  that exists is never changed. The folder must exist; the program never creates it.
+- A path that is a link, is not a plain file, or that a program cannot open stops that program from training
+  (it never trains unguarded); `status`, `check` and LigaX say why. Chat goes on.
+- Linux, Mac and Windows (on Windows, a file under `C:\ProgramData`, whose permissions the folder gives).
 
 ## Develop
 
