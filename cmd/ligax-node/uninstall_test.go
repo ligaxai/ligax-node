@@ -9,6 +9,7 @@ import (
 	"github.com/ligaxai/ligax-node/internal/release"
 	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/state"
+	"github.com/ligaxai/ligax-node/internal/update"
 )
 
 // A machine that took a release list and then left still holds the list, its serial and its log. Uninstall
@@ -23,6 +24,25 @@ func TestUninstallRemovesTheReleaseListItHeld(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := removeOwnFiles(dir); err != nil {
+		t.Fatalf("uninstall refused its own files: %v", err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("the state folder is still there: %v", err)
+	}
+}
+
+// A machine that updated itself keeps builds and update files in its state folder: uninstall takes them too.
+func TestUninstallRemovesTheBuildsAnUpdateKept(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "ligax-node")
+	prog := update.ProgramPath(dir, "1.4.0")
+	if err := os.MkdirAll(filepath.Dir(prog), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(prog, []byte("x"), 0o755)
+	for _, name := range []string{state.LogFile, update.CurrentFile, update.PendingFile, update.ResultFile, update.FailedFile} {
+		os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o600)
 	}
 	if err := removeOwnFiles(dir); err != nil {
 		t.Fatalf("uninstall refused its own files: %v", err)

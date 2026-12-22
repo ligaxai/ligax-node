@@ -5,7 +5,8 @@
 // Orders are checked against the key pinned at join, the storage list and the order log (protocol
 // v2). This version carries out `recheck`, `remove`, `train.start` and `train.stop` (M4c, through
 // Runs); every other action is reported refused as "not in this version". After each heartbeat it hands the
-// relay client (M5b) the relays and relay token Wedge gave; serving a model for chat comes with M5c.
+// relay client (M5b) the relays and relay token Wedge gave; serving a model for chat comes with M5c. An
+// `update` goes to internal/update (M8), which replaces the program and reports the order once it is settled.
 package agent
 
 import (
@@ -26,6 +27,7 @@ import (
 	"github.com/ligaxai/ligax-node/internal/relay"
 	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/state"
+	"github.com/ligaxai/ligax-node/internal/update"
 	"github.com/ligaxai/ligax-node/internal/wedge"
 	"github.com/ligaxai/ligax-node/protocol"
 )
@@ -74,6 +76,12 @@ type Agent struct {
 	// Relay keeps the sockets chats come down (M5b). Each heartbeat hands it the relays and relay
 	// token Wedge gave, and whether chat is allowed. Nil: no sockets.
 	Relay interface{ Update(relay.State) }
+	// Update carries out `update` orders and is a new build's health check (internal/update). Nil: they are
+	// refused as not in this version.
+	Update Updater
+	// Packs are the packs the release list gives this machine, for the heartbeat's `packs` (R1.4). Nil: a
+	// build that uses no list, and it is left out.
+	Packs func() []protocol.PackChoice
 
 	window  host.Window
 	status  state.Status
@@ -84,6 +92,17 @@ type Agent struct {
 	// owes must wait for the workspace's word, which lives only at Wedge. An answer without the field
 	// (a Wedge from before M7d) allows, so the test waits one heartbeat at most.
 	mayTest atomic.Int32
+}
+
+// Updater is what the agent needs of update.Updater.
+type Updater interface {
+	Refusal(u protocol.Update) string
+	Start(orderID string, until time.Time, u protocol.Update)
+	Outcome(orderID string, u protocol.Update) (state, code string)
+	Healthy() string
+	Results() []update.Result
+	Reported(orderID string)
+	State() *protocol.UpdateState
 }
 
 // MayTest reports Wedge's last word on whether this machine may run its own self-test: false until
@@ -184,6 +203,7 @@ func (a *Agent) step(ctx context.Context, orderKey ed25519.PublicKey) (time.Dura
 		a.Relay.Update(relay.State{Relays: relays, Token: rt,
 			NoChat: hb.Limits != nil && hb.Limits.NoChat, Paused: hb.Paused})
 	}
+	a.updates(ctx, token)
 	if err := a.orders(ctx, token, orderKey, answer.Orders); err != nil {
 		return 0, err
 	}
@@ -227,6 +247,14 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 	if a.Release != nil {
 		serial, problem = a.Release.Serial(), a.Release.Problem()
 	}
+	var upd *protocol.UpdateState
+	if a.Update != nil {
+		upd = a.Update.State()
+	}
+	var packs []protocol.PackChoice
+	if a.Packs != nil {
+		packs = a.Packs()
+	}
 	return protocol.Heartbeat{
 		Readings:       readings,
 		Models:         models,
@@ -239,6 +267,8 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		OnMains:        a.onMains(),
 		ListSerial:     serial,
 		ReleaseProblem: problem,
+		Update:         upd,
+		Packs:          packs,
 	}
 }
 
@@ -354,6 +384,20 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			continue
 		}
 		if _, done := log.Seen[o.ID]; done {
+			if o.Action == "update" && a.Update != nil {
+				// Done only once this program is that version: an update that failed, or was cut short
+				// before it could say so, is refused, never reported done.
+				switch st, code := a.Update.Outcome(o.ID, *o.Args.(*protocol.Update)); st {
+				case "":
+					// Still under way, or being checked: its report comes when it is settled.
+				case protocol.ReportDone:
+					a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportDone})
+				default:
+					delete(log.Seen, o.ID)
+					a.refuse(ctx, token, &log, o, code)
+				}
+				continue
+			}
 			if o.Action == "adapter.delete" && a.Runs != nil {
 				// Its report is `deleted`, sent once the files are gone; a crash part way left them. Deleting
 				// again is safe, and reports `deleted` again.
@@ -373,6 +417,15 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		}
 		switch o.Action {
 		case "recheck", "remove":
+		case "update":
+			if a.Update != nil {
+				break
+			}
+			a.Log.Info("order refused: not carried out by this version", "order_id", o.ID, "action", o.Action)
+			a.report(ctx, token, protocol.Report{
+				OrderID: o.ID, State: protocol.ReportRefused, Code: protocol.CodeNotInThisVersion,
+			})
+			continue
 		case "train.start", "train.stop", "prepare", "adapter.load", "adapter.unload", "adapter.delete",
 			"model.start", "model.stop", "model.restart":
 			if a.Runs != nil {
@@ -394,6 +447,14 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			code = a.Runs.Refusal(*o.Args.(*protocol.TrainStart))
 		case "adapter.load":
 			code = a.Runs.LoadRefusal(*o.Args.(*protocol.AdapterLoad))
+		case "update":
+			code = a.Update.Refusal(*o.Args.(*protocol.Update))
+			if code == update.CodeBusy {
+				// Not logged: Wedge may send this order again once the machine is idle, or a new one.
+				a.Log.Info("order refused for now", "order_id", o.ID, "action", o.Action, "code", code)
+				a.report(ctx, token, protocol.Report{OrderID: o.ID, State: protocol.ReportRefused, Code: code})
+				continue
+			}
 		}
 		if code != "" {
 			a.refuse(ctx, token, &log, o, code)
@@ -425,6 +486,11 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 				a.refuse(ctx, token, &log, o, code)
 				continue
 			}
+		case "update":
+			// Reported once settled: `done` by the new build after its health check, or `refused
+			// update_failed` by whichever build runs after a failure (updates).
+			a.Update.Start(o.ID, o.ExpiresAt, *o.Args.(*protocol.Update))
+			continue
 		case "recheck":
 			if a.Runs != nil {
 				a.Runs.Recheck(ctx)
@@ -452,6 +518,49 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		// recheck: the next heartbeat carries fresh readings, and the self-test runs again.
 	}
 	return nil
+}
+
+// updates settles self-updates after a heartbeat Wedge answered: a new build that passes its health check
+// reports its order done; an update that failed, here or before a going back, is logged as refused and
+// reported so, and its result deleted once Wedge took the report.
+func (a *Agent) updates(ctx context.Context, token string) {
+	if a.Update == nil {
+		return
+	}
+	if id := a.Update.Healthy(); id != "" {
+		a.report(ctx, token, protocol.Report{OrderID: id, State: protocol.ReportDone})
+	}
+	results := a.Update.Results()
+	if len(results) == 0 {
+		return
+	}
+	log, err := a.Store.Orders()
+	if err != nil {
+		a.Log.Error("update result not reported: the order log cannot be read", "error", err.Error())
+		return
+	}
+	for _, r := range results {
+		delete(log.Seen, r.OrderID)
+		until := r.Until
+		if until.IsZero() {
+			until = time.Now().Add(time.Hour)
+		}
+		log.Refused[r.OrderID] = state.Refusal{Code: r.Code, Until: until}
+	}
+	// Logged before it is reported, so an order sent again is refused again whatever becomes of the report.
+	if err := a.Store.SaveOrders(log); err != nil {
+		a.Log.Error("update result not reported: the order log cannot be written", "error", err.Error())
+		return
+	}
+	for _, r := range results {
+		a.Log.Info("update failed", "order_id", r.OrderID, "to", r.To, "code", r.Code, "detail", r.Detail)
+		rep := protocol.Report{OrderID: r.OrderID, State: protocol.ReportRefused, Code: r.Code}
+		if err := a.Client.Report(ctx, token, rep); err != nil {
+			a.Log.Warn("report not sent", "order_id", r.OrderID, "error", err.Error())
+			continue // the result stays, and is reported after the next heartbeat
+		}
+		a.Update.Reported(r.OrderID)
+	}
 }
 
 // refuse logs an order (a train.start or a prepare) as refused with its code, then reports it so.

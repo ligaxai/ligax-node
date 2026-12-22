@@ -22,6 +22,7 @@ import (
 	"github.com/ligaxai/ligax-node/internal/relay"
 	"github.com/ligaxai/ligax-node/internal/runs"
 	"github.com/ligaxai/ligax-node/internal/state"
+	"github.com/ligaxai/ligax-node/internal/update"
 	"github.com/ligaxai/ligax-node/internal/wedge"
 	"github.com/ligaxai/ligax-node/protocol"
 )
@@ -668,5 +669,172 @@ func TestAWrongRevealDeletesTheKeyAndStops(t *testing.T) {
 	}
 	if _, err := r.agent.Store.Machine(); err == nil {
 		t.Fatal("machine (and its nonce) kept")
+	}
+}
+
+// fakeUpdater stands in for update.Updater: each call is recorded, each answer set by the test.
+type fakeUpdater struct {
+	refusals []string // answered in turn; "" once used up
+	started  []string
+	outcome  [2]string
+	healthy  string
+	results  []update.Result
+	reported []string
+	state    *protocol.UpdateState
+	asked    int
+}
+
+func (f *fakeUpdater) Refusal(protocol.Update) string {
+	f.asked++
+	if len(f.refusals) == 0 {
+		return ""
+	}
+	code := f.refusals[0]
+	f.refusals = f.refusals[1:]
+	return code
+}
+func (f *fakeUpdater) Start(id string, _ time.Time, _ protocol.Update) {
+	f.started = append(f.started, id)
+}
+func (f *fakeUpdater) Outcome(string, protocol.Update) (string, string) {
+	return f.outcome[0], f.outcome[1]
+}
+func (f *fakeUpdater) Healthy() string {
+	id := f.healthy
+	f.healthy = ""
+	return id
+}
+func (f *fakeUpdater) Results() []update.Result     { return f.results }
+func (f *fakeUpdater) Reported(id string)           { f.reported = append(f.reported, id); f.results = nil }
+func (f *fakeUpdater) State() *protocol.UpdateState { return f.state }
+
+func (r *rig) updateOrder(id string, seq int64) protocol.Signed {
+	return r.order(id, seq, "update", `{"version":"1.4.0","link":"https://storage.googleapis.com/ligax-releases/`+
+		`ligax-node-1.4.0-linux-amd64.tar.gz","sha256":"`+strings.Repeat("a", 64)+`"}`)
+}
+
+func newUpdateRig(t *testing.T) (*rig, *fakeUpdater) {
+	r := newRig(t)
+	r.wedge.set("approved")
+	r.agent.Machine.Storage = protocol.Storage{{Host: "storage.googleapis.com", Name: "ligax-releases"}}
+	f := &fakeUpdater{}
+	r.agent.Update = f
+	return r, f
+}
+
+// busy is not logged: the same order sent again once the machine is idle is carried out.
+func TestAnUpdateRefusedBusyIsNotLoggedAndIsTakenWhenSentAgain(t *testing.T) {
+	r, f := newUpdateRig(t)
+	f.refusals = []string{"busy"}
+	r.wedge.orders = []protocol.Signed{r.updateOrder("o-1", 1)}
+	r.run(1)
+	r.wedge.orders = []protocol.Signed{r.updateOrder("o-1", 1)}
+	r.run(1)
+	if got := r.reports(); len(got) != 1 || got[0] != "o-1:refused:busy" {
+		t.Fatalf("reports = %v", got)
+	}
+	if len(f.started) != 1 || f.started[0] != "o-1" {
+		t.Fatalf("started %v", f.started)
+	}
+	// Carried out: not reported done until it is settled; sent again meanwhile, nothing is said.
+	f.outcome = [2]string{"", ""}
+	r.wedge.orders = []protocol.Signed{r.updateOrder("o-1", 1)}
+	r.run(1)
+	if got := r.reports(); len(got) != 1 || len(f.started) != 1 {
+		t.Fatalf("reports = %v started %v", got, f.started)
+	}
+}
+
+// A permanent refusal (here Windows') is logged: sent again, it is refused again without asking.
+func TestAnUpdateRefusedForGoodIsRefusedAgainFromTheLog(t *testing.T) {
+	r, f := newUpdateRig(t)
+	f.refusals = []string{"not_in_this_version"}
+	r.wedge.orders = []protocol.Signed{r.updateOrder("o-1", 1)}
+	r.run(1)
+	r.wedge.orders = []protocol.Signed{r.updateOrder("o-1", 1)}
+	r.run(1)
+	want := "o-1:refused:not_in_this_version"
+	if got := r.reports(); len(got) != 2 || got[0] != want || got[1] != want || f.asked != 1 || len(f.started) != 0 {
+		t.Fatalf("reports = %v asked %d", got, f.asked)
+	}
+}
+
+// The new build reports the order done once healthy; a build that is not that version reports it refused.
+func TestASettledUpdateIsReportedDoneOrFailed(t *testing.T) {
+	r, f := newUpdateRig(t)
+	f.healthy = "o-1"
+	r.run(1)
+	f.outcome = [2]string{protocol.ReportRefused, "update_failed"}
+	log, _ := r.agent.Store.Orders()
+	log.Seen["o-2"] = time.Now().Add(time.Hour)
+	log.LastSeq = 2
+	r.agent.Store.SaveOrders(log)
+	r.wedge.orders = []protocol.Signed{r.updateOrder("o-2", 2)}
+	r.run(1)
+	r.wedge.orders = []protocol.Signed{r.updateOrder("o-2", 2)}
+	r.run(1)
+	want := []string{"o-1:done:", "o-2:refused:update_failed", "o-2:refused:update_failed"}
+	if got := r.reports(); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("reports = %v", got)
+	}
+}
+
+// After a going back, the build that runs reports the failed update refused, logs it so, and deletes the
+// result once Wedge took the report: a real updater over the program's state folder.
+func TestTheOldBuildReportsTheUpdateThatFailed(t *testing.T) {
+	r, _ := newUpdateRig(t)
+	u := &update.Updater{Dir: r.agent.Store.Dir, Version: "1.3.2", Target: "linux-amd64", GOOS: "linux"}
+	r.agent.Update = u
+	res := update.Result{OrderID: "o-1", To: "1.4.0", Code: "update_failed", Detail: "no health check passed",
+		At: time.Now().UTC(), Until: time.Now().Add(time.Hour)}
+	b, _ := json.Marshal(res)
+	os.WriteFile(filepath.Join(r.agent.Store.Dir, update.ResultFile), b, 0o600)
+	u.Open(context.Background())
+	r.run(1)
+	if got := r.reports(); len(got) != 1 || got[0] != "o-1:refused:update_failed" {
+		t.Fatalf("reports = %v", got)
+	}
+	if len(u.Results()) != 0 {
+		t.Fatal("the result was kept after its report")
+	}
+	if s := u.State(); s != nil {
+		t.Fatalf("state %+v", s) // the failed state is written by the going back, not by the report
+	}
+	// The order sent again is refused again from the log, never done.
+	r.wedge.orders = []protocol.Signed{r.updateOrder("o-1", 1)}
+	r.run(1)
+	if got := r.reports(); len(got) != 2 || got[1] != "o-1:refused:update_failed" {
+		t.Fatalf("reports = %v", got)
+	}
+}
+
+func TestTheHeartbeatCarriesTheUpdateAndThePacks(t *testing.T) {
+	r, f := newUpdateRig(t)
+	f.state = &protocol.UpdateState{To: "1.4.0", State: protocol.UpdateDownloading, Since: "2027-01-20T12:00:00Z"}
+	r.agent.Packs = func() []protocol.PackChoice {
+		return []protocol.PackChoice{{Engine: "train-torch", Version: "0.5.1", Target: "linux-amd64-cuda13"}}
+	}
+	r.run(1)
+	r.agent.Update, r.agent.Packs = nil, nil
+	r.run(1)
+	r.wedge.mu.Lock()
+	defer r.wedge.mu.Unlock()
+	first, second := r.wedge.beats[0], r.wedge.beats[1]
+	if first.Update == nil || first.Update.State != "downloading" || len(first.Packs) != 1 || first.Packs[0].Engine != "train-torch" {
+		t.Fatalf("first %+v %+v", first.Update, first.Packs)
+	}
+	if second.Update != nil || second.Packs != nil {
+		t.Fatal("sent with nothing to say")
+	}
+}
+
+// A build with no updater refuses the order as not in this version, as before.
+func TestWithoutAnUpdaterAnUpdateIsNotInThisVersion(t *testing.T) {
+	r, _ := newUpdateRig(t)
+	r.agent.Update = nil
+	r.wedge.orders = []protocol.Signed{r.updateOrder("o-1", 1)}
+	r.run(1)
+	if got := r.reports(); len(got) != 1 || got[0] != "o-1:refused:not_in_this_version" {
+		t.Fatalf("reports = %v", got)
 	}
 }
