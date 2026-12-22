@@ -6,10 +6,12 @@
 # Wedge can do neither (docs/release-list.md). This script holds no key: the KMS signs, and only the signature
 # comes back.
 #
-#   LIGAX_RELEASE_KMS_KEY  the key version, projects/…/cryptoKeyVersions/N (EC_SIGN_ED25519)
-#   LIGAX_RELEASE_KEYS     the public halves machines carry, base64url, comma-separated (the KMS key's among them)
+#   LIGAX_RELEASE_KMS_KEY  the key version, projects/…/cryptoKeyVersions/N (EC_SIGN_ED25519); during a key
+#                          rotation two, comma-separated, and the list is signed by both (docs/release-list.md)
+#   LIGAX_RELEASE_KEYS     the public halves machines carry, base64url, comma-separated (each KMS key's among them)
 #   LIGAX_RELEASE_BUCKET   gs://… the release bucket
-#   LIGAX_STORAGE          host/bucket,… order links may point into
+#   LIGAX_STORAGE          host/bucket,… order links may point into. The release bucket is added to it: an
+#                          `update` order's link points at a program archive there (from 0.1.6)
 #   LIGAX_LIST_DAYS        optional: days until the list expires (default 30, at most 45)
 #
 # DIR holds every program build the list offers (each supported version, at most three) and every native pack
@@ -18,8 +20,21 @@ set -euo pipefail
 dir=${1:?folder of archives}
 packs=${2:-}
 : "${LIGAX_RELEASE_KMS_KEY:?}" "${LIGAX_RELEASE_KEYS:?}" "${LIGAX_RELEASE_BUCKET:?}" "${LIGAX_STORAGE:?}"
-[[ $LIGAX_RELEASE_KMS_KEY =~ ^projects/[^/]+/locations/[^/]+/keyRings/[^/]+/cryptoKeys/[^/]+/cryptoKeyVersions/[0-9]+$ ]] ||
-  { echo "LIGAX_RELEASE_KMS_KEY is not a key version" >&2; exit 1; }
+IFS=, read -r -a kms_keys <<<"$LIGAX_RELEASE_KMS_KEY"
+[ "${#kms_keys[@]}" -ge 1 ] && [ "${#kms_keys[@]}" -le 2 ] ||
+  { echo "LIGAX_RELEASE_KMS_KEY names one key version, or two during a rotation" >&2; exit 1; }
+for k in "${kms_keys[@]}"; do
+  [[ $k =~ ^projects/[^/]+/locations/[^/]+/keyRings/[^/]+/cryptoKeys/[^/]+/cryptoKeyVersions/[0-9]+$ ]] ||
+    { echo "LIGAX_RELEASE_KMS_KEY: $k is not a key version" >&2; exit 1; }
+done
+[[ $LIGAX_RELEASE_BUCKET =~ ^gs://([a-z0-9][a-z0-9._-]{1,61}[a-z0-9])/?$ ]] ||
+  { echo "LIGAX_RELEASE_BUCKET is not gs://<bucket>" >&2; exit 1; }
+release_bucket=${BASH_REMATCH[1]}
+storage=$LIGAX_STORAGE
+case ",$storage," in
+  *",storage.googleapis.com/$release_bucket,"*) ;;
+  *) storage=${storage:+$storage,}storage.googleapis.com/$release_bucket ;;
+esac
 here=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
@@ -34,20 +49,24 @@ published_sha() {
 }
 tool=$work/ligax-release
 
-"$tool" list -dir "$dir" -serial "$(date +%s)" -storage "$LIGAX_STORAGE" ${packs:+-packs "$packs"} \
+"$tool" list -dir "$dir" -serial "$(date +%s)" -storage "$storage" ${packs:+-packs "$packs"} \
   -days "${LIGAX_LIST_DAYS:-30}" >"$work/release-list.json"
 "$tool" msg -list "$work/release-list.json" >"$work/msg.bin"
-IFS=/ read -r _ project _ location _ keyring _ key _ version <<<"$LIGAX_RELEASE_KMS_KEY"
-gcloud kms asymmetric-sign --project "$project" --location "$location" --keyring "$keyring" --key "$key" \
-  --version "$version" --input-file "$work/msg.bin" --signature-file "$work/sig.bin" --quiet
-# The signature is wrapped under whichever built-in key it checks out against; any other is refused.
-wrapped=
-for pub in ${LIGAX_RELEASE_KEYS//,/ }; do
-  if "$tool" sig -list "$work/release-list.json" -key "$pub" -raw "$work/sig.bin" >"$work/release-list.json.sig" 2>/dev/null; then
-    wrapped=yes; break
-  fi
+# One signature per KMS key version: two during a rotation, so a machine that carries only the old key keeps
+# taking lists, and one that carries only the new key takes them too.
+raws=
+n=0
+for k in "${kms_keys[@]}"; do
+  n=$((n + 1))
+  IFS=/ read -r _ project _ location _ keyring _ key _ version <<<"$k"
+  gcloud kms asymmetric-sign --project "$project" --location "$location" --keyring "$keyring" --key "$key" \
+    --version "$version" --input-file "$work/msg.bin" --signature-file "$work/sig$n.bin" --quiet
+  raws=${raws:+$raws,}$work/sig$n.bin
 done
-[ -n "$wrapped" ] || { echo "the KMS key is not one of LIGAX_RELEASE_KEYS" >&2; exit 1; }
+# Each signature is wrapped under the built-in key it checks out against; a signature by any other key, or
+# two by one key, is refused.
+"$tool" sig -list "$work/release-list.json" -key "$LIGAX_RELEASE_KEYS" -raw "$raws" >"$work/release-list.json.sig" ||
+  { echo "a KMS key is not one of LIGAX_RELEASE_KEYS, or both name one key" >&2; exit 1; }
 "$tool" verify -list "$work/release-list.json" -sig "$work/release-list.json.sig" -keys "$LIGAX_RELEASE_KEYS"
 
 # Archives first, never replaced: one name is one set of bytes (a machine keeps an archive under its name).

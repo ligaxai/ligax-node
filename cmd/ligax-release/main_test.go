@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,5 +119,62 @@ func TestMoreThanThreeVersionsIsRefused(t *testing.T) {
 	err := list([]string{"-dir", dir, "-serial", "1"}, &bytes.Buffer{}, time.Now())
 	if err == nil || !strings.Contains(err.Error(), "three at most") {
 		t.Fatalf("err %v", err)
+	}
+}
+
+// During a rotation every list is signed by both keys (docs/release-list.md, "Rotation"): a machine that
+// carries only the old key and one that carries only the new key both take it. One key gives the same file
+// as before, byte for byte.
+func TestAListSignedWithTwoKeysIsTakenByEitherKey(t *testing.T) {
+	dir := t.TempDir()
+	listPath := filepath.Join(dir, "release-list.json")
+	body := []byte(`{"format":1}`) // sig checks signatures, not the list's rules
+	os.WriteFile(listPath, body, 0o644)
+	var m bytes.Buffer
+	if err := msg([]string{"-list", listPath}, &m); err != nil {
+		t.Fatal(err)
+	}
+	oldPub, oldPriv, _ := ed25519.GenerateKey(rand.Reader)
+	newPub, newPriv, _ := ed25519.GenerateKey(rand.Reader)
+	rawOld, rawNew := filepath.Join(dir, "old.bin"), filepath.Join(dir, "new.bin")
+	os.WriteFile(rawOld, ed25519.Sign(oldPriv, m.Bytes()), 0o600)
+	os.WriteFile(rawNew, ed25519.Sign(newPriv, m.Bytes()), 0o600)
+	keys := protocol.B64.EncodeToString(oldPub) + "," + protocol.B64.EncodeToString(newPub)
+
+	var one bytes.Buffer
+	if err := sig([]string{"-list", listPath, "-key", keys, "-raw", rawOld}, &one); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(one.Bytes(), release.Sign(body, oldPriv)) {
+		t.Fatalf("one key: %s", one.Bytes())
+	}
+
+	var two bytes.Buffer
+	if err := sig([]string{"-list", listPath, "-key", keys, "-raw", rawNew + "," + rawOld}, &two); err != nil {
+		t.Fatal(err)
+	}
+	for _, carried := range [][]ed25519.PublicKey{{oldPub}, {newPub}, {oldPub, newPub}} {
+		if _, err := release.Load(body, two.Bytes(), carried); err != nil && !strings.Contains(err.Error(), "bad_list") &&
+			!strings.Contains(err.Error(), "unknown_format") {
+			t.Fatalf("a machine carrying %d key(s) refused the signatures: %v", len(carried), err)
+		}
+	}
+	var f struct {
+		Sigs []struct {
+			KeyID string `json:"key_id"`
+		} `json:"sigs"`
+	}
+	json.Unmarshal(two.Bytes(), &f)
+	if len(f.Sigs) != 2 || f.Sigs[0].KeyID != release.KeyID(newPub) || f.Sigs[1].KeyID != release.KeyID(oldPub) {
+		t.Fatalf("sigs %+v", f.Sigs)
+	}
+
+	// The same key twice is no rotation, and a signature by a key not given is never wrapped.
+	if err := sig([]string{"-list", listPath, "-key", keys, "-raw", rawOld + "," + rawOld}, &bytes.Buffer{}); err == nil {
+		t.Fatal("one key's signature was wrapped twice")
+	}
+	if err := sig([]string{"-list", listPath, "-key", protocol.B64.EncodeToString(oldPub), "-raw", rawOld + "," + rawNew},
+		&bytes.Buffer{}); err == nil {
+		t.Fatal("a signature by a key not given was wrapped")
 	}
 }
