@@ -108,3 +108,16 @@ func TestUninstallLeavesNothingTheProgramWrote(t *testing.T) {
 		t.Fatalf("uninstall left %v: %v", names, err)
 	}
 }
+
+// A machine LigaX already removed is not told LigaX shows it offline until someone removes it: no one can
+// (live pass, 2026-12-22). Any other state, or none, keeps that sentence.
+func TestLeftWordsForAMachineAlreadyRemoved(t *testing.T) {
+	if got := leftWords(&state.Status{State: "removed"}); !strings.Contains(got, "already removed") || strings.Contains(got, "until someone") {
+		t.Fatalf("removed: %q", got)
+	}
+	for _, st := range []*state.Status{nil, {State: "online"}, {State: "offline"}, {State: "waiting_approval"}} {
+		if got := leftWords(st); !strings.Contains(got, "until someone removes it there") {
+			t.Fatalf("%+v: %q", st, got)
+		}
+	}
+}
