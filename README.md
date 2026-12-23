@@ -54,7 +54,8 @@ on its own and comes back after a crash:
   `/usr/local/lib/ligax-node`; otherwise the user's own. A user service joined with 0.1.10 or older has
   `PrivateTmp=yes` in its unit, which stops chats reaching the model server (they fail as `model_error`;
   training works). An update does not rewrite the unit, so fix it once, while the machine is idle: delete that
-  line from `~/.config/systemd/user/ligax-node.service`, then run
+  line from the unit (`systemctl --user cat ligax-node` shows its path, by default
+  `~/.config/systemd/user/ligax-node.service`), then run
   `systemctl --user daemon-reload && systemctl --user restart ligax-node`.
 - **Windows:** a Windows service, so `join` needs PowerShell run as administrator. It runs as its own
   account (`NT SERVICE\ligax-node`), starts with Windows, runs a copy in `%ProgramFiles%\LigaX\ligax-node`
