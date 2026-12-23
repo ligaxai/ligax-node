@@ -1,6 +1,8 @@
 package runs
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -57,5 +59,19 @@ func TestMountsInside(t *testing.T) {
 		if got := mountsInside(c.sources, c.dir); got != c.want {
 			t.Errorf("mountsInside(%q, %q) = %v", c.sources, c.dir, got)
 		}
+	}
+}
+
+// A Mac's packs are found by pid files in the program's own folder: the old fixed name is this program's,
+// and a pack left under it by a killed older build is forgotten at start.
+func TestNativeRemovesItsLegacyName(t *testing.T) {
+	n := &Native{Dir: t.TempDir()}
+	p := pidPath(n.Dir, "ligax-selftest-train-mlx")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil { // not a process record: nothing is killed
+		t.Fatal(err)
+	}
+	(&Manager{Dir: filepath.Join(n.Dir, "state"), Launcher: n}).removeLegacy("ligax-selftest-train-mlx")
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("the old pid file is still there: %v", err)
 	}
 }

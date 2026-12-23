@@ -156,7 +156,7 @@ func (d Docker) Remove(name string) {
 func (d Docker) RemoveOwned(name, dir string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, d.bin(), "inspect", "-f",
+	out, err := exec.CommandContext(ctx, d.bin(), "inspect", "--type", "container", "-f",
 		"{{range .Mounts}}{{println .Source}}{{end}}", name).Output()
 	if err != nil {
 		return // no such container
