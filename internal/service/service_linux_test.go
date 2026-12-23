@@ -28,6 +28,11 @@ func TestInstallWritesTheUnitAndStartsIt(t *testing.T) {
 			t.Errorf("unit lacks %q:\n%s", want, unit)
 		}
 	}
+	// A user service gets no private /tmp: it would put the service in a user namespace that cannot connect
+	// to the model server's socket, so every chat failed (2026-12-23).
+	if strings.Contains(unit, "PrivateTmp") {
+		t.Errorf("a user service must not set PrivateTmp:\n%s", unit)
+	}
 	if strings.Join(calls, ";") != "systemctl --user daemon-reload;systemctl --user enable --now ligax-node.service" {
 		t.Fatalf("calls = %q", calls)
 	}
@@ -60,7 +65,7 @@ func TestASystemServiceRunsARootOwnedCopy(t *testing.T) {
 	b, _ := os.ReadFile(filepath.Join(s.UnitDir, "ligax-node.service"))
 	unit := string(b)
 	if !strings.Contains(unit, `ExecStart="`+copied+`" run`) || !strings.Contains(unit, "ProtectSystem=strict") ||
-		!strings.Contains(unit, `ReadWritePaths="/var/lib/ligax-node"`) {
+		!strings.Contains(unit, `ReadWritePaths="/var/lib/ligax-node"`) || !strings.Contains(unit, "PrivateTmp=yes") {
 		t.Fatal(unit)
 	}
 	if fi, err := os.Stat(copied); err != nil || fi.Mode().Perm() != 0o755 {
