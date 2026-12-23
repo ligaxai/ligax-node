@@ -90,9 +90,9 @@ func (s *Service) Unit() string {
 // hardening is for a system service: it runs as root, so it may write only its own folder.
 //
 // PrivateTmp is here too, never in a user service. A user's systemd can give a service its own /tmp only
-// inside an unprivileged user namespace, and from there connecting to the model server's socket is refused
-// ("connect: permission denied" on Ubuntu 24.04, whose AppArmor restricts unprivileged user namespaces): the
-// socket is the container's, made outside that namespace. Every chat to a model served by a user service
+// inside an unprivileged user namespace, and from there connecting to the model server's socket was refused
+// ("connect: permission denied", observed on Ubuntu 24.04): the socket is the container's, made outside that
+// namespace. Every chat to a model served by a user service
 // then failed as model_error while training worked (found on dev, 2026-12-23). Root's PrivateTmp is a plain
 // mount namespace and has no such effect.
 func (s *Service) hardening() string {
