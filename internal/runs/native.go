@@ -296,6 +296,10 @@ func (n *Native) Remove(name string) {
 	_ = os.Remove(p)
 }
 
+// RemoveOwned is Remove: a Native launcher's pid files are in this program's own folder, so a pack of the
+// name used before 0.1.11 (Manager.removeLegacy) is always this program's.
+func (n *Native) RemoveOwned(name, _ string) { n.Remove(name) }
+
 func pidPath(dir, name string) string { return filepath.Join(dir, "run-"+name+".pid") }
 
 // hashFile checks a file's sha256, reading it as a stream.

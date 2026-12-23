@@ -691,6 +691,24 @@ func (m *Manager) forgetRun(job string, attempt int) {
 	}
 }
 
+// ownName is a container name only this program uses: the kind, then a short hash of its state folder.
+// Two LigaX programs on one machine (a development one beside production, D14) share the Docker daemon,
+// and with one fixed name each program's start removed the other's container: its live model server, or
+// a self-test under way.
+func (m *Manager) ownName(kind string) string {
+	h := sha256.Sum256([]byte(filepath.Clean(m.Dir)))
+	return kind + "-" + hex.EncodeToString(h[:4])
+}
+
+// removeLegacy takes away a container left under the fixed name used before 0.1.11, but only one of this
+// program's own: after an update the old build's model server may still run under it, holding the GPU's
+// memory. Another program's container under that name is never touched.
+func (m *Manager) removeLegacy(name string) {
+	if l, ok := m.Launcher.(interface{ RemoveOwned(name, dir string) }); ok {
+		l.RemoveOwned(name, m.Dir)
+	}
+}
+
 // guardFor watches memory while the trainer runs (R1.11). Nil where memory cannot be read.
 func (m *Manager) guardFor(a *active) *guard.Guard {
 	if m.Memory == nil {

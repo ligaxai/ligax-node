@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -147,6 +148,38 @@ func (d Docker) Remove(name string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	_ = exec.CommandContext(ctx, d.bin(), "rm", "-f", name).Run()
+}
+
+// RemoveOwned takes away the container called name only if it mounts something inside dir: a container
+// another LigaX program on this machine started (it mounts its own state folder) is left alone. Used for
+// the names every program shared before 0.1.11 (Manager.removeLegacy).
+func (d Docker) RemoveOwned(name, dir string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, d.bin(), "inspect", "--type", "container", "-f",
+		"{{range .Mounts}}{{println .Source}}{{end}}", name).Output()
+	if err != nil {
+		return // no such container
+	}
+	if !mountsInside(string(out), dir) {
+		return
+	}
+	_ = exec.CommandContext(ctx, d.bin(), "rm", "-f", name).Run()
+}
+
+// mountsInside says whether any line of sources (one mount source a line) is dir or inside it.
+func mountsInside(sources, dir string) bool {
+	dir = filepath.Clean(dir)
+	for _, src := range strings.Split(sources, "\n") {
+		src = strings.TrimSpace(src)
+		if src == "" {
+			continue
+		}
+		if src = filepath.Clean(src); src == dir || strings.HasPrefix(src, dir+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Pull fetches a pack image by digest ahead of a run. The run itself never pulls (--pull never), so the

@@ -308,6 +308,14 @@ while the update is pending. `update-result` is written (`{order_id, to, code: "
   failed update, not a removed machine, so it goes back rather than stop as removed. Only a removal Wedge
   confirms ends a machine for good.
 
+From 0.1.11 a program's model server and self-test containers carry a short hash of its state folder in their
+names (two programs on one machine share Docker). A build from 0.1.11 on removes, at start, a container of its own
+left under the older fixed name `ligax-serve`; an older build gone back to cannot do the reverse. So after a machine
+goes back from 0.1.11 or later to an older build **because the new one crashed or was killed** (a clean stop ends its
+server first), remove by hand any `ligax-serve-<hash>` container that mounts this program's state folder
+(`docker inspect --type container -f '{{range .Mounts}}{{println .Source}}{{end}}' <name>`), or the old build's
+model server may not find room on the GPU.
+
 The packs kept for going back (`keep_packs`) are those of the build that switched, which is the build gone back
 to: `prev`, or the launcher's own build when `prev` is empty.
 

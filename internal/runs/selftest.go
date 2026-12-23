@@ -825,7 +825,8 @@ func (m *Manager) selftestPack(
 			return fail("This machine could not get the " + eng + " engine.")
 		}
 	}
-	name := "ligax-selftest-" + eng
+	name := m.ownName("ligax-selftest-" + eng)
+	m.removeLegacy("ligax-selftest-" + eng)
 	m.Launcher.Remove(name)
 	defer m.Launcher.Remove(name)
 	var socket string

@@ -704,7 +704,8 @@ func (m *Manager) startServer(set *modelSet) bool {
 	if len(adapters) == 0 {
 		return true // nothing left to serve
 	}
-	name := "ligax-serve"
+	name := m.ownName("ligax-serve")
+	m.removeLegacy("ligax-serve")
 	m.Launcher.Remove(name)
 	cmd, err := sl.ServeCommand(ref, name, mounts)
 	if err == nil {
