@@ -147,7 +147,27 @@ type Report struct {
 	Metrics  []Metric       `json:"metrics,omitempty"`
 	Usage    *Usage         `json:"usage,omitempty"`
 	Adapter  *AdapterReport `json:"adapter,omitempty"`
+	// Output names the files a finished build stored (build.start), for Wedge to check against storage as it
+	// checks a run's adapter. Set only with `done`, on a build's last report; never with Adapter.
+	Output *OutputReport `json:"output,omitempty"`
 }
+
+// OutputReport is a finished build's files: Kind as the order asked, Format what the files are
+// (OutputMerged for merged, OutputGGUF for compact).
+type OutputReport struct {
+	Kind   string        `json:"kind"`
+	Format string        `json:"format"`
+	Files  []PlannedFile `json:"files"`
+}
+
+// Output formats a build stores, by kind.
+const (
+	OutputMerged = "merged-safetensors" // a Hugging Face folder: safetensors shards, config and tokenizer
+	OutputGGUF   = "gguf"               // one GGUF file, q4_k_m
+)
+
+// OutputFormat is the format each build kind stores.
+var OutputFormat = map[string]string{BuildMerged: OutputMerged, BuildCompact: OutputGGUF}
 
 // Metric is one point of a run's curve; a field the trainer did not give is left out.
 type Metric struct {
@@ -182,6 +202,8 @@ const (
 	RunPreparing = "preparing"
 	RunTraining  = "training"
 	RunSaving    = "saving"
+	// RunBuilding is a build's state while its pack merges or converts (build.start); a training never says it.
+	RunBuilding = "building"
 	RunUploading = "uploading"
 	RunDone      = "done"
 	RunFailed    = "failed"

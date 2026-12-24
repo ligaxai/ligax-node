@@ -105,6 +105,19 @@ func train(b, links string) string {
 
 var goodLinks = `{"dataset":{"link":"` + st + `runs/j-1/train.jsonl","sha256":"` + sha + `"},"held_out":{"link":"` + st + `runs/j-1/held.jsonl","sha256":"` + sha + `"}}`
 
+// build is a build.start's args with this adapter.
+func build(kind, adapter string) string {
+	return `{"job_id":"j-1.build-` + kind + `","attempt":1,"engine":"train-torch","kind":"` + kind + `","base":` + goodBase + `,"adapter":` + adapter + `}`
+}
+
+func vAdapter(format string, names ...string) string {
+	var fs []string
+	for _, n := range names {
+		fs = append(fs, `{"name":"`+n+`","link":"`+st+`adapters/j-1/`+n+`","sha256":"`+sha+`"}`)
+	}
+	return `{"format":"` + format + `","files":[` + strings.Join(fs, ",") + `]}`
+}
+
 func buildOrders() orderVectors {
 	wedge, other := key("wedge order key"), key("someone else")
 	sign := func(b string) Signed { return SignOrder(wedge, []byte(b)) }
@@ -149,6 +162,14 @@ func buildOrders() orderVectors {
 			c("model.serve without an engine", sign(order("model.serve", `{"base":{"repo_id":"Qwen/Qwen3-4B","revision":"r"},"engine":"","memory_bytes":1,"base_chat":false}`)), "bad_order", ""),
 			c("model.serve base_chat as a string", sign(order("model.serve", `{"base":{"repo_id":"Qwen/Qwen3-4B","revision":"r"},"engine":"serve-vllm","memory_bytes":1,"base_chat":"yes"}`)), "bad_order", ""),
 			c("model.unserve", sign(order("model.unserve", `{"name":"Qwen/Qwen3-4B"}`)), "ok", "model.unserve"),
+			c("build.start merged", sign(order("build.start", build("merged", vAdapter("peft-safetensors", "adapter_config.json", "adapter_model.safetensors")))), "ok", "build.start"),
+			c("build.start compact", sign(order("build.start", build("compact", vAdapter("peft-safetensors", "adapter_config.json", "adapter_model.safetensors")))), "ok", "build.start"),
+			c("build.start unknown kind", sign(order("build.start", build("full", vAdapter("peft-safetensors", "adapter_config.json", "adapter_model.safetensors")))), "bad_order", ""),
+			c("build.start of an mlx-lora adapter", sign(order("build.start", build("merged", vAdapter("mlx-lora", "adapter_config.json", "adapters.safetensors")))), "bad_order", ""),
+			c("build.start adapter missing a file", sign(order("build.start", build("merged", vAdapter("peft-safetensors", "adapter_config.json")))), "bad_order", ""),
+			c("build.start adapter in another bucket", sign(order("build.start", build("merged", strings.ReplaceAll(vAdapter("peft-safetensors", "adapter_config.json", "adapter_model.safetensors"), "ligax-runs", "attacker")))), "bad_link", ""),
+			c("build.start attempt 0", sign(order("build.start", strings.Replace(build("merged", vAdapter("peft-safetensors", "adapter_config.json", "adapter_model.safetensors")), `"attempt":1`, `"attempt":0`, 1))), "bad_order", ""),
+			c("build.start without an adapter", sign(order("build.start", `{"job_id":"j-1.build-merged","attempt":1,"engine":"train-torch","kind":"merged","base":`+goodBase+`}`)), "bad_order", ""),
 			c("bytes changed after signing", tampered, "bad_signature", ""),
 			c("signed by another key", SignOrder(other, []byte(order("recheck", `{}`))), "bad_signature", ""),
 			c("version 1 (an M3 order)", sign(`{"v":1,"id":"o-1","machine_id":"`+machine+`","action":"recheck",`+issued+`,"args":{}}`), "bad_version", ""),
