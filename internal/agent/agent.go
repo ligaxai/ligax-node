@@ -443,7 +443,7 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			})
 			continue
 		case "train.start", "train.stop", "prepare", "adapter.load", "adapter.unload", "adapter.delete",
-			"model.start", "model.stop", "model.restart":
+			"model.start", "model.stop", "model.restart", "model.serve", "model.unserve":
 			if a.Runs != nil {
 				break
 			}
@@ -522,6 +522,19 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			continue
 		case "model.start", "model.stop", "model.restart":
 			if code := a.Runs.ModelAction(o.Action, o.Args.(*protocol.ModelName).Name); code != "" {
+				delete(log.Seen, o.ID)
+				a.refuse(ctx, token, &log, o, code)
+				continue
+			}
+		case "model.serve":
+			// Done once declared: the heartbeat's models[] says when the server runs (M2, several servers).
+			if code := a.Runs.ModelServe(*o.Args.(*protocol.ModelServe)); code != "" {
+				delete(log.Seen, o.ID)
+				a.refuse(ctx, token, &log, o, code)
+				continue
+			}
+		case "model.unserve":
+			if code := a.Runs.Unserve(o.Args.(*protocol.ModelName).Name); code != "" {
 				delete(log.Seen, o.ID)
 				a.refuse(ctx, token, &log, o, code)
 				continue

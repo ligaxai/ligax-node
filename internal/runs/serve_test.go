@@ -54,6 +54,8 @@ func fakeServer() {
 		emit(map[string]any{"t": "error", "code": "bad_request", "message": "no socket"})
 		os.Exit(1)
 	}
+	// The request as it came, beside the socket, for tests that check what each server was given.
+	_ = os.WriteFile(filepath.Join(filepath.Dir(req.Socket), "request.json"), []byte(line), 0o600)
 	names := map[string]bool{req.Base.RepoID: req.Base.RepoID != ""}
 	for _, a := range req.Adapters {
 		if _, err := os.Stat(filepath.Join(a.Dir, "adapter_config.json")); err == nil {
@@ -279,6 +281,15 @@ func (r *serveRig) chat(ctx context.Context, model string) (parts []string, wait
 	return parts, waits, err
 }
 
+// saved is the models list on disk.
+func (r *serveRig) saved() []modelSet {
+	var sets []modelSet
+	if b, err := os.ReadFile(r.m.setsPath()); err == nil {
+		_ = json.Unmarshal(b, &sets)
+	}
+	return sets
+}
+
 func refusal(err error) string {
 	var r *Refused
 	if errors.As(err, &r) {
@@ -404,7 +415,7 @@ func TestUnloadRestartsWithoutItAndDeleteReportsDeletedOnceTheFilesAreGone(t *te
 	if ms := r.models(t); len(ms) != 0 {
 		t.Fatalf("nothing is served once the last adapter is deleted: %+v", ms)
 	}
-	if exists(r.m.setPath()) {
+	if exists(r.m.setsPath()) {
 		t.Fatal("the models list outlived its last adapter")
 	}
 
@@ -459,7 +470,8 @@ func TestAChatWaitsForTheServerToStartAndKeepsTheRelayAwake(t *testing.T) {
 		s := r.m.sv()
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.set != nil && s.set.has("m-2")
+		set := s.setOf(r.base.RepoID)
+		return set != nil && set.has("m-2")
 	})
 	parts, _, err := r.chat(context.Background(), "m-2")
 	if err != nil {
@@ -494,7 +506,7 @@ func TestAChatThatArrivesWhileTheServerStartsSendsWaitFrames(t *testing.T) {
 	s := r.m.sv()
 	s.opMu.Lock()
 	s.mu.Lock()
-	s.draining = true
+	s.servers[r.base.RepoID].draining = true
 	s.mu.Unlock()
 	done := make(chan struct{})
 	var waits int
@@ -505,7 +517,7 @@ func TestAChatThatArrivesWhileTheServerStartsSendsWaitFrames(t *testing.T) {
 	}()
 	time.Sleep(300 * time.Millisecond)
 	s.mu.Lock()
-	s.draining = false
+	s.servers[r.base.RepoID].draining = false
 	s.notify()
 	s.mu.Unlock()
 	s.opMu.Unlock()
@@ -632,10 +644,18 @@ func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *te
 	// it proved stands (the machine would otherwise stop being sent chats until nobody chatted).
 	sv := r.m.sv()
 	starting := &modelServer{ref: vllmPack, ready: make(chan struct{})}
-	sv.mu.Lock()
-	sv.cur = starting
-	sv.mu.Unlock()
-	t.Cleanup(func() { sv.mu.Lock(); sv.cur = nil; sv.mu.Unlock() })
+	small := &modelSet{Base: protocol.Base{RepoID: "t/small", Revision: "r1"}, Engine: "serve-vllm", Adapters: []setAdapter{{Name: "m-1"}}}
+	setCur := func(ms *modelServer) {
+		sv.mu.Lock()
+		defer sv.mu.Unlock()
+		if ms == nil {
+			delete(sv.servers, "t/small")
+			return
+		}
+		sv.servers["t/small"] = &baseServer{set: small, cur: ms}
+	}
+	setCur(starting)
+	t.Cleanup(func() { setCur(nil) })
 	r.m.Version = "next"
 	if got := selftestOf(t, r.m); got != nil {
 		t.Fatalf("a result proved by the program before was sent: %+v", got)
@@ -645,15 +665,11 @@ func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *te
 		t.Fatal("carried from a server still starting")
 	}
 	close(starting.ready)
-	sv.mu.Lock()
-	sv.cur = &modelServer{ref: "sha256:" + strings.Repeat("c", 64), ready: starting.ready}
-	sv.mu.Unlock()
+	setCur(&modelServer{ref: "sha256:" + strings.Repeat("c", 64), ready: starting.ready})
 	if r.m.carriedRun() != nil {
 		t.Fatal("carried from a server of another pack")
 	}
-	sv.mu.Lock()
-	sv.cur = starting
-	sv.mu.Unlock()
+	setCur(starting)
 	r.m.Due(context.Background())
 	until(t, r.m, "the self-test after the update", func() bool { s := selftestOf(t, r.m); return s != nil && s.State != "running" })
 	r.m.Wait()
@@ -665,9 +681,7 @@ func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *te
 		t.Fatal("a carried run was saved as tested")
 	}
 	// The server is free again: the serve pack is tested for itself, and the result is its own.
-	sv.mu.Lock()
-	sv.cur = nil
-	sv.mu.Unlock()
+	setCur(nil)
 	r.m.Due(context.Background())
 	until(t, r.m, "the serve pack tested once free", func() bool { s, _ := r.m.saved(); return !s.RunOwed })
 	r.m.Wait()
@@ -686,9 +700,7 @@ func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *te
 	}
 	ready := make(chan struct{})
 	close(ready)
-	sv.mu.Lock()
-	sv.cur = &modelServer{ref: vllmPack, ready: ready}
-	sv.mu.Unlock()
+	setCur(&modelServer{ref: vllmPack, ready: ready})
 	if r.m.serverIdle() {
 		t.Fatal("idle while a server runs")
 	}
@@ -704,10 +716,8 @@ func TestAServingPackIsSelfTestedThroughASocketAndProvesRunCappedAtItsBase(t *te
 	// A carried result is not tested again while the server is meant to run, even between a crash and
 	// its restart (no server, but a set that should run).
 	sv.mu.Lock()
-	sv.cur = nil
-	sv.set = &modelSet{Base: protocol.Base{RepoID: "t/small", Revision: "r1"}, Engine: "serve-vllm", Adapters: []setAdapter{{Name: "m-1"}}}
+	sv.servers["t/small"] = &baseServer{set: small}
 	sv.mu.Unlock()
-	t.Cleanup(func() { sv.mu.Lock(); sv.set = nil; sv.mu.Unlock() })
 	if r.m.serverIdle() || slices.Contains(r.m.testPacks(), "serve-vllm") {
 		t.Fatal("a server waiting to restart counts as idle")
 	}
@@ -749,9 +759,8 @@ func TestALoadTheServerCannotTakeNeverCostsTheAdaptersItServes(t *testing.T) {
 	}
 	r.m.Load(r.adapter("m-2"))
 	until(t, r.m, "back without m-2", func() bool {
-		var set modelSet
-		b, err := os.ReadFile(r.m.setPath())
-		return err == nil && json.Unmarshal(b, &set) == nil && len(set.Adapters) == 1 && r.l.starts() >= starts+2
+		sets := r.saved()
+		return len(sets) == 1 && len(sets[0].Adapters) == 1 && r.l.starts() >= starts+2
 	})
 	r.running(t, "m-1")
 	if exists(r.m.adapterDir("m-2")) {
@@ -841,9 +850,8 @@ func TestStoppingServingWhileTheServerStartsIsNotAFailedLoadAndStartsNothingAgai
 	if n := r.l.starts(); n != 1 || len(r.m.ServeInUse()) != 0 {
 		t.Fatalf("started %d times; serving %v", n, r.m.ServeInUse())
 	}
-	var set modelSet
-	if b, err := os.ReadFile(r.m.setPath()); err != nil || json.Unmarshal(b, &set) != nil || len(set.Adapters) != 1 {
-		t.Fatalf("the load was rolled back as if it failed: %s %v", b, err)
+	if sets := r.saved(); len(sets) != 1 || len(sets[0].Adapters) != 1 {
+		t.Fatalf("the load was rolled back as if it failed: %+v", sets)
 	}
 }
 
@@ -938,10 +946,10 @@ func TestAProgramTheListNoLongerAllowsServesNothing(t *testing.T) {
 	// A crash's restart that wakes while barred starts nothing, and leaves the restart to the policy.
 	s := r.m.sv()
 	s.mu.Lock()
-	s.crashes = 1
+	s.servers[r.base.RepoID].crashes = 1
 	s.mu.Unlock()
 	s.opMu.Lock()
-	r.m.reconcile()
+	r.m.reconcile(r.base.RepoID)
 	s.opMu.Unlock()
 	standing.Store("")
 	r.m.ServePolicy()

@@ -592,6 +592,8 @@ func TestServingOrdersGoToTheRunsAndADeleteIsReportedDeletedEvenSentAgain(t *tes
 		r.order("o-1", 1, "adapter.load", load), // no serving pack on this machine
 		r.order("o-2", 2, "model.stop", `{"name":"o/m"}`),
 		r.order("o-3", 3, "adapter.delete", `{"name":"m-1"}`),
+		r.order("o-4", 4, "model.serve", `{"base":{"repo_id":"o/w","revision":"r"},"engine":"serve-vllm","memory_bytes":1,"base_chat":true}`),
+		r.order("o-5", 5, "model.unserve", `{"name":"o/w"}`),
 	}
 	r.run(1)
 	deleted := func(n int) bool {
@@ -607,7 +609,8 @@ func TestServingOrdersGoToTheRunsAndADeleteIsReportedDeletedEvenSentAgain(t *tes
 		r.agent.Runs.Send(timeoutCtx(200 * time.Millisecond))
 	}
 	got := r.reports()
-	if len(got) < 3 || got[0] != "o-1:refused:"+runs.CodeNoEngine || got[1] != "o-2:refused:"+runs.CodeNoSuchModel {
+	if len(got) < 5 || got[0] != "o-1:refused:"+runs.CodeNoEngine || got[1] != "o-2:refused:"+runs.CodeNoSuchModel ||
+		got[2] != "o-4:refused:"+runs.CodeNoEngine || got[3] != "o-5:refused:"+runs.CodeNoSuchModel {
 		t.Fatalf("reports = %v", got)
 	}
 	if !deleted(1) {

@@ -594,16 +594,27 @@ func (m *Manager) carriedRun() *SelfTest {
 	}
 	// Only a server that came up, with the pack the machine has now: one still starting may never be ready,
 	// and one of the pack before proves nothing about this one.
+	// Any ready server will do: each runs its own base on the same pack, and the proof is of the pack.
 	sv := m.sv()
+	type ready struct{ engine, ref string }
+	var cands []ready
 	sv.mu.Lock()
-	cur := sv.cur
-	sv.mu.Unlock()
-	if cur == nil || cur.ref != m.pack(serveEngine[protocol.FormatPEFT]) {
-		return nil
+	for _, b := range sv.servers {
+		if b.cur == nil || b.set == nil {
+			continue
+		}
+		select {
+		case <-b.cur.ready:
+			cands = append(cands, ready{b.set.Engine, b.cur.ref})
+		default:
+		}
 	}
-	select {
-	case <-cur.ready:
-	default:
+	sv.mu.Unlock()
+	found := false
+	for _, c := range cands { // compared after the unlock: m.pack takes rmu (see ServePolicy)
+		found = found || c.ref == m.pack(c.engine)
+	}
+	if !found {
 		return nil
 	}
 	if m.Limits != nil {

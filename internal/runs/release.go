@@ -217,5 +217,5 @@ func (m *Manager) Busy() bool {
 	s := m.sv()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.inflight > 0
+	return s.inflight() > 0
 }
