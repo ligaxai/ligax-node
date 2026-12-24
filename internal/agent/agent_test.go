@@ -594,6 +594,10 @@ func TestServingOrdersGoToTheRunsAndADeleteIsReportedDeletedEvenSentAgain(t *tes
 		r.order("o-3", 3, "adapter.delete", `{"name":"m-1"}`),
 		r.order("o-4", 4, "model.serve", `{"base":{"repo_id":"o/w","revision":"r"},"engine":"serve-vllm","memory_bytes":1,"base_chat":true}`),
 		r.order("o-5", 5, "model.unserve", `{"name":"o/w"}`),
+		r.order("o-6", 6, "build.start", `{"job_id":"j-1.build-merged","attempt":1,"engine":"train-torch","kind":"merged",`+
+			`"base":{"repo_id":"o/m","revision":"r","files":[{"name":"m.safetensors","link":"`+link("m")+`","sha256":"`+sum+`"}]},`+
+			`"adapter":{"format":"peft-safetensors","files":[{"name":"adapter_config.json","link":"`+link("c")+`","sha256":"`+sum+`"},`+
+			`{"name":"adapter_model.safetensors","link":"`+link("w")+`","sha256":"`+sum+`"}]}}`),
 	}
 	r.run(1)
 	deleted := func(n int) bool {
@@ -609,8 +613,9 @@ func TestServingOrdersGoToTheRunsAndADeleteIsReportedDeletedEvenSentAgain(t *tes
 		r.agent.Runs.Send(timeoutCtx(200 * time.Millisecond))
 	}
 	got := r.reports()
-	if len(got) < 5 || got[0] != "o-1:refused:"+runs.CodeNoEngine || got[1] != "o-2:refused:"+runs.CodeNoSuchModel ||
-		got[2] != "o-4:refused:"+runs.CodeNoEngine || got[3] != "o-5:refused:"+runs.CodeNoSuchModel {
+	if len(got) < 6 || got[0] != "o-1:refused:"+runs.CodeNoEngine || got[1] != "o-2:refused:"+runs.CodeNoSuchModel ||
+		got[2] != "o-4:refused:"+runs.CodeNoEngine || got[3] != "o-5:refused:"+runs.CodeNoSuchModel ||
+		got[4] != "o-6:refused:"+runs.CodeNoEngine { // no train-torch pack on this machine
 		t.Fatalf("reports = %v", got)
 	}
 	if !deleted(1) {

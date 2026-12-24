@@ -60,6 +60,10 @@ func fakeTrainer() {
 		fakeSelftest()
 		return
 	}
+	if len(os.Args) > 2 && os.Args[2] == "merge" {
+		fakeMerge()
+		return
+	}
 	in := bufio.NewReader(os.Stdin)
 	line, _ := in.ReadString('\n')
 	var req struct {

@@ -185,6 +185,9 @@ type record struct {
 	StopOrder string `json:"stop_order,omitempty"`
 	// Ended: its last report is queued. A restart then waits for Wedge to take it, never runs it again.
 	Ended bool `json:"ended,omitempty"`
+	// Build is a build.start being carried out (build.go); nil for a training. Args then holds its job_id,
+	// attempt, engine and base, so every step a run and a build share reads them from one place.
+	Build *protocol.BuildStart `json:"build,omitempty"`
 }
 
 type savedAdapter struct {
@@ -214,7 +217,13 @@ func (m *Manager) init() {
 // Start takes a train.start that checked out. It returns a refusal code, or "" when the run was taken:
 // its reports then say how it goes, the first one carrying the order's id.
 func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainStart) string {
+	return m.start(ctx, record{OrderID: orderID, Args: a})
+}
+
+// start takes a run, a training or a build (StartBuild), once every reason to refuse it is ruled out.
+func (m *Manager) start(ctx context.Context, rec record) string {
 	m.init()
+	a := rec.Args
 	if code := m.refusal(a); code != "" {
 		return code
 	}
@@ -228,7 +237,6 @@ func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainSta
 	if code := m.takeTrainLock("run"); code != "" {
 		return code
 	}
-	rec := record{OrderID: orderID, Args: a}
 	if err := m.saveRecord(&rec); err != nil {
 		m.TrainLock.Drop() // nothing trained: the turn rule does not start
 		m.Log.Error("run not taken: its record cannot be written", "error", err.Error())

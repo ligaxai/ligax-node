@@ -442,7 +442,7 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 				OrderID: o.ID, State: protocol.ReportRefused, Code: protocol.CodeNotInThisVersion,
 			})
 			continue
-		case "train.start", "train.stop", "prepare", "adapter.load", "adapter.unload", "adapter.delete",
+		case "train.start", "train.stop", "build.start", "prepare", "adapter.load", "adapter.unload", "adapter.delete",
 			"model.start", "model.stop", "model.restart", "model.serve", "model.unserve":
 			if a.Runs != nil {
 				break
@@ -461,6 +461,8 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		switch o.Action {
 		case "train.start":
 			code = a.Runs.Refusal(*o.Args.(*protocol.TrainStart))
+		case "build.start":
+			code = a.Runs.BuildRefusal(*o.Args.(*protocol.BuildStart))
 		case "adapter.load":
 			code = a.Runs.LoadRefusal(*o.Args.(*protocol.AdapterLoad))
 		case "update":
@@ -486,6 +488,13 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		case "train.start":
 			// Taken: the run's first report carries the order's id. Refused: Wedge places it elsewhere.
 			if code := a.Runs.Start(ctx, o.ID, *o.Args.(*protocol.TrainStart)); code != "" {
+				delete(log.Seen, o.ID)
+				a.refuse(ctx, token, &log, o, code)
+			}
+			continue
+		case "build.start":
+			// As train.start: taken by the build's first report, or refused so Wedge places it elsewhere (M3).
+			if code := a.Runs.StartBuild(ctx, o.ID, *o.Args.(*protocol.BuildStart)); code != "" {
 				delete(log.Seen, o.ID)
 				a.refuse(ctx, token, &log, o, code)
 			}

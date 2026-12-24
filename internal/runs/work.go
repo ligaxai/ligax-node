@@ -65,6 +65,10 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		m.store(ctx, parent, a) // trained before the program last stopped: only the upload is left
 		return
 	}
+	if a.rec.Build != nil {
+		m.build(ctx, parent, a) // build.start: build.go
+		return
+	}
 	for _, d := range []string{data, out, bdir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			m.fail(a, codeTrainingFailed, "This machine could not make the run's folders.")
@@ -173,28 +177,8 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 
 	started := time.Now()
 	spent := func() float64 { return a.rec.Spent + time.Since(started).Seconds() }
-	// The guard watches the trainer only: once its events end, hashing and storing the adapter use
-	// little memory, and a guard trip then would throw away a finished training as "runaway".
-	unguard := func() {}
-	if g := m.guardFor(a); g != nil {
-		gctx, gstop := context.WithCancel(ctx)
-		g.Guard()
-		go g.Run(gctx)
-		var once sync.Once
-		unguard = func() { once.Do(func() { g.Release(); gstop() }) }
-		defer unguard()
-	}
-	// A laptop trains only on mains power (R3.4a). Watched while the trainer runs, as the guard is: unplugged
-	// then, the trainer is asked to stop, and Wedge starts the run again as a new attempt (interrupted), from
-	// the start: this attempt's checkpoint goes with its files. Storing a finished adapter is not stopped.
-	if m.OnMains != nil {
-		pctx, pstop := context.WithCancel(ctx)
-		go m.watchPower(pctx, a)
-		var once sync.Once
-		prev := unguard
-		unguard = func() { once.Do(func() { prev(); pstop() }) }
-		defer unguard()
-	}
+	unguard := m.watchRun(ctx, a)
+	defer unguard()
 	// A metric point is held until the next one, so a held-out loss the trainer logs on its own line for
 	// the same step joins that step's point: Wedge keeps one point per step.
 	var point *protocol.Metric
@@ -295,6 +279,33 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		}
 		m.fail(a, codeTrainingFailed, short(msg))
 	}
+}
+
+// watchRun starts what watches a pack while it runs: the memory guard and, on a machine that can tell, the
+// power source. The returned func stops both, once; call it when the pack's events end.
+//
+// The guard watches the pack only: once its events end, hashing and storing the files use little memory, and a
+// guard trip then would throw away finished work as "runaway". A laptop trains only on mains power (R3.4a).
+// Watched while the pack runs, as the guard is: unplugged then, the pack is asked to stop, and Wedge starts the
+// run again as a new attempt (interrupted), from the start: this attempt's checkpoint goes with its files.
+// Storing finished files is not stopped.
+func (m *Manager) watchRun(ctx context.Context, a *active) func() {
+	unguard := func() {}
+	if g := m.guardFor(a); g != nil {
+		gctx, gstop := context.WithCancel(ctx)
+		g.Guard()
+		go g.Run(gctx)
+		var once sync.Once
+		unguard = func() { once.Do(func() { g.Release(); gstop() }) }
+	}
+	if m.OnMains != nil {
+		pctx, pstop := context.WithCancel(ctx)
+		go m.watchPower(pctx, a)
+		var once sync.Once
+		prev := unguard
+		unguard = func() { once.Do(func() { prev(); pstop() }) }
+	}
+	return unguard
 }
 
 // stopped ends a run that stopped, in the way its reason asks.
@@ -405,7 +416,11 @@ func (m *Manager) finish(ctx, parent context.Context, a *active, end engine.Even
 func (m *Manager) store(ctx, parent context.Context, a *active) {
 	ad := a.rec.Adapter
 	p := 96
-	m.report(a, protocol.Report{State: protocol.RunUploading, Progress: &p, Message: "Storing the adapter."}, a.rec.Spent)
+	what := "the adapter"
+	if a.rec.Build != nil {
+		what = "the build"
+	}
+	m.report(a, protocol.Report{State: protocol.RunUploading, Progress: &p, Message: "Storing " + what + "."}, a.rec.Spent)
 	switch err := m.upload(ctx, a, ad.Dir, ad.Files); {
 	case err == nil:
 	case wedge.Code(err) == protocol.CodeAttemptSuperseded:
@@ -424,10 +439,15 @@ func (m *Manager) store(ctx, parent context.Context, a *active) {
 		if errors.As(err, &we) && we.Status == 422 {
 			code = codeBadUpload
 		}
-		m.fail(a, code, "The adapter could not be stored.")
+		m.fail(a, code, "The files could not be stored.")
 		return
 	}
 	done := 100
+	if b := a.rec.Build; b != nil {
+		m.end(a, protocol.Report{State: protocol.RunDone, Progress: &done, Message: "Built.",
+			Output: &protocol.OutputReport{Kind: b.Kind, Format: ad.Format, Files: ad.Files}})
+		return
+	}
 	m.end(a, protocol.Report{State: protocol.RunDone, Progress: &done, Message: "Trained.",
 		Adapter: &protocol.AdapterReport{Format: ad.Format, Files: ad.Files}})
 }
@@ -583,16 +603,21 @@ func (m *Manager) end(a *active, r protocol.Report) {
 // describe gives an adapter file's name, size and SHA-256. Only a regular file, no bigger than
 // maxAdapterFile, is read (openRegular).
 func describe(ctx context.Context, out, path string) (protocol.PlannedFile, error) {
+	return describeUpTo(ctx, out, path, maxAdapterFile)
+}
+
+// describeUpTo is describe with its own size cap (a build's files are far larger than an adapter's).
+func describeUpTo(ctx context.Context, out, path string, limit int64) (protocol.PlannedFile, error) {
 	f, fi, err := openRegular(out, path)
 	if err != nil {
 		return protocol.PlannedFile{}, err
 	}
 	defer f.Close()
-	if fi.Size() > maxAdapterFile {
-		return protocol.PlannedFile{}, errors.New("an adapter file is too big")
+	if fi.Size() > limit {
+		return protocol.PlannedFile{}, errors.New("a file is too big")
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(ctxReader{ctx, f}, maxAdapterFile+1))
+	n, err := io.Copy(h, io.LimitReader(ctxReader{ctx, f}, limit+1))
 	if err != nil {
 		return protocol.PlannedFile{}, err
 	}

@@ -203,7 +203,7 @@ const (
 	RunTraining  = "training"
 	RunSaving    = "saving"
 	// RunBuilding is a build's state while its pack merges or converts (build.start); a training never says it.
-	RunBuilding = "building"
+	RunBuilding  = "building"
 	RunUploading = "uploading"
 	RunDone      = "done"
 	RunFailed    = "failed"
