@@ -104,6 +104,74 @@
       "action": "adapter.load"
     },
     {
+      "name": "model.serve",
+      "signed": {
+        "order": "eyJ2IjoyLCJpZCI6Im8tMSIsInNlcSI6NywibWFjaGluZV9pZCI6Im0tN2YzYzJhIiwiYWN0aW9uIjoibW9kZWwuc2VydmUiLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTE3VDEwOjAwOjAwWiIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTE3VDEwOjA1OjAwWiIsImFyZ3MiOnsiYmFzZSI6eyJyZXBvX2lkIjoiUXdlbi9Rd2VuMy00Qi1JbnN0cnVjdC0yNTA3IiwicmV2aXNpb24iOiJyIn0sImVuZ2luZSI6InNlcnZlLXZsbG0iLCJtZW1vcnlfYnl0ZXMiOjE3MTc5ODY5MTg0LCJiYXNlX2NoYXQiOnRydWV9fQ",
+        "sig": "Tcdh7G5yMZpPcCYbhge3ILBBQn4YTUcWdkq_-M5JO8EijU9RNxvfHI9YOno97A_IBwqq83Qhu0ir60xQTrTAAQ"
+      },
+      "machine_id": "m-7f3c2a",
+      "now": "2026-12-17T10:01:00Z",
+      "last_seq": 6,
+      "expect": "ok",
+      "action": "model.serve"
+    },
+    {
+      "name": "model.serve without memory_bytes",
+      "signed": {
+        "order": "eyJ2IjoyLCJpZCI6Im8tMSIsInNlcSI6NywibWFjaGluZV9pZCI6Im0tN2YzYzJhIiwiYWN0aW9uIjoibW9kZWwuc2VydmUiLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTE3VDEwOjAwOjAwWiIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTE3VDEwOjA1OjAwWiIsImFyZ3MiOnsiYmFzZSI6eyJyZXBvX2lkIjoiUXdlbi9Rd2VuMy00QiIsInJldmlzaW9uIjoiciJ9LCJlbmdpbmUiOiJzZXJ2ZS12bGxtIiwiYmFzZV9jaGF0IjpmYWxzZX19",
+        "sig": "nV4jUiX9lovLIiPLRsC-W8vVKRS8xspgOkB4GdSbSCfMXeVwtxDCdJ4yEdfIa92d-NciYAjmMBxsJ1K96r6nBg"
+      },
+      "machine_id": "m-7f3c2a",
+      "now": "2026-12-17T10:01:00Z",
+      "last_seq": 6,
+      "expect": "bad_order"
+    },
+    {
+      "name": "model.serve memory_bytes 0",
+      "signed": {
+        "order": "eyJ2IjoyLCJpZCI6Im8tMSIsInNlcSI6NywibWFjaGluZV9pZCI6Im0tN2YzYzJhIiwiYWN0aW9uIjoibW9kZWwuc2VydmUiLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTE3VDEwOjAwOjAwWiIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTE3VDEwOjA1OjAwWiIsImFyZ3MiOnsiYmFzZSI6eyJyZXBvX2lkIjoiUXdlbi9Rd2VuMy00QiIsInJldmlzaW9uIjoiciJ9LCJlbmdpbmUiOiJzZXJ2ZS12bGxtIiwibWVtb3J5X2J5dGVzIjowLCJiYXNlX2NoYXQiOmZhbHNlfX0",
+        "sig": "nBzZ4aeDaa0rX8nEApKmO193rno68_8WHghmXfqBIdlTrKlNZjAWS3CH5O-AyopIn8BRlkOY74UnNUZTENyFDw"
+      },
+      "machine_id": "m-7f3c2a",
+      "now": "2026-12-17T10:01:00Z",
+      "last_seq": 6,
+      "expect": "bad_order"
+    },
+    {
+      "name": "model.serve without an engine",
+      "signed": {
+        "order": "eyJ2IjoyLCJpZCI6Im8tMSIsInNlcSI6NywibWFjaGluZV9pZCI6Im0tN2YzYzJhIiwiYWN0aW9uIjoibW9kZWwuc2VydmUiLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTE3VDEwOjAwOjAwWiIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTE3VDEwOjA1OjAwWiIsImFyZ3MiOnsiYmFzZSI6eyJyZXBvX2lkIjoiUXdlbi9Rd2VuMy00QiIsInJldmlzaW9uIjoiciJ9LCJlbmdpbmUiOiIiLCJtZW1vcnlfYnl0ZXMiOjEsImJhc2VfY2hhdCI6ZmFsc2V9fQ",
+        "sig": "BEpGq7Xjg8ALfFRXcdFvRSew1d86-hW5C9how78_162SSkzF--QdVkX-If2BIdzmtN_kTYHT8Wb3_NCElrfWAA"
+      },
+      "machine_id": "m-7f3c2a",
+      "now": "2026-12-17T10:01:00Z",
+      "last_seq": 6,
+      "expect": "bad_order"
+    },
+    {
+      "name": "model.serve base_chat as a string",
+      "signed": {
+        "order": "eyJ2IjoyLCJpZCI6Im8tMSIsInNlcSI6NywibWFjaGluZV9pZCI6Im0tN2YzYzJhIiwiYWN0aW9uIjoibW9kZWwuc2VydmUiLCJpc3N1ZWRfYXQiOiIyMDI2LTEyLTE3VDEwOjAwOjAwWiIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTE3VDEwOjA1OjAwWiIsImFyZ3MiOnsiYmFzZSI6eyJyZXBvX2lkIjoiUXdlbi9Rd2VuMy00QiIsInJldmlzaW9uIjoiciJ9LCJlbmdpbmUiOiJzZXJ2ZS12bGxtIiwibWVtb3J5X2J5dGVzIjoxLCJiYXNlX2NoYXQiOiJ5ZXMifX0",
+        "sig": "v-MpdtZQtrjnc5wZae_tsb3hb9cxT6pCK55BKsW-MGUQksPCQnELFbD1UTqjmec-KfuTF5pjhC5kz2drxl8rBQ"
+      },
+      "machine_id": "m-7f3c2a",
+      "now": "2026-12-17T10:01:00Z",
+      "last_seq": 6,
+      "expect": "bad_order"
+    },
+    {
+      "name": "model.unserve",
+      "signed": {
+        "order": "eyJ2IjoyLCJpZCI6Im8tMSIsInNlcSI6NywibWFjaGluZV9pZCI6Im0tN2YzYzJhIiwiYWN0aW9uIjoibW9kZWwudW5zZXJ2ZSIsImlzc3VlZF9hdCI6IjIwMjYtMTItMTdUMTA6MDA6MDBaIiwiZXhwaXJlc19hdCI6IjIwMjYtMTItMTdUMTA6MDU6MDBaIiwiYXJncyI6eyJuYW1lIjoiUXdlbi9Rd2VuMy00QiJ9fQ",
+        "sig": "ZDFlVFnR2212FeUWhdWGa_OeCkAG5YNgpc-prChormBSLVrUovAgifzCZ_9nTQuf3Dsp9vQ29r7oPTWhx1d3Cw"
+      },
+      "machine_id": "m-7f3c2a",
+      "now": "2026-12-17T10:01:00Z",
+      "last_seq": 6,
+      "expect": "ok",
+      "action": "model.unserve"
+    },
+    {
       "name": "bytes changed after signing",
       "signed": {
         "order": "eyJ2IjoyLCJpZCI6Im8tMSIsInNlcSI6NywibWFjaGluZV9pZCI6Im0tN2YzYzJhIiwiYWN0aW9uIjoicmVtb3ZlIiwiaXNzdWVkX2F0IjoiMjAyNi0xMi0xN1QxMDowMDowMFoiLCJleHBpcmVzX2F0IjoiMjAyNi0xMi0xN1QxMDowNTowMFoiLCJhcmdzIjp7fX0",

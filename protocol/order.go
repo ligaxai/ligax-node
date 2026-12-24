@@ -152,6 +152,19 @@ var AdapterFiles = map[string][]string{
 // AdapterName is the rule for an adapter's name: a chat's `model`, and a folder name on the machine.
 var AdapterName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
+// ModelServe declares a model server for one base on this machine, with the memory it may take (M2 of the
+// retire-old-worker lane): a machine runs several servers at once, one per base, each started and stopped by
+// orders, and each refused when the servers' memory together would pass what the machine keeps for serving.
+// MemoryBytes is the base's memory need, from Wedge's catalogue, and is what the server's pack is held to
+// (memory_cap_bytes). BaseChat serves the base itself, by its repo id, with no adapter: the decisions writer.
+// Sent again it changes the server in place; model.unserve ends it.
+type ModelServe struct {
+	Base        Base   `json:"base"`
+	Engine      string `json:"engine"`
+	MemoryBytes int64  `json:"memory_bytes"`
+	BaseChat    bool   `json:"base_chat"`
+}
+
 type Update struct {
 	Version string `json:"version"`
 	Link    string `json:"link"`
@@ -168,6 +181,8 @@ var actions = map[string]func() any{
 	"model.start":    func() any { return &ModelName{} },
 	"model.stop":     func() any { return &ModelName{} },
 	"model.restart":  func() any { return &ModelName{} },
+	"model.serve":    func() any { return &ModelServe{} },
+	"model.unserve":  func() any { return &ModelName{} },
 	"adapter.load":   func() any { return &AdapterLoad{} },
 	"adapter.unload": func() any { return &ModelName{} },
 	"adapter.delete": func() any { return &ModelName{} },
@@ -383,6 +398,14 @@ func checkValues(args any, storage Storage) error {
 		errs = append(errs, base(a.Base)...)
 	case *ModelName:
 		errs = append(errs, nonEmpty("name", a.Name))
+	case *ModelServe:
+		errs = append(errs, nonEmpty("base.repo_id", a.Base.RepoID), nonEmpty("base.revision", a.Base.Revision),
+			nonEmpty("engine", a.Engine))
+		if a.MemoryBytes < 1 {
+			// A declared server always has its budget: one without is what adapter.load alone makes, and that
+			// one takes the whole machine (SPEC "Several model servers").
+			errs = append(errs, refuse("bad_order", "memory_bytes must be 1 or more"))
+		}
 	case *AdapterLoad:
 		errs = append(errs, nonEmpty("base.repo_id", a.Base.RepoID), nonEmpty("base.revision", a.Base.Revision))
 		if !AdapterName.MatchString(a.Name) {
