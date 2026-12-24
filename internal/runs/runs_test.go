@@ -54,7 +54,8 @@ func TestMain(m *testing.M) {
 }
 
 // fakeTrainer speaks engine/SPEC.md's train verb. settings.mode: "ok" trains 3 steps; "wait" trains a
-// step, saves a checkpoint, then waits for a stop and ends stopped; "oom" fails out of memory;
+// step, saves a checkpoint, then waits for a stop and ends stopped; "oom" fails out of memory; "lightgbm" is a
+// base-free trainer (it must be sent "base": null) returning train-decision's decision-lightgbm files;
 // "txt_as_peft" returns a model.txt under a language-model format, which no run may store.
 func fakeTrainer() {
 	if len(os.Args) > 2 && os.Args[2] == "selftest" {
@@ -87,7 +88,15 @@ func fakeTrainer() {
 		emit(map[string]any{"t": "error", "code": "bad_request", "message": "no request"})
 		os.Exit(1)
 	}
-	if _, err := os.Stat(filepath.Join(req.Base.Path, "model.safetensors")); err != nil {
+	var raw map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(line), &raw)
+	if req.Settings["mode"] == "lightgbm" {
+		// A base-free trainer is sent an explicit null, never a folder: anything else is the program's mistake.
+		if b, ok := raw["base"]; !ok || string(b) != "null" {
+			emit(map[string]any{"t": "error", "code": "bad_request", "message": "a base-free run was sent a base"})
+			os.Exit(1)
+		}
+	} else if _, err := os.Stat(filepath.Join(req.Base.Path, "model.safetensors")); err != nil {
 		emit(map[string]any{"t": "error", "code": "base_missing", "message": "no weights"})
 		os.Exit(1)
 	}
@@ -114,15 +123,19 @@ func fakeTrainer() {
 		first = 2
 	}
 	emit(map[string]any{"t": "progress", "state": "training", "progress": 5})
-	if req.Settings["mode"] == "txt_as_peft" {
-		// train-decision's LightGBM files, named under the wrong format.
+	if mode := req.Settings["mode"]; mode == "lightgbm" || mode == "txt_as_peft" {
+		// train-decision's flat output folder: the model, then the two report files.
 		dir := filepath.Join(req.OutputDir, "decision")
 		os.MkdirAll(dir, 0o700)
 		files := []string{"model.txt", "features.json", "metrics.json", "predictions.json"}
 		for _, n := range files {
 			os.WriteFile(filepath.Join(dir, n), []byte("tree\n"), 0o600)
 		}
-		emit(map[string]any{"t": "result", "adapter": map[string]any{"format": "peft-safetensors", "dir": dir, "files": files},
+		format := "decision-lightgbm"
+		if mode == "txt_as_peft" {
+			format = "peft-safetensors"
+		}
+		emit(map[string]any{"t": "result", "adapter": map[string]any{"format": format, "dir": dir, "files": files},
 			"train_loss": nil, "eval_loss": nil, "tokens_seen": nil})
 		return
 	}
@@ -173,11 +186,13 @@ type fakeLauncher struct {
 	mu      sync.Mutex
 	removed []string
 	started int
+	mounts  []Mount // the last command's
 }
 
 func (f *fakeLauncher) Command(image, name string, mounts []Mount) ([]string, error) {
 	f.mu.Lock()
 	f.started++
+	f.mounts = append([]Mount(nil), mounts...)
 	f.mu.Unlock()
 	return []string{os.Args[0], "fake-trainer"}, nil
 }
@@ -379,7 +394,7 @@ func newRig(t *testing.T, mode string) *rig {
 	data, dsum := st.put("/ligax-test/runs/j-1/dataset.jsonl", []byte(`{"messages":[]}`+"\n"))
 	r := &rig{st: st, w: w, l: l, order: protocol.TrainStart{
 		JobID: "j-1", Attempt: 1, Engine: "train-torch", Method: "lora",
-		Base: protocol.BaseFiles{RepoID: "t/tiny", Revision: "abc", Files: []protocol.File{
+		Base: &protocol.BaseFiles{RepoID: "t/tiny", Revision: "abc", Files: []protocol.File{
 			{Name: "model.safetensors", Link: weights, SHA256: wsum}, {Name: "config.json", Link: cfg, SHA256: csum}}},
 		Settings: map[string]any{"mode": mode},
 		Links:    protocol.TrainLinks{Dataset: protocol.FileLink{Link: data, SHA256: dsum}},
@@ -469,6 +484,37 @@ func TestARunGoesFromItsOrderToAStoredAdapterAndLeavesNoFiles(t *testing.T) {
 	// The base stays for the next run on this base; the run's own data does not.
 	if gone(filepath.Join(m.baseDir("t/tiny", "abc"), "model.safetensors")) {
 		t.Fatal("base deleted")
+	}
+}
+
+// A trainer that uses no base (base null: LightGBM in train-decision) fetches and mounts no base, is sent
+// "base": null, and stores its decision-lightgbm files, model.txt among them.
+func TestABaseFreeRunFetchesNoBaseAndStoresItsModelFiles(t *testing.T) {
+	r := newRig(t, "lightgbm")
+	r.order.Base = nil
+	if code := r.m.Start(context.Background(), "o-1", r.order); code != "" {
+		t.Fatalf("refused: %s", code)
+	}
+	until(t, r.m, "ended", func() bool { l, ok := r.w.last("j-1"); return ok && final(l.State) })
+	r.m.Wait()
+	done, _ := r.w.last("j-1")
+	if done.State != protocol.RunDone || done.Adapter == nil || done.Adapter.Format != "decision-lightgbm" ||
+		len(done.Adapter.Files) != 4 || done.Adapter.Files[0].Name != "model.txt" {
+		t.Fatalf("done report: %+v (%+v)", done, done.Adapter)
+	}
+	if _, ok := r.st.files["/ligax-test/adapters/a1/model.txt"]; !ok {
+		t.Fatal("model.txt was not stored")
+	}
+	if first := r.w.all()[0]; first.Message != "Getting the data." {
+		t.Fatalf("a base-free run said %q", first.Message)
+	}
+	for _, mt := range r.l.mounts {
+		if strings.HasPrefix(mt.Path, filepath.Join(r.m.Dir, "bases")) {
+			t.Fatalf("a base folder was mounted: %+v", r.l.mounts)
+		}
+	}
+	if held, _ := os.ReadDir(filepath.Join(r.m.Dir, "bases")); len(held) != 0 {
+		t.Fatalf("a base folder was made for a base-free run: %v", held)
 	}
 }
 

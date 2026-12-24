@@ -67,7 +67,6 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 	args := a.rec.Args
 	dir := m.runDir(args.JobID, args.Attempt)
 	data, out := filepath.Join(dir, "data"), filepath.Join(dir, "out")
-	bdir := m.baseDir(args.Base.RepoID, args.Base.Revision)
 	if a.reason() != "" {
 		m.stopped(parent, a) // a train.stop came before the program last stopped
 		return
@@ -80,7 +79,14 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 		m.build(ctx, parent, a) // build.start: build.go
 		return
 	}
-	for _, d := range []string{data, out, bdir} {
+	// A base-free run (base null: a trainer that uses none) has no base folder: nothing is fetched or mounted for
+	// it, and the pack is sent "base": null, never a path to an empty folder it might read as a base.
+	folders, bdir := []string{data, out}, ""
+	if args.Base != nil {
+		bdir = m.baseDir(args.Base.RepoID, args.Base.Revision)
+		folders = append(folders, bdir)
+	}
+	for _, d := range folders {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			m.fail(a, codeTrainingFailed, "This machine could not make the run's folders.")
 			return
@@ -90,14 +96,22 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 	if a.resumed {
 		orderID = ""
 	}
-	m.say(a, protocol.RunPreparing, 0, "Getting the base model and the data.", orderID)
+	getting := "Getting the base model and the data."
+	if args.Base == nil {
+		getting = "Getting the data."
+	}
+	m.say(a, protocol.RunPreparing, 0, getting, orderID)
 
 	f := &fetcher{HTTP: m.HTTP, Free: m.Free, Sleep: m.Sleep}
-	for _, file := range args.Base.Files {
-		if err := f.fetch(ctx, file.Link, file.SHA256, filepath.Join(bdir, file.Name)); err != nil {
-			m.fetchFailed(ctx, parent, a, err, codeBaseUnavailable, "the base model")
-			return
+	var base any // null for a base-free run
+	if args.Base != nil {
+		for _, file := range args.Base.Files {
+			if err := f.fetch(ctx, file.Link, file.SHA256, filepath.Join(bdir, file.Name)); err != nil {
+				m.fetchFailed(ctx, parent, a, err, codeBaseUnavailable, "the base model")
+				return
+			}
 		}
+		base = map[string]any{"repo_id": args.Base.RepoID, "revision": args.Base.Revision, "path": bdir}
 	}
 	dataset := filepath.Join(data, "dataset.jsonl")
 	if err := f.fetch(ctx, args.Links.Dataset.Link, args.Links.Dataset.SHA256, dataset); err != nil {
@@ -139,7 +153,10 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 	// A container of this name left by a program that was killed would make the new one fail to start,
 	// and could still be writing to the run's folders: it goes before anything here touches them.
 	m.Launcher.Remove(name)
-	mounts := []Mount{{Path: bdir}, {Path: data}, {Path: out, Write: true}}
+	mounts := []Mount{{Path: data}, {Path: out, Write: true}}
+	if bdir != "" {
+		mounts = append([]Mount{{Path: bdir}}, mounts...)
+	}
 	cmd, err := m.Launcher.Command(image, name, mounts)
 	if err == nil {
 		if p, ok := m.Launcher.(interface{ Prepare([]Mount) error }); ok {
@@ -157,7 +174,7 @@ func (m *Manager) work(ctx, parent context.Context, a *active) {
 	}
 	req := map[string]any{
 		"v": 1, "job_id": args.JobID, "attempt": args.Attempt,
-		"base":   map[string]any{"repo_id": args.Base.RepoID, "revision": args.Base.Revision, "path": bdir},
+		"base":   base,
 		"method": args.Method, "settings": args.Settings,
 		"dataset_path": dataset, "held_out_path": held, "output_dir": out, "resume_from": resume,
 	}

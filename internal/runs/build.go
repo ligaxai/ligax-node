@@ -72,7 +72,8 @@ func (m *Manager) StartBuild(ctx context.Context, orderID string, b protocol.Bui
 
 // buildArgs is the part of a build that a run's steps read: its job, attempt, engine and base.
 func buildArgs(b protocol.BuildStart) protocol.TrainStart {
-	return protocol.TrainStart{JobID: b.JobID, Attempt: b.Attempt, Engine: b.Engine, Base: b.Base, Method: "build:" + b.Kind}
+	base := b.Base // a build always has its base (build.start requires one)
+	return protocol.TrainStart{JobID: b.JobID, Attempt: b.Attempt, Engine: b.Engine, Base: &base, Method: "build:" + b.Kind}
 }
 
 // build carries out one build, from fetching to its last report. ctx ends when it is stopped or the program is;

@@ -101,11 +101,16 @@ type TrainLinks struct {
 }
 
 type TrainStart struct {
-	JobID   string    `json:"job_id"`
-	Attempt int       `json:"attempt"`
-	Engine  string    `json:"engine"`
-	Base    BaseFiles `json:"base"`
-	Method  string    `json:"method"`
+	JobID   string `json:"job_id"`
+	Attempt int    `json:"attempt"`
+	Engine  string `json:"engine"`
+	// Base is the base the run trains on, or null for a trainer that uses none (LightGBM in train-decision).
+	// Only an explicit null means "no base": the field is still required, and a base sent empty
+	// ({"repo_id":"","revision":"","files":[]}) is refused as before, so a signer that lost a base by mistake
+	// is caught here instead of training base-free. Whether the method really needs no base is the pack's to
+	// say: a base-using method sent null ends with the pack's base_missing.
+	Base   *BaseFiles `json:"base"`
+	Method string     `json:"method"`
 	// Settings is the trainer's own keys: the one part not checked field by field (SPEC).
 	Settings map[string]any `json:"settings"`
 	Links    TrainLinks     `json:"links"`
@@ -412,7 +417,9 @@ func checkValues(args any, storage Storage) error {
 	switch a := args.(type) {
 	case *TrainStart:
 		errs = append(errs, nonEmpty("job_id", a.JobID), nonEmpty("engine", a.Engine), nonEmpty("method", a.Method))
-		errs = append(errs, base(a.Base)...)
+		if a.Base != nil {
+			errs = append(errs, base(*a.Base)...)
+		}
 		errs = append(errs, fileLink("links.dataset", a.Links.Dataset)...)
 		if a.Links.HeldOut != nil {
 			errs = append(errs, fileLink("links.held_out", *a.Links.HeldOut)...)
@@ -522,7 +529,7 @@ func strictDecode(raw []byte, into any) error {
 
 // allPresent checks that every field a struct names in JSON is in the object, recursing into nested
 // structs and into each element of a slice of structs. A field may be null only when its Go type is a
-// pointer (TrainLinks.HeldOut).
+// pointer (TrainLinks.HeldOut, TrainStart.Base).
 func allPresent(raw []byte, t reflect.Type, at string) error {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()

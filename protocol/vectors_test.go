@@ -105,6 +105,11 @@ func train(b, links string) string {
 
 var goodLinks = `{"dataset":{"link":"` + st + `runs/j-1/train.jsonl","sha256":"` + sha + `"},"held_out":{"link":"` + st + `runs/j-1/held.jsonl","sha256":"` + sha + `"}}`
 
+// baseFree is a train.start's args for train-decision's LightGBM trainer with this base (null: it uses none).
+func baseFree(b string) string {
+	return `{"job_id":"j-1","attempt":1,"engine":"train-decision","base":` + b + `,"method":"lightgbm","settings":{},"links":{"dataset":{"link":"` + st + `runs/j-1/bundle.jsonl","sha256":"` + sha + `"},"held_out":null}}`
+}
+
 // build is a build.start's args with this adapter.
 func build(kind, adapter string) string {
 	return `{"job_id":"j-1.build-` + kind + `","attempt":1,"engine":"train-torch","kind":"` + kind + `","base":` + goodBase + `,"adapter":` + adapter + `}`
@@ -222,6 +227,14 @@ func buildOrders() orderVectors {
 			expired,
 			c("valid for too long", sign(`{"v":2,"id":"o-1","seq":7,"machine_id":"`+machine+`","action":"recheck","issued_at":"2026-12-17T10:00:00Z","expires_at":"2026-12-17T10:10:01Z","args":{}}`), "bad_order", ""),
 			c("unknown action", sign(order("shell.run", `{}`)), "unknown_action", ""),
+			// A trainer that uses no base (LightGBM in train-decision) is sent "base": null, and only an explicit null
+			// means that: the field missing, or a base sent empty, is still refused, and so is null anywhere else.
+			c("train.start base null (a base-free trainer)", sign(order("train.start", baseFree(`null`))), "ok", "train.start"),
+			c("train.start base field missing", sign(order("train.start", strings.Replace(baseFree(`null`), `"base":null,`, ``, 1))), "bad_order", ""),
+			c("train.start base empty, not null", sign(order("train.start", baseFree(`{"repo_id":"","revision":"","files":[]}`))), "bad_order", ""),
+			c("train.start base a string", sign(order("train.start", baseFree(`""`))), "bad_order", ""),
+			c("prepare base null", sign(order("prepare", `{"base":null}`)), "bad_order", ""),
+			c("build.start base null", sign(order("build.start", strings.Replace(build("merged", vAdapter("peft-safetensors", "adapter_config.json", "adapter_model.safetensors")), `"base":`+goodBase, `"base":null`, 1))), "bad_order", ""),
 		},
 	}
 }
@@ -398,6 +411,28 @@ func TestTrainStartArgsAreReadable(t *testing.T) {
 		a.Links.Dataset.SHA256 != sha || a.Settings["epochs"] != float64(2) || o.Seq != 7 {
 		t.Fatalf("order = %+v, args = %+v", o, a)
 	}
+}
+
+// A base-free train.start reads as no base at all, not as an empty one a run would fetch into a folder.
+func TestABaseFreeTrainStartHasNoBase(t *testing.T) {
+	var vs orderVectors
+	golden(t, "orders.json", buildOrders(), &vs)
+	pub, _ := ParsePublicKey(vs.OrderKey)
+	at, _ := time.Parse(time.RFC3339, now)
+	for _, c := range vs.Cases {
+		if c.Name != "train.start base null (a base-free trainer)" {
+			continue
+		}
+		o, err := VerifyOrder(pub, c.Signed, expect(machine, at, 6, vs.Storage))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a := o.Args.(*TrainStart); a.Base != nil || a.Method != "lightgbm" || a.Engine != "train-decision" {
+			t.Fatalf("args = %+v", a)
+		}
+		return
+	}
+	t.Fatal("no base-free case in orders.json")
 }
 
 func TestLinkVectors(t *testing.T) {

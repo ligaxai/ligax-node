@@ -264,7 +264,7 @@ The order itself, every field required, no others allowed:
 
 | `action` | `args` |
 |---|---|
-| `train.start` | `{"job_id", "attempt", "engine", "base": Base, "method", "settings": {…}, "links": {"dataset": FileLink, "held_out": FileLink \| null}}` |
+| `train.start` | `{"job_id", "attempt", "engine", "base": Base \| null, "method", "settings": {…}, "links": {"dataset": FileLink, "held_out": FileLink \| null}}`. `base` is `null` for a method that uses no base (train-decision's `lightgbm`): nothing is fetched or mounted and the pack is sent `"base": null`. Only an explicit `null` means that; the field missing, or a base with no files, is refused `bad_order`. From 0.2 |
 | `train.stop` | `{"job_id", "attempt"}` |
 | `prepare` | `{"base": Base}`: fetch and check a base ahead of a run, a self-test or a model |
 | `model.start`, `model.stop`, `model.restart` | `{"name"}` |
@@ -278,7 +278,7 @@ The order itself, every field required, no others allowed:
 | `update` | `{"version", "link", "sha256"}`. Checked against the signed release list: the hash and archive name come from it, and the archive is fetched from the release address, never from `link` ([`docs/release-list.md`](../docs/release-list.md), "The `update` order"). Carried out from 0.1.6, not on Windows |
 | `remove` | `{}`. The machine stops everything, deletes its key and LigaX's files, and stops asking |
 
-`Base` is `{"repo_id", "revision", "files": [{"name", "link", "sha256"}]}`: 1 to 64 files, each name a plain
+`Base` is `{"repo_id", "revision", "files": [{"name", "link", "sha256"}]}` (`null` only in `train.start`): 1 to 64 files, each name a plain
 file name (letters, digits, `.`, `_`, `-`; no path) ending in `.safetensors`, `.json`, `.txt`, `.model` or
 `.jinja`, no name twice, and at least one `.safetensors` file. No pickled weights (R5.4). `FileLink` is
 `{"link", "sha256"}`. A run's events and uploads go to Wedge, not to storage (Reports, Uploads below).
@@ -428,6 +428,10 @@ its length (`x-goog-content-length-range`). Each attempt uploads into its own fo
 was replaced cannot touch the next one's files. A file stored once cannot be sent again: a failed check fails the
 run. `409 attempt_superseded` as for reports; `422 invalid` for a file the format does not have or one over
 its size limit.
+
+A training run's files are plain names ending in `.safetensors` or `.json`, plus `model.txt` for format
+`decision-lightgbm` (engine/SPEC.md "Adapter formats"); the program refuses any other name before it asks, and
+Wedge's `uploads` must accept these for a decision run's `job_id`.
 
 The program checks every link in the answer against the same bucket list as order links (`bad_link`): the answer
 is not a signed order, so this is what keeps a run's files from being sent anywhere else.

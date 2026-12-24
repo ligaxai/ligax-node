@@ -174,7 +174,7 @@ func TestNothingNewIsTakenWhileTheProgramUpdates(t *testing.T) {
 	if c := m.Start(context.Background(), "o", r.order); c != CodeBusy {
 		t.Fatalf("train.start: %q", c)
 	}
-	if c := m.Prepare(context.Background(), protocol.Prepare{Base: r.order.Base}); c != CodeBusy {
+	if c := m.Prepare(context.Background(), protocol.Prepare{Base: *r.order.Base}); c != CodeBusy {
 		t.Fatalf("prepare: %q", c)
 	}
 	if c := m.LoadRefusal(protocol.AdapterLoad{Name: "a"}); c != CodeBusy {

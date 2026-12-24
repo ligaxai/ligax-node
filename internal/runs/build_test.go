@@ -91,7 +91,7 @@ func fakeMerge() {
 func (r *rig) buildOrder(job, kind, adapterConfig string) protocol.BuildStart {
 	cfg, csum := r.st.put("/ligax-test/adapters/"+job+"/adapter_config.json", []byte(adapterConfig))
 	w, wsum := r.st.put("/ligax-test/adapters/"+job+"/adapter_model.safetensors", []byte("adapter weights"))
-	return protocol.BuildStart{JobID: job, Attempt: 1, Engine: "train-torch", Kind: kind, Base: r.order.Base,
+	return protocol.BuildStart{JobID: job, Attempt: 1, Engine: "train-torch", Kind: kind, Base: *r.order.Base,
 		Adapter: protocol.BuildAdapter{Format: protocol.FormatPEFT, Files: []protocol.File{
 			{Name: "adapter_config.json", Link: cfg, SHA256: csum}, {Name: "adapter_model.safetensors", Link: w, SHA256: wsum}}}}
 }

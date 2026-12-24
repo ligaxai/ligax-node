@@ -232,7 +232,7 @@ func (m *Manager) start(ctx context.Context, rec record) string {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cur != nil || m.chore != "" || m.fetch == baseName(a.Base) {
+	if m.cur != nil || m.chore != "" || fetching(m.fetch, a.Base) {
 		return CodeBusy
 	}
 	// Taken last, after every other reason to refuse, so a refusal never holds the lock; and here rather than
@@ -260,7 +260,7 @@ func (m *Manager) Refusal(a protocol.TrainStart) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// The base being downloaded is not whole yet, and the run would fetch into the same folder.
-	if m.cur != nil || m.chore != "" || m.fetch == baseName(a.Base) {
+	if m.cur != nil || m.chore != "" || fetching(m.fetch, a.Base) {
 		return CodeBusy
 	}
 	return ""

@@ -30,7 +30,8 @@ How the program runs a container pack (`internal/runs`): `docker run -i --rm --p
 program's own user, `--read-only`, `--network none`, `--cap-drop ALL`, `--security-opt no-new-privileges`, a
 `noexec` tmpfs at `/tmp` and an `exec` tmpfs only at `/var/cache/triton` (Triton compiles kernels there), the GPUs
 when the machine has NVIDIA ones, and three folders at the same paths inside: the base read-only, the run's data
-read-only, and the run's output folder, the only one it can write. The image is pulled ahead of the run, never by it.
+read-only, and the run's output folder, the only one it can write (a base-free run, `"base": null`, has no base
+folder). The image is pulled ahead of the run, never by it.
 How the program runs a native pack (`internal/runs/native.go`): the pack is named
 `<archive>@sha256:<64 hex>`, the archive (`.tar.gz`, or `.zip` for Windows) already in the state folder's `packs/`,
 or fetched by the program from the release address when the signed release list names it, read up to its listed
@@ -140,8 +141,13 @@ What the machine can do, **proved by doing it**, never guessed from the GPU's na
  "held_out_path":"/…/held.jsonl","output_dir":"/…/out","resume_from":null,"memory_cap_bytes":17179869184}
 ```
 
-The dataset is chat JSON lines (`{"messages":[{"role","content"}…]}`). A setting the trainer does not know is an
-error `bad_request`, never ignored, because a silently dropped setting trains the wrong model.
+The dataset is chat JSON lines (`{"messages":[{"role","content"}…]}`) for a language-model trainer; a trainer of
+another kind names its own (train-decision reads one train bundle, a single JSON line). A setting the trainer does
+not know is an error `bad_request`, never ignored, because a silently dropped setting trains the wrong model.
+
+`base` is `null` for a method that uses no base (LightGBM): the order's `base` was null, so the program fetched and
+mounted none. A method that needs a base and is sent `null` ends with `base_missing`; one that uses none and is
+sent a base ends with `bad_request`. Whether a method uses a base is the pack's to know, not the program's.
 
 Events:
 
