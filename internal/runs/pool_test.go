@@ -163,3 +163,33 @@ func TestPoolImagesArePrunedOnlyUnderThePoolRegistry(t *testing.T) {
 		t.Fatalf("removed %v while the pool list is not known", gone)
 	}
 }
+
+// A pull cut short by a crash leaves its token folder; the next start removes every one, and nothing else.
+func TestLeftoverPoolPullFoldersAreRemovedAtStart(t *testing.T) {
+	state := t.TempDir()
+	for _, name := range []string{"pool-docker-111", "pool-docker-222"} {
+		if err := os.MkdirAll(filepath.Join(state, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(state, name, "config.json"), []byte(`{"auths":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := filepath.Join(state, "packs")
+	if err := os.MkdirAll(keep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	n, err := SweepPoolConfigs(state)
+	if err != nil || n != 2 {
+		t.Fatalf("removed %d, %v", n, err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(state, "pool-docker-*")); len(left) != 0 {
+		t.Fatalf("left %v", left)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatal("removed a folder that is not a pool pull's")
+	}
+	if n, err := SweepPoolConfigs(""); n != 0 || err != nil {
+		t.Fatalf("no state folder: %d, %v", n, err)
+	}
+}

@@ -31,6 +31,31 @@ func (d Docker) isPool(image string) bool {
 	return d.PoolRegistry != "" && strings.HasPrefix(image, d.PoolRegistry+"/")
 }
 
+// poolConfigPrefix names the private Docker config folders pullPool makes in the state folder.
+const poolConfigPrefix = "pool-docker-"
+
+// SweepPoolConfigs removes pool pull configs a previous run of this program left behind: a pull cut short by
+// a kill, an out-of-memory stop or a power cut skips the deferred removal, and would leave a registry token
+// on disk. Called at start, before any pull, so it can never remove a folder a pull is using. It returns how
+// many it removed.
+func SweepPoolConfigs(stateDir string) (int, error) {
+	if stateDir == "" {
+		return 0, nil
+	}
+	left, err := filepath.Glob(filepath.Join(stateDir, poolConfigPrefix+"*"))
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, dir := range left {
+		if err := os.RemoveAll(dir); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
 // pullPool pulls a pool image with a token from Wedge, in a Docker client config of its own: a folder in the
 // state folder, 0700, deleted after the pull. Never the person's or root's own config, which this program has
 // no business reading or changing, and which would keep the token after the pull.
@@ -50,7 +75,7 @@ func (d Docker) pullPool(ctx context.Context, image string) error {
 	if cred.Username == "" || cred.Token == "" || strings.ContainsAny(cred.Username, ":\n") {
 		return errors.New("the registry token answer is incomplete")
 	}
-	dir, err := os.MkdirTemp(d.StateDir, "pool-docker-")
+	dir, err := os.MkdirTemp(d.StateDir, poolConfigPrefix)
 	if err != nil {
 		return err
 	}

@@ -208,6 +208,12 @@ func wireRelease(ctx context.Context, h *release.Holder, pool *poolChannel, mgr 
 		l.Download = h.Download
 	case runs.Docker:
 		l.Registry = packRegistry
+		// Before any pull: a pool pull cut short by a previous run's crash leaves its token folder behind.
+		if n, err := runs.SweepPoolConfigs(mgr.Dir); err != nil {
+			log.Warn("old pool pull folders not removed", "error", err.Error())
+		} else if n > 0 {
+			log.Info("old pool pull folders removed", "count", n)
+		}
 		if pool != nil {
 			l.PoolRegistry, l.PoolCredential, l.StateDir = poolRegistry, pool.cred, mgr.Dir
 		}
