@@ -1,5 +1,5 @@
 """The `merge` verb (engine/SPEC.md): a trained PEFT adapter merged into its base and exported, as Wedge's "Full"
-and "Compact" builds (the retire-old-worker lane's M3; before it, the old per-box worker's build_v2.py).
+and "Compact" builds.
 
 - `merged`: the base at 16 bits with the adapter folded in, saved as safetensors shards of at most 5 GB, with the
   base's config and tokenizer (the adapters this pack trains carry no tokenizer: training used the base's).
@@ -9,7 +9,7 @@ and "Compact" builds (the retire-old-worker lane's M3; before it, the old per-bo
 
 The base is loaded whole onto the GPU (`device_map={"": 0}`), never partly on the CPU: accelerate's default
 placement goes by the GPU's free memory, which on a machine whose GPU shares its memory leaves out the kernel's
-file cache and spills layers to the CPU (ligax-wedge-infra #36, the production failure of 2026-12-24). A merge
+file cache and spills layers to the CPU, which makes a merge crawl or run out of memory. A merge
 always runs on the 16-bit base, whatever method trained the adapter: merging into 4-bit weights and saving those
 as 16-bit quietly loses precision.
 """
@@ -131,7 +131,7 @@ def _merge(r: MergeRequest, emit: Any, stop: Stop) -> str:
     common = {"local_files_only": True, "trust_remote_code": False}
     load: dict[str, Any] = {"dtype": dtype, "use_safetensors": True, **common}
     if cuda:
-        load["device_map"] = {"": 0}  # the whole model on the GPU, never partly on the CPU (wedge-infra #36)
+        load["device_map"] = {"": 0}  # the whole model on the GPU, never partly on the CPU
     model = AutoModelForCausalLM.from_pretrained(r.base_path, **load)
     if stop.is_set():
         raise PackError("stopped", "stopped before the merge")

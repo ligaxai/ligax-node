@@ -464,7 +464,7 @@ def test_an_adapter_folder_without_its_files_is_refused(tmp_path: Path) -> None:
 def test_the_base_goes_whole_onto_the_gpu_never_partly_on_the_cpu(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """wedge-infra #36: the device map is {"": 0} on a GPU, and absent without one."""
+    """The device map is {"": 0} on a GPU (never a spill to the CPU), and absent without one."""
     import torch
     import transformers
 
