@@ -10,8 +10,12 @@ are Python, `serve-llamacpp` wraps a native server), and a pack that misbehaves 
 | `serve-vllm` | serve | Linux with NVIDIA (LigaX's own boxes first) | lane 1 |
 | `train-mlx` | train | macOS (Apple silicon) | lane 2 |
 | `serve-llamacpp` | serve | Linux, Windows, macOS | lane 2 |
+| `train-decision` | train | Linux, LigaX's own machines only (the pool list) | LigaX, private |
 
-[`conformance`](conformance/) checks a pack against this page. Every pack must pass it before it ships.
+[`conformance`](conformance/) checks a pack against this page. Every pack must pass it before it ships. A trainer that is
+not a chat LoRA is checked with its own method and dataset, and a base-free one with no base
+(`Options.Method`, `Dataset`, `BaseFree`, `Stepless`; `LIGAX_PACK_METHOD`, `LIGAX_PACK_DATASET`,
+`LIGAX_PACK_BASE_FREE`, `LIGAX_PACK_STEPLESS` for `TestPack`).
 
 ## Running a pack
 
@@ -29,7 +33,8 @@ How the program runs a container pack (`internal/runs`): `docker run -i --rm --p
 program's own user, `--read-only`, `--network none`, `--cap-drop ALL`, `--security-opt no-new-privileges`, a
 `noexec` tmpfs at `/tmp` and an `exec` tmpfs only at `/var/cache/triton` (Triton compiles kernels there), the GPUs
 when the machine has NVIDIA ones, and three folders at the same paths inside: the base read-only, the run's data
-read-only, and the run's output folder, the only one it can write. The image is pulled ahead of the run, never by it.
+read-only, and the run's output folder, the only one it can write (a base-free run, `"base": null`, has no base
+folder). The image is pulled ahead of the run, never by it.
 How the program runs a native pack (`internal/runs/native.go`): the pack is named
 `<archive>@sha256:<64 hex>`, the archive (`.tar.gz`, or `.zip` for Windows) already in the state folder's `packs/`,
 or fetched by the program from the release address when the signed release list names it, read up to its listed
@@ -68,7 +73,7 @@ hardware off (R1.4), but cannot choose or downgrade the code that runs.
 Rules:
 
 1. Unknown fields in the request are ignored. Unknown event types are ignored by the program.
-2. Every run of `selftest` and `train` ends with **exactly one** final event, `result` or `error`, and nothing
+2. Every run of `selftest`, `train` and `merge` ends with **exactly one** final event, `result` or `error`, and nothing
    after it. Exit code 0 with `result`, non-zero with `error`. Exiting without a final event is reported as
    `error` `crashed`.
 3. `progress` never goes down within one run and stays within 0–100.
@@ -87,7 +92,7 @@ Rules:
    it, so memory is always given back.
 7. Paths in requests are local and already exist; the program downloads and checks files before it starts a pack.
    A pack makes no network calls, except that a server answers on `127.0.0.1` only.
-8. The memory a pack may use is `memory_cap_bytes`, sent in every `selftest`, `train` and `serve` request. A trainer applies it inside its framework (on PyTorch,
+8. The memory a pack may use is `memory_cap_bytes`, sent in every `selftest`, `train`, `merge` and `serve` request. A trainer applies it inside its framework (on PyTorch,
    `torch.cuda.set_per_process_memory_fraction`), so it fails with `out_of_memory` before the machine runs short.
    The program's own memory guard (R1.11) is the second line, not the first.
 
@@ -102,7 +107,9 @@ Request `{}`. One event, then exit 0:
  "adapter_formats":["peft-safetensors"],"base_formats":["hf"],"methods":["lora","qlora"],"resumable":true}
 ```
 
-`kind` is `train` or `serve`. `methods` is for trainers only. `base_formats` says what a base must be for this
+`kind` is `train` or `serve`. `methods` is for trainers only. `builds` (trainers, optional) lists the kinds its
+`merge` verb makes on this machine, `merged` and/or `compact`, proved by what the pack holds (compact needs
+llama.cpp), never assumed; a trainer without it has no `merge` verb. `base_formats` says what a base must be for this
 pack: `hf` (a Hugging Face folder of safetensors) or `gguf` (one GGUF file, which the program passes as
 `base.path`). The program prepares a base in a format the pack names; a pack that omits it means `hf`.
 
@@ -123,7 +130,11 @@ What the machine can do, **proved by doing it**, never guessed from the GPU's na
 
 - `proved` lists only what it did. A trainer proves `train`, a server proves `run`.
 - `train_up_to_b` / `run_up_to_b`: the largest base, in billions of parameters, it trained or ran in this test,
-  so never more than the largest `params_b` it was given. Required for what it proved, `null` otherwise.
+  so never more than the largest `params_b` it was given. Required for what it proved, `null` otherwise. One
+  exception: a trainer that proved only methods that use no base (train-decision's LightGBM, when no decider base
+  could be tried) proved `train` with `train_up_to_b` `null`, since it trained no base. Wedge reads that as "no
+  base proved" and must place only base-free runs on it; the conformance suite allows it only when told the method
+  is base-free.
 - `first_word_ms`: time to the first word for a message of `agent_message_tokens` tokens, measured, servers only.
   Whether that is quick enough for agents is Wedge's call (`quick_enough_for_agents`), not the pack's.
 - On failure: `{"t":"error","code":"selftest_failed","reason":"no_gpu","detail":"…"}` with `reason` one of
@@ -137,8 +148,13 @@ What the machine can do, **proved by doing it**, never guessed from the GPU's na
  "held_out_path":"/…/held.jsonl","output_dir":"/…/out","resume_from":null,"memory_cap_bytes":17179869184}
 ```
 
-The dataset is chat JSON lines (`{"messages":[{"role","content"}…]}`). A setting the trainer does not know is an
-error `bad_request`, never ignored, because a silently dropped setting trains the wrong model.
+The dataset is chat JSON lines (`{"messages":[{"role","content"}…]}`) for a language-model trainer; a trainer of
+another kind names its own (train-decision reads one train bundle, a single JSON line). A setting the trainer does
+not know is an error `bad_request`, never ignored, because a silently dropped setting trains the wrong model.
+
+`base` is `null` for a method that uses no base (LightGBM): the order's `base` was null, so the program fetched and
+mounted none. A method that needs a base and is sent `null` ends with `base_missing`; one that uses none and is
+sent a base ends with `bad_request`. Whether a method uses a base is the pack's to know, not the program's.
 
 Events:
 
@@ -150,7 +166,39 @@ Events:
 | `result` | `adapter`: `{"format","dir","files":[…]}`, and `train_loss`, `eval_loss`, `tokens_seen` |
 | `error` | `code`, `message` |
 
+`files` are plain names in `dir`, inside `output_dir`, each ending in `.safetensors` or `.json`, plus the exact
+names a format adds below (`decision-lightgbm`: `model.txt`). The program refuses any other name, so the run fails
+and nothing is stored. A trainer with no steps (one LightGBM fit) reports `training` progress with no `step`, and
+is not resumable.
+
 `resume_from` names a `checkpoint` `dir` from an earlier attempt on this machine. The run goes on from that step.
+
+### `merge` (trainers that list `builds`)
+
+A trained adapter folded into its base and exported, for Wedge's "Full" and "Compact" builds (`build.start` in
+[`protocol/SPEC.md`](../protocol/SPEC.md)). One run, no checkpoint: a merge stopped part way starts again.
+
+```json
+{"v":1,"job_id":"j-1.build-merged","attempt":1,"kind":"merged",
+ "base":{"repo_id":"Qwen/Qwen3-4B","revision":"…","path":"/…"},
+ "adapter":{"format":"peft-safetensors","dir":"/…"},"output_dir":"/…/out","memory_cap_bytes":17179869184}
+```
+
+- `merged`: the base at 16 bits (bf16 where the GPU has it natively, else fp16) with the adapter merged in, saved as
+  safetensors shards of at most 5 GB, with the base's config and tokenizer. Output format `merged-safetensors`.
+- `compact`: the merged model converted by llama.cpp and quantized to q4_k_m: one file, `model-q4_k_m.gguf`. Output
+  format `gguf`. A pack that cannot make it ends with `unsupported_kind` before loading anything.
+- The base loads **whole onto the GPU** (`device_map={"": 0}` on PyTorch), never partly on the CPU: a placement by
+  the GPU's free memory spills layers to the CPU on a machine whose GPU shares its memory. A merge always runs on the
+  16-bit base, whatever method trained the adapter.
+- The adapter is read from `adapter.dir`, read-only; only `peft-safetensors` is merged. An unknown `kind` is
+  `bad_request`.
+
+Events: `progress` (`state` `building` or `saving`), then `result`
+`{"output": {"format", "dir", "files": […]}}` or `error`. `files` are plain names in `dir`, inside `output_dir`, each
+ending in `.safetensors`, `.json`, `.txt`, `.model` or `.jinja` (merged), or `.gguf` (compact); anything else the
+pack writes it removes first (transformers writes a README). The program refuses any other name, a file outside the
+output folder, and the wrong format for the kind.
 
 ### `serve` (servers)
 
@@ -177,12 +225,17 @@ refused at start (`bad_request`), not served half-working. On stop it lets runni
 | `peft-safetensors` | `adapter_model.safetensors` + `adapter_config.json`, as Hugging Face PEFT writes them |
 | `mlx-lora` | `adapters.safetensors` + `adapter_config.json`, as mlx-lm writes them |
 | `gguf-lora` | a llama.cpp LoRA in GGUF |
+| `decision-gemma-lora` | train-decision's Gemma LoRA of a Strands Decider checkpoint: `adapter.safetensors`, `metrics.json`, `predictions.json` |
+| `decision-lightgbm` | train-decision's LightGBM model, no base: `model.txt` (LightGBM's own text format), `features.json`, `metrics.json`, `predictions.json` |
+
+The two decision formats are what a pack writes and the program stores; no pack serves them (decision serving is
+off), so `adapter.load` and `build.start` refuse both.
 
 Converting between them is a separate, tested step (lane 2 R6a.4); a pack only names what it writes and reads.
 
 ## Error codes
 
-`bad_request`, `base_missing`, `unsupported_method`, `out_of_memory`, `stopped`, `selftest_failed`, `no_gpu`,
-`failed`, and `crashed` (set by the program, never by a pack). `no_gpu` ends a `train` of a pack built for a GPU
+`bad_request`, `base_missing`, `unsupported_method`, `unsupported_kind` (a `merge` of a kind the pack does not
+make here), `out_of_memory`, `stopped`, `selftest_failed`, `no_gpu`, `failed`, and `crashed` (set by the program, never by a pack). `no_gpu` ends a `train` of a pack built for a GPU
 this machine does not have, or cannot use (no driver): by name, before anything touches the GPU, never a crash. The
 same pack's `selftest` fails first with reason `no_gpu` (or `driver_too_old`), so the program does not place it here.

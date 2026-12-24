@@ -79,6 +79,11 @@ def settings(raw: Any) -> Settings:
     return Settings(**out)
 
 
+def directory(raw: Any, name: str) -> str:
+    """An absolute path from the request, resolved: the program sends only local paths that exist (SPEC rule 7)."""
+    return _dir(raw, name)
+
+
 def _dir(raw: Any, name: str) -> str:
     if not isinstance(raw, str) or not raw or not os.path.isabs(raw):
         raise PackError("bad_request", f"{name} is not an absolute path")
@@ -102,10 +107,15 @@ class TrainRequest:
     memory_cap_bytes: int | None
 
 
-def train_request(req: dict[str, Any]) -> TrainRequest:
+def base_of(req: dict[str, Any]) -> tuple[str, str, str]:
+    """The request's base: (repo_id, revision, local folder), checked. Shared by `train` and `merge`."""
     base = req.get("base")
+    # `base: null` is how a base-free method is sent (SPEC, train.start): a method that needs one ends
+    # base_missing, the code the protocol names for it, not a generic failure. Any other non-object is malformed.
+    if base is None:
+        raise PackError("base_missing", "this method needs a base model and the request names none")
     if not isinstance(base, dict):
-        raise PackError("bad_request", "base is missing")
+        raise PackError("bad_request", "base is not an object")
     repo_id, revision = base.get("repo_id"), base.get("revision")
     # The adapter names its base by these (Wedge checks adapter_config.json against repo_id), never by the local
     # folder it was loaded from.
@@ -116,6 +126,19 @@ def train_request(req: dict[str, Any]) -> TrainRequest:
     base_path = _dir(base.get("path"), "base.path")
     if not os.path.isdir(base_path) or not os.path.isfile(os.path.join(base_path, "config.json")):
         raise PackError("base_missing", "the base model folder is missing or has no config.json")
+    return repo_id, revision, base_path
+
+
+def memory_cap(req: dict[str, Any]) -> int | None:
+    cap = req.get("memory_cap_bytes")
+    if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0):
+        raise PackError("bad_request", "memory_cap_bytes is not a positive number")
+    return cap
+
+
+def train_request(req: dict[str, Any]) -> TrainRequest:
+    repo_id, revision, base_path = base_of(req)
+    base = req["base"]
     method = req.get("method")
     if method in REFUSED_METHODS or method not in METHODS:
         raise PackError("unsupported_method", f"this trainer does {' and '.join(METHODS)} only")
@@ -142,9 +165,7 @@ def train_request(req: dict[str, Any]) -> TrainRequest:
             inside = False
         if not inside or not os.path.isfile(os.path.join(resume_from, "trainer_state.json")):
             raise PackError("bad_request", "resume_from is not a checkpoint of this run")
-    cap = req.get("memory_cap_bytes")
-    if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0):
-        raise PackError("bad_request", "memory_cap_bytes is not a positive number")
+    cap = memory_cap(req)
     attempt = req.get("attempt", 1)
     params = base.get("params_b")
     return TrainRequest(

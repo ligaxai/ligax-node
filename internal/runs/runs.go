@@ -66,6 +66,9 @@ type Manager struct {
 	Memory     func() (total, available uint64, ok bool)
 	Free       func(dir string) *uint64
 	ReservePct int
+	// Reserve, when set, is the reserve the machine's policy file asks for now (policy.File.ReservePct), read at
+	// each use so a change takes effect without a restart; 0 from it means ReservePct (heartbeat.go).
+	Reserve func() int
 	// Limits is the machine's own policy as it is now (nil: no limits).
 	Limits func() *protocol.Limits
 	Paused func() bool
@@ -185,6 +188,9 @@ type record struct {
 	StopOrder string `json:"stop_order,omitempty"`
 	// Ended: its last report is queued. A restart then waits for Wedge to take it, never runs it again.
 	Ended bool `json:"ended,omitempty"`
+	// Build is a build.start being carried out (build.go); nil for a training. Args then holds its job_id,
+	// attempt, engine and base, so every step a run and a build share reads them from one place.
+	Build *protocol.BuildStart `json:"build,omitempty"`
 }
 
 type savedAdapter struct {
@@ -214,13 +220,19 @@ func (m *Manager) init() {
 // Start takes a train.start that checked out. It returns a refusal code, or "" when the run was taken:
 // its reports then say how it goes, the first one carrying the order's id.
 func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainStart) string {
+	return m.start(ctx, record{OrderID: orderID, Args: a})
+}
+
+// start takes a run, a training or a build (StartBuild), once every reason to refuse it is ruled out.
+func (m *Manager) start(ctx context.Context, rec record) string {
 	m.init()
+	a := rec.Args
 	if code := m.refusal(a); code != "" {
 		return code
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cur != nil || m.chore != "" || m.fetch == baseName(a.Base) {
+	if m.cur != nil || m.chore != "" || fetching(m.fetch, a.Base) {
 		return CodeBusy
 	}
 	// Taken last, after every other reason to refuse, so a refusal never holds the lock; and here rather than
@@ -228,7 +240,6 @@ func (m *Manager) Start(ctx context.Context, orderID string, a protocol.TrainSta
 	if code := m.takeTrainLock("run"); code != "" {
 		return code
 	}
-	rec := record{OrderID: orderID, Args: a}
 	if err := m.saveRecord(&rec); err != nil {
 		m.TrainLock.Drop() // nothing trained: the turn rule does not start
 		m.Log.Error("run not taken: its record cannot be written", "error", err.Error())
@@ -249,7 +260,7 @@ func (m *Manager) Refusal(a protocol.TrainStart) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// The base being downloaded is not whole yet, and the run would fetch into the same folder.
-	if m.cur != nil || m.chore != "" || m.fetch == baseName(a.Base) {
+	if m.cur != nil || m.chore != "" || fetching(m.fetch, a.Base) {
 		return CodeBusy
 	}
 	return ""
@@ -718,7 +729,7 @@ func (m *Manager) guardFor(a *active) *guard.Guard {
 		return nil
 	}
 	return &guard.Guard{
-		ReservePct: m.ReservePct,
+		ReservePct: m.reservePct(),
 		Read: func() (uint64, uint64, bool) {
 			total, avail, ok := m.Memory()
 			return avail, total, ok
@@ -756,10 +767,7 @@ func (m *Manager) idleCap() int64 {
 }
 
 func (m *Manager) capFor(total, avail uint64) int64 {
-	pct := m.ReservePct
-	if pct <= 0 || pct >= 100 {
-		pct = guard.DefaultReservePct
-	}
+	pct := m.reservePct()
 	// A further 5% stays free above the guard's line, so a trainer at its cap is not stopped by the guard.
 	keep := total / 100 * uint64(min(pct+5, 99))
 	if avail <= keep {

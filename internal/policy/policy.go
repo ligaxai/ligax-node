@@ -12,6 +12,8 @@
 //	other_models: my-llm=http://127.0.0.1:8001/health, vision=http://127.0.0.1:8002/v1/models
 //	# a second LigaX program on this machine (a dev one beside production) trains only when this one does not
 //	box_train_lock: /var/lib/ligax-node-box/train.lock
+//	# keep more of the memory free for the machine's own programs than LigaX's 20%
+//	memory_reserve_pct: 30
 package policy
 
 import (
@@ -83,7 +85,17 @@ type File struct {
 	// Only the administrator's file sets it, never Wedge or the environment: what decides whether this
 	// machine trains twice at once must not be steerable from outside it.
 	BoxTrainLock string
+	// ReservePct is the share of memory the memory guard keeps free for the machine's own programs, when the
+	// administrator wants more than LigaX's own (guard.DefaultReservePct); 0: LigaX's own. Never less: the file
+	// only restricts.
+	ReservePct int
 }
+
+// Reserve bounds: never below LigaX's own reserve (the file only restricts), and never so high nothing runs.
+const (
+	minReservePct = 20 // guard.DefaultReservePct; not imported, so this package stays free of the guard's
+	maxReservePct = 90
+)
 
 // Effective is the limits this machine works under now: the file's, and no training while the box training
 // lock it names cannot be used (lockProblem says why, in words that may be sent to LigaX; "" when there is
@@ -190,6 +202,7 @@ func ParseFile(text []byte) (*File, error) {
 	var lim protocol.Limits
 	var others []Other
 	lock := ""
+	reserve := 0
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(bytes.NewReader(text))
 	for n := 1; sc.Scan(); n++ {
@@ -240,15 +253,22 @@ func ParseFile(text []byte) (*File, error) {
 				return nil, fmt.Errorf("line %d: box_train_lock: %v", n, err)
 			}
 			lock = p
+		case "memory_reserve_pct":
+			pct, err := strconv.Atoi(value)
+			if err != nil || pct < minReservePct || pct > maxReservePct {
+				return nil, fmt.Errorf("line %d: memory_reserve_pct must be a whole number from %d to %d", n,
+					minReservePct, maxReservePct)
+			}
+			reserve = pct
 		default:
-			return nil, fmt.Errorf(
-				"line %d: %s is not a setting (no_training, no_chat, memory_cap_gb, other_models, box_train_lock)", n, key)
+			return nil, fmt.Errorf("line %d: %s is not a setting (no_training, no_chat, memory_cap_gb, other_models, "+
+				"box_train_lock, memory_reserve_pct)", n, key)
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
-	f := &File{Others: others, BoxTrainLock: lock}
+	f := &File{Others: others, BoxTrainLock: lock, ReservePct: reserve}
 	if lim != (protocol.Limits{}) {
 		f.Limits = &lim
 	}

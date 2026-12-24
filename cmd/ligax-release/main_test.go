@@ -178,3 +178,55 @@ func TestAListSignedWithTwoKeysIsTakenByEitherKey(t *testing.T) {
 		t.Fatal("a signature by a key not given was wrapped")
 	}
 }
+
+// A pool list made with this tool is taken by the machine's pool reader; signed as a release list instead (no
+// -pool on msg), the same signature never wraps, nor would a machine take it.
+func TestAPoolListRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	packs := filepath.Join(dir, "pool-packs.json")
+	os.WriteFile(packs, []byte(`[{"engine":"train-decision","version":"0.1.0","target":"linux-amd64-cuda13","spec":1,
+	  "image":"sha256:`+strings.Repeat("d", 64)+`"}]`), 0o644)
+	now := time.Date(2027, 1, 11, 9, 0, 0, 0, time.UTC)
+	var listed bytes.Buffer
+	if err := pool([]string{"-serial", "7", "-packs", packs}, &listed, now); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "pool-list.json")
+	os.WriteFile(path, listed.Bytes(), 0o644)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	key := protocol.B64.EncodeToString(pub)
+	sign := func(isPool bool) string {
+		args := []string{"-list", path}
+		if isPool {
+			args = append([]string{"-pool"}, args...)
+		}
+		var m bytes.Buffer
+		if err := msg(args, &m); err != nil {
+			t.Fatal(err)
+		}
+		raw := filepath.Join(dir, "sig.bin")
+		os.WriteFile(raw, ed25519.Sign(priv, m.Bytes()), 0o600)
+		return raw
+	}
+	var sigOut bytes.Buffer
+	if err := sig([]string{"-pool", "-list", path, "-key", key, "-raw", sign(true)}, &sigOut); err != nil {
+		t.Fatal(err)
+	}
+	l, err := release.VerifyPool(listed.Bytes(), sigOut.Bytes(), []ed25519.PublicKey{pub}, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.Serial != 7 || len(l.Packs) != 1 || l.Packs[0].Engine != "train-decision" {
+		t.Fatalf("pool list %+v", l)
+	}
+	if err := sig([]string{"-pool", "-list", path, "-key", key, "-raw", sign(false)}, &bytes.Buffer{}); err == nil {
+		t.Fatal("a release list signature was wrapped as a pool list's")
+	}
+
+	// A native pack never makes a pool list.
+	os.WriteFile(packs, []byte(`[{"engine":"train-decision","version":"0.1.0","target":"darwin-arm64-metal","spec":1,
+	  "archive":"train-decision-0.1.0-darwin-arm64-metal.tar.gz"}]`), 0o644)
+	if err := pool([]string{"-serial", "8", "-packs", packs}, &bytes.Buffer{}, now); err == nil {
+		t.Fatal("a native pack made a pool list")
+	}
+}

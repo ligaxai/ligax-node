@@ -166,3 +166,38 @@ func TestALockThatCannotBeUsedMeansNoTraining(t *testing.T) {
 		t.Fatal("the file's own limits were changed")
 	}
 }
+
+// The administrator may keep more memory free than LigaX's own reserve, never less: the file only restricts.
+func TestMemoryReservePct(t *testing.T) {
+	cases := []struct {
+		text string
+		want int    // the reserve read, when it parses
+		err  string // a part of the error, when it does not
+	}{
+		{"memory_reserve_pct: 30", 30, ""},
+		{"memory_reserve_pct: 20", 20, ""},
+		{"memory_reserve_pct: 90", 90, ""},
+		{"no_chat: true", 0, ""}, // not set: LigaX's own
+		{"memory_reserve_pct: 10", 0, "from 20 to 90"},
+		{"memory_reserve_pct: 95", 0, "from 20 to 90"},
+		{"memory_reserve_pct: 25.5", 0, "whole number"},
+		{"memory_reserve_pct: many", 0, "whole number"},
+		{"memory_reserve_pct: 30\nmemory_reserve_pct: 40", 0, "set twice"},
+	}
+	for _, c := range cases {
+		f, err := ParseFile([]byte(c.text))
+		if c.err != "" {
+			if err == nil || !strings.Contains(err.Error(), c.err) {
+				t.Errorf("%q: err = %v, want %q", c.text, err, c.err)
+			}
+			continue
+		}
+		if err != nil || f.ReservePct != c.want {
+			t.Errorf("%q: reserve = %+v, %v; want %d", c.text, f, err, c.want)
+		}
+	}
+	// It limits nothing else: a file with only a reserve has no limits.
+	if lim, err := Parse([]byte("memory_reserve_pct: 30")); err != nil || lim != nil {
+		t.Fatalf("limits = %+v, %v", lim, err)
+	}
+}

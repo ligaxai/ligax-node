@@ -6,6 +6,9 @@
 //	LIGAX_PACK='["python3","-m","train_mlx"]' \
 //	LIGAX_PACK_BASE='{"repo_id":"Qwen/Qwen3-0.6B","revision":"…","path":"/models/qwen3-0.6b","params_b":0.6}' \
 //	go test ./engine/conformance -run TestPack -v -timeout 60m
+//
+// A trainer that is not a chat LoRA (train-decision) names its method, its own dataset and, for a trainer that
+// uses no base, LIGAX_PACK_BASE_FREE=1; see TestPack for every variable.
 package conformance
 
 import (
@@ -61,7 +64,26 @@ type Options struct {
 	ExpectNoGPU bool
 	// WorkDir holds datasets and outputs. Default a new temporary folder.
 	WorkDir string
+	// Method is the training method every train request names. Default "lora".
+	Method string
+	// Dataset, when set, is a file of the trainer's own data, sent in place of the suite's chat dataset (a
+	// decision trainer reads one train bundle, not chat lines). It is copied into WorkDir with every
+	// CanaryPlaceholder in it replaced by the run's canary, so the privacy checks still look for training text: a
+	// dataset without the placeholder leaves them nothing to find.
+	Dataset string
+	// BaseFree says Method uses no base (LightGBM in train-decision): train requests send "base": null, as the
+	// program does for a train.start whose base is null, and a self-test that proved train may give
+	// train_up_to_b null, since a pack that proved only base-free trainers trained no base. A number there is
+	// still checked against Base. Base may then be empty: the self-test is sent no bases.
+	BaseFree bool
+	// Stepless says Method trains in one fit with no steps to report (LightGBM): the stop check stops it at its
+	// first training progress instead of after a finished step. Rule 4's "after a step" is about having
+	// something to checkpoint, and a trainer with no steps has none (it must not be resumable).
+	Stepless bool
 }
+
+// CanaryPlaceholder is the text in Options.Dataset that is replaced by the run's canary.
+const CanaryPlaceholder = "${LIGAX_CANARY}"
 
 // Finding is one check's outcome.
 type Finding struct {
@@ -100,6 +122,21 @@ func freePort() int {
 }
 
 func (c *checker) maxParams() float64 { return c.o.Base.ParamsB }
+
+func (c *checker) method() string {
+	if c.o.Method != "" {
+		return c.o.Method
+	}
+	return "lora"
+}
+
+// base is what a train request sends as its base: null for a base-free method.
+func (c *checker) base() any {
+	if c.o.BaseFree {
+		return nil
+	}
+	return c.o.Base
+}
 
 func (c *checker) pass(check string) { c.r = append(c.r, Finding{Check: check, OK: true}) }
 
@@ -143,11 +180,15 @@ func Verify(ctx context.Context, o Options) Report {
 			c.trainNoGPU(ctx, dataset)
 			c.unknownSetting(ctx, dataset)
 			c.pass("stop and resume: skipped, no GPU (expected)")
+			if len(d.Builds) > 0 {
+				c.pass("merge: skipped, no GPU (expected)")
+			}
 			break
 		}
-		c.train(ctx, d, dataset)
+		adapter := c.train(ctx, d, dataset)
 		c.unknownSetting(ctx, dataset)
 		c.stopAndResume(ctx, d, dataset)
+		c.merge(ctx, d, adapter)
 	case engine.KindServe:
 		c.serve(ctx)
 	}
@@ -265,6 +306,12 @@ func (c *checker) describe(ctx context.Context) (engine.Describe, bool) {
 	case len(d.AdapterFormats) == 0:
 		c.fail("describe", "no adapter formats")
 	default:
+		for _, k := range d.Builds {
+			if !engine.BuildKinds[k] || d.Kind != engine.KindTrain {
+				c.fail("describe", "builds names %q: only a trainer builds, and only merged or compact", k)
+				return d, false
+			}
+		}
 		for _, fm := range d.AdapterFormats {
 			if !engine.AdapterFormats[fm] {
 				c.fail("describe", "adapter format %q is not in SPEC", fm)
@@ -278,7 +325,11 @@ func (c *checker) describe(ctx context.Context) (engine.Describe, bool) {
 }
 
 func (c *checker) selftest(ctx context.Context, d engine.Describe) {
-	req := map[string]any{"v": 1, "bases": []Base{c.o.Base}, "agent_message_tokens": 3000,
+	bases := []Base{c.o.Base}
+	if c.o.BaseFree && c.o.Base.RepoID == "" {
+		bases = []Base{} // a base-free trainer checked with no base at all
+	}
+	req := map[string]any{"v": 1, "bases": bases, "agent_message_tokens": 3000,
 		"memory_cap_bytes": c.o.MemoryCap}
 	if c.o.Socket != "" && d.Kind == engine.KindServe {
 		req["socket"] = c.o.Socket // where it answers while it measures
@@ -335,8 +386,11 @@ func (c *checker) selftest(ctx context.Context, d engine.Describe) {
 		c.fail("selftest", "train_up_to_b is set but train was not proved")
 	case !proved["run"] && (res.RunUpToB != nil || res.FirstWordMS != nil):
 		c.fail("selftest", "run_up_to_b or first_word_ms is set but run was not proved")
-	case proved["train"] && (res.TrainUpToB == nil || *res.TrainUpToB <= 0):
+	case proved["train"] && !c.o.BaseFree && (res.TrainUpToB == nil || *res.TrainUpToB <= 0):
 		c.fail("selftest", "proved train but train_up_to_b is empty")
+	case proved["train"] && c.o.BaseFree && res.TrainUpToB != nil && *res.TrainUpToB <= 0:
+		// null: only base-free trainers were proved. A number is a base it trained, so it must be one.
+		c.fail("selftest", "train_up_to_b must be null or a base size over 0")
 	case proved["run"] && (res.RunUpToB == nil || *res.RunUpToB <= 0):
 		c.fail("selftest", "proved run but run_up_to_b is empty")
 	case proved["run"] && (res.FirstWordMS == nil || *res.FirstWordMS <= 0):
@@ -351,6 +405,16 @@ func (c *checker) selftest(ctx context.Context, d engine.Describe) {
 func (c *checker) dataset() string {
 	dir := filepath.Join(c.o.WorkDir, "data")
 	_ = os.MkdirAll(dir, 0o755)
+	if c.o.Dataset != "" {
+		raw, err := os.ReadFile(c.o.Dataset)
+		if err != nil {
+			c.fail("dataset", "could not read %s: %v", c.o.Dataset, err)
+			return c.o.Dataset // the train checks then fail on the pack's own refusal
+		}
+		p := filepath.Join(dir, filepath.Base(c.o.Dataset))
+		_ = os.WriteFile(p, bytes.ReplaceAll(raw, []byte(CanaryPlaceholder), []byte(c.canary)), 0o644)
+		return p
+	}
 	var b strings.Builder
 	for i := 0; i < 16; i++ {
 		row := map[string]any{"messages": []map[string]string{
@@ -374,42 +438,131 @@ func (c *checker) trainReq(dataset, out string, settings map[string]any, resume 
 	if settings == nil {
 		settings = map[string]any{}
 	}
-	return map[string]any{"v": 1, "job_id": "conformance", "attempt": 1, "base": c.o.Base, "method": "lora",
+	return map[string]any{"v": 1, "job_id": "conformance", "attempt": 1, "base": c.base(), "method": c.method(),
 		"settings": settings, "dataset_path": dataset, "held_out_path": nil, "output_dir": out,
 		"resume_from": resume, "memory_cap_bytes": c.o.MemoryCap, "a_field_from_the_future": true}
 }
 
-func (c *checker) train(ctx context.Context, d engine.Describe, dataset string) {
+// train runs one training and returns the adapter it wrote, for the merge check (nil when it failed).
+func (c *checker) train(ctx context.Context, d engine.Describe, dataset string) *engine.Adapter {
 	f, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-train"), nil, nil), nil)
 	if err != nil {
 		c.fail("train", "could not start: %v", err)
-		return
+		return nil
 	}
 	if !c.rules("train", f) {
-		return
+		return nil
 	}
 	if f.final.T != engine.EvResult {
 		c.fail("train", "ended with %s %s: %s", f.final.T, f.final.Code, f.final.Message)
-		return
+		return nil
 	}
 	var res struct {
 		Adapter engine.Adapter `json:"adapter"`
 	}
 	if f.final.Decode(&res) != nil || !contains(d.AdapterFormats, res.Adapter.Format) {
 		c.fail("train", "the adapter's format is missing or not one describe named")
-		return
+		return nil
 	}
 	for _, name := range res.Adapter.Files {
 		if _, err := os.Stat(filepath.Join(res.Adapter.Dir, name)); err != nil {
 			c.fail("train", "adapter file %s is missing", name)
-			return
+			return nil
 		}
 	}
 	if len(res.Adapter.Files) == 0 {
 		c.fail("train", "the adapter lists no files")
-		return
+		return nil
 	}
 	c.pass("train")
+	return &res.Adapter
+}
+
+// mergeReq is a merge of the trained adapter into the check's base.
+func (c *checker) mergeReq(kind string, adapter *engine.Adapter, out string) map[string]any {
+	_ = os.MkdirAll(out, 0o755)
+	return map[string]any{"v": 1, "job_id": "conformance.build-" + kind, "attempt": 1, "kind": kind, "base": c.o.Base,
+		"adapter": map[string]any{"format": adapter.Format, "dir": adapter.Dir}, "output_dir": out,
+		"memory_cap_bytes": c.o.MemoryCap, "a_field_from_the_future": true}
+}
+
+// buildFile is a file a build may store (internal/runs buildName): weights, config, tokenizer, or one GGUF.
+func buildFile(kind, name string) bool {
+	ok := name != "" && !strings.ContainsAny(name, `/\`) && !strings.HasPrefix(name, ".")
+	ext := filepath.Ext(name)
+	if kind == "compact" {
+		return ok && ext == ".gguf"
+	}
+	return ok && (ext == ".safetensors" || ext == ".json" || ext == ".txt" || ext == ".model" || ext == ".jinja")
+}
+
+// merge checks a trainer's merge verb for each kind describe lists: one final
+// event, the output format the kind makes, every named file present, plain and of a kind a build may store, and
+// at least one weights file. A kind it does not list, and one that does not exist, must be refused by name.
+func (c *checker) merge(ctx context.Context, d engine.Describe, adapter *engine.Adapter) {
+	if len(d.Builds) == 0 {
+		return // no merge verb: nothing to check
+	}
+	if adapter == nil {
+		c.fail("merge", "no trained adapter to merge (train failed)")
+		return
+	}
+	for _, kind := range d.Builds {
+		check := "merge " + kind
+		f, err := c.run(ctx, "merge", c.mergeReq(kind, adapter, filepath.Join(c.o.WorkDir, "out-merge-"+kind)), nil)
+		if err != nil {
+			c.fail(check, "could not start: %v", err)
+			continue
+		}
+		if !c.rules(check, f) {
+			continue
+		}
+		var res struct {
+			Output engine.Adapter `json:"output"`
+		}
+		if f.final.T != engine.EvResult || f.final.Decode(&res) != nil {
+			c.fail(check, "ended with %s %s: %s", f.final.T, f.final.Code, f.final.Message)
+			continue
+		}
+		if res.Output.Format != engine.BuildOutput[kind] || len(res.Output.Files) == 0 {
+			c.fail(check, "the output's format must be %s, with its files listed", engine.BuildOutput[kind])
+			continue
+		}
+		weights, bad := false, ""
+		for _, name := range res.Output.Files {
+			fi, err := os.Lstat(filepath.Join(res.Output.Dir, name))
+			switch {
+			case !buildFile(kind, name):
+				bad = name + " is not a file a build may store"
+			case err != nil || !fi.Mode().IsRegular():
+				bad = name + " is missing or not a plain file"
+			}
+			weights = weights || strings.HasSuffix(name, ".safetensors") || strings.HasSuffix(name, ".gguf")
+		}
+		if bad == "" && !weights {
+			bad = "no weights file"
+		}
+		if bad != "" {
+			c.fail(check, "%s", bad)
+			continue
+		}
+		c.pass(check)
+	}
+	want := engine.CodeBadInput
+	kind := "a_kind_nobody_knows"
+	if !contains(d.Builds, "compact") {
+		kind, want = "compact", "unsupported_kind" // listed nowhere here: refused by name, before any work
+	}
+	f, err := c.run(ctx, "merge", c.mergeReq(kind, adapter, filepath.Join(c.o.WorkDir, "out-merge-refused")), nil)
+	switch {
+	case err != nil:
+		c.fail("merge refused", "could not start: %v", err)
+	case !c.rules("merge refused", f):
+	case f.final.T != engine.EvError || f.final.Code != want:
+		c.fail("merge refused", "a merge of %s must end with %s, got %s %s", kind, want, f.final.T, f.final.Code)
+	default:
+		c.pass("merge refused")
+	}
 }
 
 // trainNoGPU: with no GPU to use, a GPU build's train ends with no_gpu, keeping every rule on the way.
@@ -453,8 +606,9 @@ func (c *checker) stopAndResume(ctx context.Context, d engine.Describe, dataset 
 	var stoppedAt time.Time
 	f, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-stop"), nil, nil),
 		func(r *engine.Run, e engine.Event) {
-			// After a finished step: before the first one a trainer has nothing to checkpoint (SPEC rule 4).
-			if stoppedAt.IsZero() && e.T == engine.EvProgress && e.State == "training" && e.Step != nil {
+			// After a finished step: before the first one a trainer has nothing to checkpoint (SPEC rule 4). A
+			// stepless trainer has no step to wait for, and nothing to checkpoint at all.
+			if stoppedAt.IsZero() && e.T == engine.EvProgress && e.State == "training" && (e.Step != nil || c.o.Stepless) {
 				stoppedAt = time.Now()
 				r.Stop()
 			}
@@ -488,6 +642,10 @@ func (c *checker) stopAndResume(ctx context.Context, d engine.Describe, dataset 
 	}
 	c.pass("stop")
 	if !d.Resumable {
+		return
+	}
+	if c.o.Stepless {
+		c.fail("resume", "a stepless trainer has no step to resume from: describe must say resumable false")
 		return
 	}
 	var ck struct {

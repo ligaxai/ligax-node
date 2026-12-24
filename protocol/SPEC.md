@@ -176,7 +176,11 @@ Wedge drops a machine still waiting after an hour.
  "on_mains": true, "list_serial": 42, "release_problem": "update_needed",
  "fetching": {"repo_id": "…", "revision": "…", "bytes_done": 1048576, "bytes_total": 3758096384} | null,
  "update": {"to": "0.1.7", "state": "downloading", "since": "2027-01-20T12:00:00Z"},
- "packs": [{"engine": "train-torch", "version": "0.5.1", "target": "linux-amd64-cuda13"}]}
+ "packs": [{"engine": "train-torch", "version": "0.5.1", "target": "linux-amd64-cuda13"}],
+ "memory_reserve_pct": 20,
+ "serve_memory": {"room_bytes": 64424509440, "committed_bytes": 21474836480, "exclusive": false},
+ "engines": [{"engine": "serve-vllm", "kind": "serve", "serves": ["peft-safetensors"], "serves_base": true},
+             {"engine": "train-torch", "kind": "train", "builds": ["merged"]}]}
 ```
 
 `readings`, `models`, `bases` and `self_test` have the shapes of the same fields in Wedge's machines contract
@@ -202,6 +206,29 @@ back with `update_failed` (a failed download is not shown). Left out otherwise. 
 engine, as the list names them (R1.4's engine ↔ hardware table is checked against them); left out by a build
 that uses no list, or when the list gives this machine none. Both are new optional fields: a Wedge that does not
 read them ignores them.
+`memory_reserve_pct`, `serve_memory` and `engines` (optional, from 0.2) say what Wedge used to assume about a
+machine; each is left out when there is nothing to say, and a Wedge that does not read them ignores them:
+
+- `memory_reserve_pct` is the share of the machine's memory its memory guard keeps free for everyone else: LigaX's
+  own 20, or more where the machine's policy file says so (`memory_reserve_pct`, a whole number from 20 to 90; it
+  can only raise it). A training here never takes it, and the room for model servers is worked out from it. A
+  machine that leaves it out reserves 20.
+- `serve_memory` is the room the machine keeps for model servers and what declared servers take of it
+  ("Several model servers" below). `room_bytes` is its memory less (`memory_reserve_pct` + 5)%, within the policy's
+  `memory_cap_bytes`; `committed_bytes` is the sum of the declared servers' `memory_bytes`, stopped ones included
+  (they keep their place); `exclusive` (left out when false) says a server made by `adapter.load` alone runs and
+  takes the whole machine. Left out when the machine cannot read its memory: it then serves one base at a time.
+- `engines` is one line per pack the machine can use: `{"engine", "kind": "train" | "serve"}`, with `serves` (the
+  adapter formats a serve pack serves, `adapter.load`), `serves_base` (it serves a base with no adapter,
+  `model.serve` with `base_chat`) and `builds` (the `build.start` kinds a trainer makes here: `merged`, `compact`),
+  each left out when empty. A serve pack is listed only on a machine that serves. Wedge reads these instead of
+  naming packs itself, and sends no `build.start` of a kind no line lists.
+
+`models` (shape from `wedge-machines-v1`) is one row per model server. From 0.2 a machine may run several, one
+per base, and each row also carries `engine` (its serve pack), `base_chat` (whether the base itself answers chats)
+and, for a server declared with `model.serve`, `memory_bytes`. A row's `state` may now also be `idle`: declared,
+with nothing to serve yet (no adapter and no `base_chat`), so nothing is started. A machine with one server sends
+the row it always did, plus these fields.
 `200` → `{"protocol": 1, "orders": [SignedOrder], "next_seconds": 20, "release_serial": 42, "may_test": true}`. `release_serial`
 (optional) is the highest list serial Wedge holds: a machine below it fetches the list sooner. It is a hint;
 the machine takes only a list it fetched from the release address and checked itself. `may_test` (optional)
@@ -237,18 +264,21 @@ The order itself, every field required, no others allowed:
 
 | `action` | `args` |
 |---|---|
-| `train.start` | `{"job_id", "attempt", "engine", "base": Base, "method", "settings": {…}, "links": {"dataset": FileLink, "held_out": FileLink \| null}}` |
+| `train.start` | `{"job_id", "attempt", "engine", "base": Base \| null, "method", "settings": {…}, "links": {"dataset": FileLink, "held_out": FileLink \| null}}`. `base` is `null` for a method that uses no base (train-decision's `lightgbm`): nothing is fetched or mounted and the pack is sent `"base": null`. Only an explicit `null` means that; the field missing, or a base with no files, is refused `bad_order`. From 0.2 |
 | `train.stop` | `{"job_id", "attempt"}` |
 | `prepare` | `{"base": Base}`: fetch and check a base ahead of a run, a self-test or a model |
 | `model.start`, `model.stop`, `model.restart` | `{"name"}` |
 | `adapter.load` | `{"name", "base": {"repo_id", "revision"}, "format", "files": [{"name", "link", "sha256"}]}`: exactly the files of its format (`peft-safetensors`: `adapter_config.json`, `adapter_model.safetensors`; `mlx-lora`: `adapter_config.json`, `adapters.safetensors`; `gguf-lora`: one `.gguf` file). `name` is what a chat asks for (`model`): letters, digits, `.`, `_`, `-`, at most 128 |
 | `adapter.unload` | `{"name"}` |
+| `model.serve` | `{"base": {"repo_id", "revision"}, "engine", "memory_bytes", "base_chat"}`: declare (or change) the server for one base, with the memory its pack may take (`memory_bytes`, 1 or more, from Wedge's catalogue) and whether the base itself answers chats by its repo id with no adapter (`base_chat`, a JSON boolean). `engine` is the serve pack (`serve-vllm`). From 0.2 ("Several model servers") |
+| `model.unserve` | `{"name"}`: the base's repo id. Stop the base's server and forget it, declared or made by loads; its adapters' files stay. From 0.2 |
 | `adapter.delete` | `{"name"}`: unload it if loaded, delete its files, and report `deleted` |
+| `build.start` | `{"job_id", "attempt", "engine", "kind", "base": Base, "adapter": {"format", "files": [{"name", "link", "sha256"}]}}`: merge a trained adapter into its base and store the result ("Builds" below). `kind` is `merged` or `compact`; `adapter.format` is `peft-safetensors` only, with exactly its two files. From 0.2 |
 | `recheck` | `{}` |
 | `update` | `{"version", "link", "sha256"}`. Checked against the signed release list: the hash and archive name come from it, and the archive is fetched from the release address, never from `link` ([`docs/release-list.md`](../docs/release-list.md), "The `update` order"). Carried out from 0.1.6, not on Windows |
 | `remove` | `{}`. The machine stops everything, deletes its key and LigaX's files, and stops asking |
 
-`Base` is `{"repo_id", "revision", "files": [{"name", "link", "sha256"}]}`: 1 to 64 files, each name a plain
+`Base` is `{"repo_id", "revision", "files": [{"name", "link", "sha256"}]}` (`null` only in `train.start`): 1 to 64 files, each name a plain
 file name (letters, digits, `.`, `_`, `-`; no path) ending in `.safetensors`, `.json`, `.txt`, `.model` or
 `.jinja`, no name twice, and at least one `.safetensors` file. No pickled weights (R5.4). `FileLink` is
 `{"link", "sha256"}`. A run's events and uploads go to Wedge, not to storage (Reports, Uploads below).
@@ -289,10 +319,12 @@ Refusal codes: `bad_encoding`, `bad_signature`, `bad_order`, `bad_version`, `wro
 ```json
 {"protocol": 1, "order_id": "…", "job_id": "j-1", "attempt": 2, "state": "training", "progress": 42,
  "message": "…", "metrics": [{"step": 10, "loss": 1.9}], "usage": {"gpu_seconds": 512},
- "adapter": {"format": "peft-safetensors", "files": [{"name", "size", "sha256"}]} | null}
+ "adapter": {"format": "peft-safetensors", "files": [{"name", "size", "sha256"}]} | null,
+ "output": {"kind": "merged", "format": "merged-safetensors", "files": [{"name", "size", "sha256"}]}}
 ```
 
-`state` is one of `preparing`, `training`, `saving`, `uploading`, `done`, `failed`, `stopped`, and for
+`output` (from 0.2) is set only on a build's `done` report, never with `adapter`, and is left out otherwise.
+`state` is one of `preparing`, `training`, `building` (a build's merge, from 0.2), `saving`, `uploading`, `done`, `failed`, `stopped`, and for
 `adapter.delete` `deleted`. An `update` is reported once it is settled: `done` by the new build when its health
 check passes, or `refused` with `update_failed` (the build failed: Wedge does not retry that version there by
 itself) or `update_download_failed` (it never reached the build: Wedge may try again with a new order after an
@@ -326,6 +358,61 @@ The memory guard does not wait for the trainer to save: it removes the container
 ends `failed` with code `interrupted`, which Wedge starts again like any interrupted run, as a new attempt from the
 start (the attempt's files, its checkpoint too, are deleted as for any last report).
 
+## Several model servers
+
+From 0.2 a machine runs several model servers at once, **one per base** (kept by repo id, which is what a chat
+names), each started and stopped by orders.
+
+- **A declared server** comes from `model.serve` and lives until `model.unserve`. Its pack is held to its
+  `memory_bytes` (the pack's `memory_cap_bytes`). It is refused `no_memory` when the declared servers'
+  `memory_bytes` together, its own included and stopped servers counted, would pass `serve_memory.room_bytes`; a
+  machine that cannot read its memory takes one server at a time (a second is refused `no_memory`). `model.serve` sent again changes the server in
+  place: a new `memory_bytes` or `engine`, or a change in whether it has anything to serve, restarts that server
+  alone; only `base_chat` changing on a running server restarts nothing. A server stopped by `model.stop` stays
+  stopped. `adapter.load` for a declared base adds the adapter to that server and restarts it alone.
+- **A server made by `adapter.load` alone** (no `model.serve` for its base) is what a machine before 0.2 ran: it has
+  no budget and takes the whole machine (`exclusive`), so while it runs, a load or `model.serve` for any other
+  base is refused `other_base`, and it is refused `other_base` beside declared servers. It goes with its last
+  adapter, as before. `model.serve` for its own base turns it into a declared server.
+- `model.serve` refusals: `no_engine` (no such serve pack here, the engine does not start `serve-`, `base_chat`
+  for a pack that cannot serve a base alone, or the base's server holds adapters that pack does not serve),
+  `base_missing` (send `prepare` first: `model.serve` fetches nothing), `no_memory`, `other_base` (an exclusive
+  server is in the way, or this machine serves another revision of the same repo id), `no_chat`, `paused`,
+  `busy`, and the release list's codes. `model.unserve` is refused `no_such_model` for a base this machine does
+  not serve. Both are reported `done` once taken; the heartbeat's `models` says when a server is up.
+- **Chats are routed by `model`:** to the server whose base holds the adapter of that name, or, for a base's repo
+  id, to that base's server when it has `base_chat`. An adapter name is on one server only (`adapter.load` for a
+  name another base holds is refused `other_base`). A `model` no server answers to ends with `not_serving`, as
+  before.
+- Each server has its own socket and container; one server's crash or restart never stops another's chats.
+- `model.start`, `model.stop` and `model.restart` name the base's repo id, as before, and act on that server only.
+
+## Builds
+
+From 0.2 `build.start` merges a trained adapter into its base and stores the result, what Wedge's "Full"
+(`merged`) and "Compact" (`compact`) builds make. It is a **run**, carried out like a
+`train.start`:
+
+- It is taken or refused the same way, before the order is logged: `busy` (a run or build is here, or the box
+  training lock is another program's), `no_engine` (no trainer on this machine lists that `kind` in its
+  `engines[].builds`), `no_training`, `paused`, `on_battery`, and the release list's codes.
+- It takes the box training lock for its whole run, fetches the base and the adapter by link and hash, runs the
+  pack's `merge` verb ([`engine/SPEC.md`](../engine/SPEC.md)) in its container under the memory guard, and is
+  stopped by `train.stop` with its `job_id` and `attempt`. A build cut short by a restart merges again from the
+  start (a merge keeps no checkpoint); one that had finished only uploads.
+- Its reports are a run's, with `state` `preparing`, `building` (the merge), `uploading`, then `done`, `failed` or
+  `stopped`. Failure codes: `adapter_unavailable` (the adapter could not be fetched or is not mergeable),
+  `merge_failed`, `compact_unavailable` (the pack cannot make compact files), `base_model_unavailable`,
+  `out_of_memory`, `worker_unavailable` (no GPU), `upload_failed`, `runaway`, `interrupted`.
+- Its files go up through `uploads` like an adapter's: same body, same write-once links. A build stores at most
+  128 files, each at most 64 GiB, each a plain name ending in `.safetensors`, `.json`, `.txt`, `.model` or `.jinja`
+  (`merged`) or one `.gguf` file (`compact`). Wedge's `uploads` must accept these names and sizes for a build's
+  `job_id`.
+- The last `done` report carries `output` instead of `adapter`:
+  `{"kind": "merged", "format": "merged-safetensors", "files": [{"name", "size", "sha256"}]}`, with `format`
+  `merged-safetensors` for `merged` and `gguf` for `compact`. Wedge checks the stored files against it, as for an
+  adapter.
+
 ## Uploads
 
 Upload links are asked for when a run uploads, never carried in its order: a link made when a run is handed
@@ -342,8 +429,32 @@ was replaced cannot touch the next one's files. A file stored once cannot be sen
 run. `409 attempt_superseded` as for reports; `422 invalid` for a file the format does not have or one over
 its size limit.
 
+A training run's files are plain names ending in `.safetensors` or `.json`, plus `model.txt` for format
+`decision-lightgbm` (engine/SPEC.md "Adapter formats"); the program refuses any other name before it asks, and
+Wedge's `uploads` must accept these for a decision run's `job_id`.
+
 The program checks every link in the answer against the same bucket list as order links (`bad_link`): the answer
 is not a signed order, so this is what keeps a run's files from being sent anywhere else.
+
+## Pool channel
+
+Packs only LigaX's own machines run (first: `train-decision`) come in the pool list
+([`docs/release-list.md`](../docs/release-list.md), "The pool list"), and their images from the pool registry. A build
+asks for either only when it carries a pool registry (`-X main.poolRegistry=<host>/<path>`); a build without one
+never does. Both routes are gated the same way: Wedge answers `200` only to a machine it knows, approved and not
+removed, whose owner is LigaX, and `404` to everyone else, never `403`, so a customer's machine learns nothing from
+the answer. `404` also when the channel is not configured or nothing is published.
+
+`GET {release address}/pool/pool-list.json` and `GET {release address}/pool/pool-list.json.sig`, with the access
+token, are the pool list's two files, byte for byte. The machine checks them itself (the signature, its rules and
+dates); Wedge never signs or edits them.
+
+`POST {wedge}/machines/agent/v1/pool/registry-token`, with the access token: `{"protocol": 1}` →
+`200 {"registry": "<host>/<path>", "username": "oauth2accesstoken", "token": "…", "expires_at": "<RFC 3339>"}`,
+a token that reads only the pool registry, for at most 15 minutes. The machine refuses an answer whose `registry`
+is not the pool registry built into it, uses the token for one pull in a Docker client config of its own (a
+folder in its state folder, `0700`, deleted after the pull) and never logs or keeps it. Neither side writes the
+token to a log, a store or an order.
 
 ## Chat relays
 
@@ -399,6 +510,14 @@ The machine keeps a WebSocket to **each** relay in `relays`, at `GET {relay}/v1/
 A change that an older peer could misread is a new version (`/v2/…`, `"protocol": 2`, `"v": 2`); both versions are
 served until no machine on the old one is left. Adding an optional field is not a new version, except inside a
 signed order, where it is.
+
+**0.2 (several servers, builds, the heartbeat's new fields) is additive.** New fields in the heartbeat and in
+reports are optional and left out when empty. A signed order's `args` cannot gain a field, so 0.2 adds actions
+(`model.serve`, `model.unserve`, `build.start`) rather than changing `adapter.load`, whose shape and meaning are
+unchanged: a Wedge that never sends the new actions gets exactly the one-server machine it had. A program before
+0.2 answers a new action with the order check's `unknown_action` (not reported, as for any order that fails its
+checks); Wedge sends them only to a machine whose heartbeat carries `engines` (only a program that carries them out
+sends it), and a `build.start` only of a kind its `engines` list.
 
 Order format 2 replaced format 1 without serving both: no Wedge sent an order in format 1 and only test
 machines ran it, so they are installed again.

@@ -2,7 +2,10 @@
 
 LigaX's LoRA and QLoRA trainer for `ligax-node`: TRL + PEFT on PyTorch (D15), speaking [`engine/SPEC.md`](../../engine/SPEC.md).
 
-- **Verbs:** `describe`, `selftest` (proves `train` by training a few steps on each base, smallest first), `train`.
+- **Verbs:** `describe`, `selftest` (proves `train` by training a few steps on each base, smallest first), `train`,
+  and `merge` (a trained adapter folded into its 16-bit base and saved as safetensors, `merged`; or converted to one
+  q4_k_m GGUF file, `compact`, only where the image carries llama.cpp at `/opt/llama.cpp`, which `describe`'s
+  `builds` says). The base loads whole onto the GPU (`device_map={"": 0}`), never partly on the CPU.
 - **Methods:** `lora`, `qlora` (NVIDIA only). `full` and the PEFT initialisations with an open advisory are refused.
 - **Settings:** exactly Wedge's `TrainingSettings`: `epochs`, `learning_rate`, `max_seq_length`, `lora_rank`,
   `max_steps`, `train_on_responses_only`, `early_stopping_patience`. Anything else is `bad_request`.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,8 @@ def test_describe_names_what_it_trains() -> None:
     d = events[0]
     assert d["t"] == "describe" and d["kind"] == "train" and d["resumable"] is True
     assert d["adapter_formats"] == ["peft-safetensors"] and d["methods"] == ["lora", "qlora"]
+    # No llama.cpp beside the tests: compact is not claimed where it cannot be made.
+    assert d["builds"] == ["merged"]
 
 
 def test_train_writes_exactly_the_adapter_files_and_never_echoes_the_data(base: Path, tmp_path: Path) -> None:
@@ -139,6 +142,9 @@ def test_the_selftest_names_a_missing_gpu_and_an_old_driver_apart(
         ({"base": {"repo_id": "t/tiny", "revision": "r", "path": "/nowhere/at/all"}}, "base_missing"),
         ({"resume_from": "/tmp"}, "bad_request"),
         ({"base": {"repo_id": "../x", "revision": "r", "path": "/tmp"}}, "bad_request"),
+        # A base-free order sent to this base-using trainer by mistake ends with the code the SPEC names.
+        ({"base": None}, "base_missing"),
+        ({"base": "t/tiny"}, "bad_request"),
     ],
 )
 def test_bad_requests_end_with_one_named_error(base: Path, tmp_path: Path, over: dict, code: str) -> None:
@@ -357,3 +363,127 @@ def test_host_memory_running_out_is_out_of_memory() -> None:
     assert _is_oom(RuntimeError("DefaultCPUAllocator: not enough memory: you tried to allocate 1073741824 bytes."))
     assert _is_oom(torch.OutOfMemoryError("CUDA out of memory"))
     assert not _is_oom(ValueError("bad shape"))
+
+
+# --- merge ---------------------------------------------------------------------------------------------------------
+
+
+def adapter_for(base_dir: Path, folder: Path) -> Path:
+    """A LoRA adapter for the tiny base, as train writes one: its two files and nothing it needs from elsewhere."""
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM
+
+    model = get_peft_model(
+        AutoModelForCausalLM.from_pretrained(base_dir),
+        LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"], init_lora_weights=False),
+    )
+    model.save_pretrained(folder, safe_serialization=True)
+    return folder
+
+
+def merge_req(base_dir: Path, adapter_dir: Path, tmp: Path, **over: object) -> dict:
+    r = {
+        "v": 1,
+        "job_id": "j-1.build-merged",
+        "attempt": 1,
+        "kind": "merged",
+        "base": {"repo_id": "t/tiny", "revision": "0" * 40, "path": str(base_dir)},
+        "adapter": {"format": "peft-safetensors", "dir": str(adapter_dir)},
+        "output_dir": str(tmp / "out"),
+        "memory_cap_bytes": 1 << 30,
+        "from_the_future": 1,
+    }
+    r.update(over)
+    return r
+
+
+def test_merge_writes_the_merged_model_with_its_tokenizer_and_nothing_else(base: Path, tmp_path: Path) -> None:
+    from safetensors.torch import load_file
+
+    adapter = adapter_for(base, tmp_path / "adapter")
+    events, code, log = pack("merge", merge_req(base, adapter, tmp_path))
+    end = final(events)
+    assert code == 0 and end["t"] == "result", (end, log[-2000:])
+    out = end["output"]
+    assert out["format"] == "merged-safetensors" and sorted(os.listdir(out["dir"])) == out["files"]
+    assert "config.json" in out["files"] and "tokenizer.json" in out["files"]
+    assert all(re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(safetensors|json|txt|model|jinja)$", n) for n in out["files"])
+    weights = {}
+    for n in out["files"]:
+        if n.endswith(".safetensors"):
+            weights.update(load_file(str(Path(out["dir"]) / n)))
+    # Merged, not wrapped: no LoRA tensors are left, and the base's own weights changed where the adapter was.
+    assert weights and not any("lora_" in k for k in weights)
+    before = load_file(str(base / "model.safetensors"))
+    changed = [k for k in before if "q_proj" in k and not before[k].float().allclose(weights[k].float(), atol=1e-3)]
+    assert changed, "the adapter was not folded into the base"
+    progress = [e["progress"] for e in events if "progress" in e]
+    assert progress == sorted(progress) and progress[-1] == 100
+
+
+@pytest.mark.parametrize(
+    ("over", "code"),
+    [
+        ({"kind": "full"}, "bad_request"),
+        ({"adapter": {"format": "mlx-lora", "dir": "/"}}, "bad_request"),
+        ({"adapter": None}, "bad_request"),
+        ({"kind": "compact"}, "unsupported_kind"),  # no llama.cpp here
+    ],
+)
+def test_a_merge_that_cannot_be_made_ends_with_one_named_error(tmp_path: Path, over: dict, code: str) -> None:
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    (base_dir / "config.json").write_text("{}")
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    for n in ("adapter_config.json", "adapter_model.safetensors"):
+        (adapter / n).write_text("{}")
+    events, rc, _ = pack("merge", merge_req(base_dir, adapter, tmp_path, **over))
+    end = final(events)
+    assert rc == 1 and end["t"] == "error" and end["code"] == code, end
+
+
+def test_a_merge_of_a_base_that_is_not_here_says_base_missing(tmp_path: Path) -> None:
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    events, rc, _ = pack("merge", merge_req(tmp_path / "nowhere", adapter, tmp_path))
+    assert rc == 1 and final(events)["code"] == "base_missing"
+
+
+def test_an_adapter_folder_without_its_files_is_refused(tmp_path: Path) -> None:
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    (base_dir / "config.json").write_text("{}")
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text("{}")
+    events, rc, _ = pack("merge", merge_req(base_dir, adapter, tmp_path))
+    assert rc == 1 and final(events)["code"] == "bad_request"
+
+
+def test_the_base_goes_whole_onto_the_gpu_never_partly_on_the_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The device map is {"": 0} on a GPU (never a spill to the CPU), and absent without one."""
+    import torch
+    import transformers
+
+    from train_torch import merge
+    from train_torch.protocol import PackError, Stop
+
+    calls: list[dict] = []
+
+    def from_pretrained(path: str, **kw: object) -> None:
+        calls.append(kw)
+        raise PackError("stopped", "enough")  # the load is all this test looks at
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", staticmethod(from_pretrained))
+    r = merge.MergeRequest("j", "t/tiny", "r", str(tmp_path), "merged", str(tmp_path), str(tmp_path), None)
+    for cuda in (True, False):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda c=cuda: c)
+        monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=False: True)
+        monkeypatch.setattr(torch.version, "cuda", "13.0" if cuda else None)
+        with pytest.raises(PackError):
+            merge._merge(r, lambda *a, **k: None, Stop())
+    assert calls[0]["device_map"] == {"": 0}
+    assert "device_map" not in calls[1]

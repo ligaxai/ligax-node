@@ -150,7 +150,7 @@ func (m *Manager) Prepare(ctx context.Context, p protocol.Prepare) string {
 	if m.gone || m.chore != "" || m.fetch != "" {
 		return CodeBusy
 	}
-	if m.cur != nil && baseName(m.cur.rec.Args.Base) == baseName(p.Base) {
+	if m.cur != nil && m.cur.rec.Args.Base != nil && baseName(*m.cur.rec.Args.Base) == baseName(p.Base) {
 		return CodeBusy // the run is fetching it into the same folder: it is held once the run has it
 	}
 	fctx, cancel := context.WithCancel(ctx)
@@ -212,6 +212,10 @@ func (m *Manager) FetchingReport() json.RawMessage {
 
 // baseName is how a base is named while it downloads: its repo id and revision.
 func baseName(b protocol.BaseFiles) string { return b.RepoID + "@" + b.Revision }
+
+// fetching says whether fetch (the base being downloaded, "" for none) is the base of a run. A base-free run
+// (base null) fetches no base, so no download is ever its own: it never waits on one.
+func fetching(fetch string, b *protocol.BaseFiles) bool { return b != nil && fetch == baseName(*b) }
 
 // startChore marks a chore as going and gives it a context Forget can end. Called with m.mu held.
 func (m *Manager) startChore(ctx context.Context, what string) context.Context {
@@ -594,16 +598,27 @@ func (m *Manager) carriedRun() *SelfTest {
 	}
 	// Only a server that came up, with the pack the machine has now: one still starting may never be ready,
 	// and one of the pack before proves nothing about this one.
+	// Any ready server will do: each runs its own base on the same pack, and the proof is of the pack.
 	sv := m.sv()
+	type ready struct{ engine, ref string }
+	var cands []ready
 	sv.mu.Lock()
-	cur := sv.cur
-	sv.mu.Unlock()
-	if cur == nil || cur.ref != m.pack(serveEngine[protocol.FormatPEFT]) {
-		return nil
+	for _, b := range sv.servers {
+		if b.cur == nil || b.set == nil {
+			continue
+		}
+		select {
+		case <-b.cur.ready:
+			cands = append(cands, ready{b.set.Engine, b.cur.ref})
+		default:
+		}
 	}
-	select {
-	case <-cur.ready:
-	default:
+	sv.mu.Unlock()
+	found := false
+	for _, c := range cands { // compared after the unlock: m.pack takes rmu (see ServePolicy)
+		found = found || c.ref == m.pack(c.engine)
+	}
+	if !found {
 		return nil
 	}
 	if m.Limits != nil {
@@ -922,7 +937,7 @@ func (m *Manager) testGuard(stop func()) *guard.Guard {
 	}
 	var once sync.Once
 	return &guard.Guard{
-		ReservePct: m.ReservePct,
+		ReservePct: m.reservePct(),
 		Read: func() (uint64, uint64, bool) {
 			total, avail, ok := m.Memory()
 			return avail, total, ok

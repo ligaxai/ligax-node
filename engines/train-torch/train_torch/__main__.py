@@ -1,4 +1,4 @@
-"""`python -m train_torch <verb>`: describe, selftest or train (SPEC "Verbs")."""
+"""`python -m train_torch <verb>`: describe, selftest, train or merge (SPEC "Verbs")."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ def main(argv: list[str]) -> int:
         stop.watch(stdin)
         if verb == "describe":
             from train_torch import NAME, VERSION
+            from train_torch.merge import builds
             from train_torch.request import METHODS
 
             wire.emit(
@@ -28,6 +29,7 @@ def main(argv: list[str]) -> int:
                 base_formats=["hf"],
                 methods=list(METHODS),
                 resumable=True,
+                builds=builds(),
             )
             return 0
         if verb == "selftest":
@@ -41,6 +43,12 @@ def main(argv: list[str]) -> int:
 
             r = train_request(req)
             wire.emit("result", **train.run(r, train.Hooks(emit=wire.emit, stop=stop)))
+            return 0
+        if verb == "merge":
+            from train_torch import merge
+
+            r = merge.merge_request(req)
+            wire.emit("result", **merge.run(r, wire.emit, stop))
             return 0
         raise PackError("bad_request", "unknown verb")
     except PackError as e:

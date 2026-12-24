@@ -1,0 +1,13 @@
+{
+  "format": 1,
+  "kind": "pool",
+  "serial": 1736586000,
+  "issued_at": "2027-01-11T09:00:00Z",
+  "expires_at": "2027-02-10T09:00:00Z",
+  "packs": [
+    {"engine": "train-decision", "version": "0.1.0", "target": "linux-amd64-cuda13", "spec": 1,
+     "image": "sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+    {"engine": "train-decision", "version": "0.1.0", "target": "linux-arm64-cuda13", "spec": 1,
+     "image": "sha256:2222222222222222222222222222222222222222222222222222222222222222"}
+  ]
+}

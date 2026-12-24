@@ -337,6 +337,66 @@ kept build.
 While an update is under way, and for 24 hours after one failed with `update_failed`, the heartbeat says so
 (`update`, protocol SPEC "Heartbeat"). A download that failed shows nothing: a new order tries again.
 
+## The pool list
+
+Some packs run only on LigaX's own machines (the first is `train-decision`, the decision trainer). They come in a
+second list, `pool-list.json`, with its signature `pool-list.json.sig`, under `pool/` at the release address
+(stored by the signer next to the release list, in the same bucket). [`pool-list.example.json`](pool-list.example.json)
+is a full example.
+
+**Why a list of its own.** Pack entries in the release list are decoded strictly, so a new field there would make
+every program already installed, customers' included, refuse the whole list. And no box carries a setting that
+makes it a pool box: every box's setup stays the same, and Wedge decides which machines get the pool list.
+
+```json
+{"format": 1, "kind": "pool", "serial": 1736586000,
+ "issued_at": "2027-01-11T09:00:00Z", "expires_at": "2027-02-10T09:00:00Z",
+ "packs": [{"engine": "train-decision", "version": "0.1.0", "target": "linux-amd64-cuda13", "spec": 1,
+            "image": "sha256:<64 hex>"}]}
+```
+
+- Decoded strictly, like the release list. `kind` is `pool`.
+- `packs`: image packs only, with the release list's rules for them (Linux targets, `image` the manifest digest);
+  at least one; one entry per engine, target and spec. A native archive is refused: it would be fetched from the
+  release address, which is no pool.
+- The release list's date rules: `expires_at` after `issued_at`, at most 45 days later.
+- `.sig` has the release list's signature file shape, signed by the **same release keys**, but over
+  `ligax-node pool list v1\n` followed by the list's bytes. The domain differs from the release list's, so a pool
+  list never passes as a release list, nor the reverse.
+
+**Who gets it.** The program asks for both files as the machine, with its Wedge access token (protocol SPEC, "Pool
+channel"). Wedge answers them only to a machine LigaX owns, approved and not removed, and `404` to every other
+machine, never `403`. A machine reads `404` as "no pool list": normal, and not logged.
+
+**What the program does with it.** Only a build with a pool registry built in (`-X main.poolRegistry=<host>/<path>`,
+`LIGAX_POOL_REGISTRY` in `release/build.sh`) asks at all. LigaX may build one program for every machine with it:
+the server's gate is the boundary either way. Each time the program fetches the release list it fetches the pool
+list too, and:
+- checks its signature with the built-in release keys and the pool domain, its rules and its dates; a list that
+  fails leaves the machine on the pool list it had, and is logged, until that list's expiry: from then (checked
+  every minute) it gives no packs and its images are pruned. It keeps the pool list in memory only, asks again
+  at every start, and refuses one whose serial is below the last it took since it started;
+- refuses a pool pack whose engine the release list also names (logged): the pool channel can add an engine, never
+  change which code runs one every machine has;
+- adds the rest to the release list's packs in the per-engine choice (`release.Choose`), each image named
+  `<pool registry>/<engine>@<digest>`. The heartbeat's `packs` then includes them, so Wedge can place pool work.
+
+**Pulling a pool image.** Before a pull, the program asks Wedge for a short-lived token that reads only the pool
+registry (protocol SPEC, "Pool channel"), refuses it unless its `registry` is the one built in, and pulls with a
+Docker client config made for that pull: a `0700` folder in the state folder, deleted when the pull ends, never
+the person's or root's own config. The token is never logged or kept. The run itself never pulls (`--pull never`),
+as for any pack.
+
+**Clean-up.** Pool images are pruned as release-list images are, by digest, and only directly under the pool
+registry's path. Until the machine has heard whether it has a pool list (after a start), pool images are kept, so a
+restart does not remove what it is about to run again. After a `404`, or once the held pool list expires, every pool image is removed.
+
+**Publishing.** `release/publish-pool.sh pool-packs.json` builds the list (`ligax-release pool`), has the release
+key sign `ligax-release msg -pool`'s bytes in the KMS, wraps the signature (`ligax-release sig -pool`), checks it as
+a machine would (`ligax-release verify -pool`), and writes the signature, then the list, under `pool/` with
+`Cache-Control: no-store`. The serial is the time in seconds. The pool images are pushed to the pool registry by
+digest before. To take every pool pack away, the signer removes both objects; machines then get `404`.
+
 ## Rollout is outside the signed bytes, on purpose
 
 R6.2 sends each release to LigaX's boxes first and to customers a week later, and lets an operator hold or speed

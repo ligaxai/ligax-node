@@ -101,11 +101,16 @@ type TrainLinks struct {
 }
 
 type TrainStart struct {
-	JobID   string    `json:"job_id"`
-	Attempt int       `json:"attempt"`
-	Engine  string    `json:"engine"`
-	Base    BaseFiles `json:"base"`
-	Method  string    `json:"method"`
+	JobID   string `json:"job_id"`
+	Attempt int    `json:"attempt"`
+	Engine  string `json:"engine"`
+	// Base is the base the run trains on, or null for a trainer that uses none (LightGBM in train-decision).
+	// Only an explicit null means "no base": the field is still required, and a base sent empty
+	// ({"repo_id":"","revision":"","files":[]}) is refused as before, so a signer that lost a base by mistake
+	// is caught here instead of training base-free. Whether the method really needs no base is the pack's to
+	// say: a base-using method sent null ends with the pack's base_missing.
+	Base   *BaseFiles `json:"base"`
+	Method string     `json:"method"`
 	// Settings is the trainer's own keys: the one part not checked field by field (SPEC).
 	Settings map[string]any `json:"settings"`
 	Links    TrainLinks     `json:"links"`
@@ -152,6 +157,49 @@ var AdapterFiles = map[string][]string{
 // AdapterName is the rule for an adapter's name: a chat's `model`, and a folder name on the machine.
 var AdapterName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
+// ModelServe declares a model server for one base on this machine, with the memory it may take: a
+// machine runs several servers at once, one per base, each started and stopped by
+// orders, and each refused when the servers' memory together would pass what the machine keeps for serving.
+// MemoryBytes is the base's memory need, from Wedge's catalogue, and is what the server's pack is held to
+// (memory_cap_bytes). BaseChat serves the base itself, by its repo id, with no adapter: the decisions writer.
+// Sent again it changes the server in place; model.unserve ends it.
+type ModelServe struct {
+	Base        Base   `json:"base"`
+	Engine      string `json:"engine"`
+	MemoryBytes int64  `json:"memory_bytes"`
+	BaseChat    bool   `json:"base_chat"`
+}
+
+// BuildStart merges a trained adapter into its base and exports the result, on a machine that trains:
+// what Wedge's "Full" and "Compact" builds make. It is a run like a
+// training: it takes the box training lock, fetches its base and adapter by hash, reports progress with its
+// job_id and attempt, uploads through write-once links asked for at upload time, is stopped by train.stop, and
+// ends with one last report. Kind is BuildMerged (16-bit safetensors, sharded) or BuildCompact (one GGUF file,
+// q4_k_m). Adapter is the stored copy of the trained adapter, every file named with its hash.
+type BuildStart struct {
+	JobID   string       `json:"job_id"`
+	Attempt int          `json:"attempt"`
+	Engine  string       `json:"engine"`
+	Kind    string       `json:"kind"`
+	Base    BaseFiles    `json:"base"`
+	Adapter BuildAdapter `json:"adapter"`
+}
+
+// BuildAdapter is the adapter a build merges: exactly its format's files, each with its hash.
+type BuildAdapter struct {
+	Format string `json:"format"`
+	Files  []File `json:"files"`
+}
+
+// Build kinds: Wedge's own names for them.
+const (
+	BuildMerged  = "merged"
+	BuildCompact = "compact"
+)
+
+// BuildKinds are the kinds a build.start may ask for.
+var BuildKinds = map[string]bool{BuildMerged: true, BuildCompact: true}
+
 type Update struct {
 	Version string `json:"version"`
 	Link    string `json:"link"`
@@ -165,9 +213,12 @@ type Empty struct{}
 var actions = map[string]func() any{
 	"train.start":    func() any { return &TrainStart{} },
 	"train.stop":     func() any { return &TrainStop{} },
+	"build.start":    func() any { return &BuildStart{} },
 	"model.start":    func() any { return &ModelName{} },
 	"model.stop":     func() any { return &ModelName{} },
 	"model.restart":  func() any { return &ModelName{} },
+	"model.serve":    func() any { return &ModelServe{} },
+	"model.unserve":  func() any { return &ModelName{} },
 	"adapter.load":   func() any { return &AdapterLoad{} },
 	"adapter.unload": func() any { return &ModelName{} },
 	"adapter.delete": func() any { return &ModelName{} },
@@ -366,7 +417,9 @@ func checkValues(args any, storage Storage) error {
 	switch a := args.(type) {
 	case *TrainStart:
 		errs = append(errs, nonEmpty("job_id", a.JobID), nonEmpty("engine", a.Engine), nonEmpty("method", a.Method))
-		errs = append(errs, base(a.Base)...)
+		if a.Base != nil {
+			errs = append(errs, base(*a.Base)...)
+		}
 		errs = append(errs, fileLink("links.dataset", a.Links.Dataset)...)
 		if a.Links.HeldOut != nil {
 			errs = append(errs, fileLink("links.held_out", *a.Links.HeldOut)...)
@@ -383,33 +436,34 @@ func checkValues(args any, storage Storage) error {
 		errs = append(errs, base(a.Base)...)
 	case *ModelName:
 		errs = append(errs, nonEmpty("name", a.Name))
+	case *ModelServe:
+		errs = append(errs, nonEmpty("base.repo_id", a.Base.RepoID), nonEmpty("base.revision", a.Base.Revision),
+			nonEmpty("engine", a.Engine))
+		if a.MemoryBytes < 1 {
+			// A declared server always has its budget: one without is what adapter.load alone makes, and that
+			// one takes the whole machine (SPEC "Several model servers").
+			errs = append(errs, refuse("bad_order", "memory_bytes must be 1 or more"))
+		}
 	case *AdapterLoad:
 		errs = append(errs, nonEmpty("base.repo_id", a.Base.RepoID), nonEmpty("base.revision", a.Base.Revision))
 		if !AdapterName.MatchString(a.Name) {
 			errs = append(errs, refuse("bad_order", "name %q is not a plain name", a.Name))
 		}
-		want, known := AdapterFiles[a.Format]
-		if !known {
-			errs = append(errs, refuse("bad_order", "format %q is not an adapter format", a.Format))
-		} else if len(a.Files) != len(want) {
-			errs = append(errs, refuse("bad_order", "a %s adapter is %d files", a.Format, len(want)))
-		} else {
-			have := map[string]bool{}
-			for _, f := range a.Files {
-				have[f.Name] = true
-				errs = append(errs, link("files.link", f.Link), sum("files.sha256", f.SHA256))
-			}
-			for _, n := range want {
-				if n == "" { // gguf-lora: one plain file name ending in .gguf
-					f := a.Files[0].Name
-					if !fileName.MatchString(f) || !strings.HasSuffix(f, ".gguf") {
-						errs = append(errs, refuse("bad_order", "a gguf-lora adapter is one .gguf file"))
-					}
-				} else if !have[n] {
-					errs = append(errs, refuse("bad_order", "a %s adapter needs %s", a.Format, n))
-				}
-			}
+		errs = append(errs, adapterFiles(a.Format, a.Files, link, sum)...)
+	case *BuildStart:
+		errs = append(errs, nonEmpty("job_id", a.JobID), nonEmpty("engine", a.Engine))
+		if a.Attempt < 1 {
+			errs = append(errs, refuse("bad_order", "attempt must be 1 or more"))
 		}
+		if !BuildKinds[a.Kind] {
+			errs = append(errs, refuse("bad_order", "kind %q is not a build kind", a.Kind))
+		}
+		errs = append(errs, base(a.Base)...)
+		if a.Adapter.Format != FormatPEFT {
+			// A merge reads a PEFT adapter; a Mac's mlx-lora one is converted first (Wedge's format_not_buildable).
+			errs = append(errs, refuse("bad_order", "a build merges a %s adapter", FormatPEFT))
+		}
+		errs = append(errs, adapterFiles(a.Adapter.Format, a.Adapter.Files, link, sum)...)
 	case *Update:
 		errs = append(errs, nonEmpty("version", a.Version), link("link", a.Link), sum("sha256", a.SHA256))
 	}
@@ -419,6 +473,34 @@ func checkValues(args any, storage Storage) error {
 		}
 	}
 	return nil
+}
+
+// adapterFiles checks that files are exactly the file set of format, each linked into storage with its hash.
+func adapterFiles(format string, files []File, link, sum func(field, v string) error) []error {
+	var errs []error
+	want, known := AdapterFiles[format]
+	switch {
+	case !known:
+		return []error{refuse("bad_order", "format %q is not an adapter format", format)}
+	case len(files) != len(want):
+		return []error{refuse("bad_order", "a %s adapter is %d files", format, len(want))}
+	}
+	have := map[string]bool{}
+	for _, f := range files {
+		have[f.Name] = true
+		errs = append(errs, link("files.link", f.Link), sum("files.sha256", f.SHA256))
+	}
+	for _, n := range want {
+		if n == "" { // gguf-lora: one plain file name ending in .gguf
+			f := files[0].Name
+			if !fileName.MatchString(f) || !strings.HasSuffix(f, ".gguf") {
+				errs = append(errs, refuse("bad_order", "a gguf-lora adapter is one .gguf file"))
+			}
+		} else if !have[n] {
+			errs = append(errs, refuse("bad_order", "a %s adapter needs %s", format, n))
+		}
+	}
+	return errs
 }
 
 // DecodeStrict is strictDecode for other signed documents (the release list): the same refusals, so
@@ -447,7 +529,7 @@ func strictDecode(raw []byte, into any) error {
 
 // allPresent checks that every field a struct names in JSON is in the object, recursing into nested
 // structs and into each element of a slice of structs. A field may be null only when its Go type is a
-// pointer (TrainLinks.HeldOut).
+// pointer (TrainLinks.HeldOut, TrainStart.Base).
 func allPresent(raw []byte, t reflect.Type, at string) error {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()

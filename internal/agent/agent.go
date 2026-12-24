@@ -250,11 +250,13 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 	readings, _ := json.Marshal(r)
 	bases, selfTest, models := json.RawMessage("[]"), json.RawMessage("null"), json.RawMessage("[]")
 	fetching := json.RawMessage("null")
+	reserve, serveMem, engines := 0, (*protocol.ServeMemory)(nil), []protocol.EngineUse(nil)
 	if a.Runs != nil {
 		a.Runs.Due(ctx)      // owed after joining, an update, a new base or a recheck; returns at once
 		a.Runs.ServePolicy() // the policy file now says no chat, or allows it again
 		bases, selfTest, models = a.Runs.Bases(), a.Runs.SelfTestReport(), a.Runs.Models()
 		fetching = a.Runs.FetchingReport()
+		reserve, serveMem, engines = a.Runs.MemoryReservePct(), a.Runs.ServeMemory(), a.Runs.Engines()
 	}
 	// Other programs' model servers the administrator lists: shown with their health, never controlled.
 	models = others.Append(models, listed, others.Check(ctx, listed))
@@ -285,6 +287,10 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		ReleaseProblem: problem,
 		Update:         upd,
 		Packs:          packs,
+		// What Wedge used to assume: the guard's reserve, the room for model servers, what each pack does.
+		MemoryReservePct: reserve,
+		ServeMemory:      serveMem,
+		Engines:          engines,
 	}
 }
 
@@ -442,8 +448,8 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 				OrderID: o.ID, State: protocol.ReportRefused, Code: protocol.CodeNotInThisVersion,
 			})
 			continue
-		case "train.start", "train.stop", "prepare", "adapter.load", "adapter.unload", "adapter.delete",
-			"model.start", "model.stop", "model.restart":
+		case "train.start", "train.stop", "build.start", "prepare", "adapter.load", "adapter.unload", "adapter.delete",
+			"model.start", "model.stop", "model.restart", "model.serve", "model.unserve":
 			if a.Runs != nil {
 				break
 			}
@@ -461,6 +467,8 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		switch o.Action {
 		case "train.start":
 			code = a.Runs.Refusal(*o.Args.(*protocol.TrainStart))
+		case "build.start":
+			code = a.Runs.BuildRefusal(*o.Args.(*protocol.BuildStart))
 		case "adapter.load":
 			code = a.Runs.LoadRefusal(*o.Args.(*protocol.AdapterLoad))
 		case "update":
@@ -486,6 +494,13 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 		case "train.start":
 			// Taken: the run's first report carries the order's id. Refused: Wedge places it elsewhere.
 			if code := a.Runs.Start(ctx, o.ID, *o.Args.(*protocol.TrainStart)); code != "" {
+				delete(log.Seen, o.ID)
+				a.refuse(ctx, token, &log, o, code)
+			}
+			continue
+		case "build.start":
+			// As train.start: taken by the build's first report, or refused so Wedge places it elsewhere.
+			if code := a.Runs.StartBuild(ctx, o.ID, *o.Args.(*protocol.BuildStart)); code != "" {
 				delete(log.Seen, o.ID)
 				a.refuse(ctx, token, &log, o, code)
 			}
@@ -522,6 +537,19 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			continue
 		case "model.start", "model.stop", "model.restart":
 			if code := a.Runs.ModelAction(o.Action, o.Args.(*protocol.ModelName).Name); code != "" {
+				delete(log.Seen, o.ID)
+				a.refuse(ctx, token, &log, o, code)
+				continue
+			}
+		case "model.serve":
+			// Done once declared: the heartbeat's models[] says when the server runs (M2, several servers).
+			if code := a.Runs.ModelServe(*o.Args.(*protocol.ModelServe)); code != "" {
+				delete(log.Seen, o.ID)
+				a.refuse(ctx, token, &log, o, code)
+				continue
+			}
+		case "model.unserve":
+			if code := a.Runs.Unserve(o.Args.(*protocol.ModelName).Name); code != "" {
 				delete(log.Seen, o.ID)
 				a.refuse(ctx, token, &log, o, code)
 				continue

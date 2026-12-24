@@ -68,6 +68,12 @@ type Docker struct {
 	// Registry is LigaX's registry path built into the program (release builds); Prune removes only images
 	// directly under it. Empty: Prune removes nothing.
 	Registry string
+	// PoolRegistry is the pool registry path built into the program (docs/release-list.md, "The pool list"):
+	// images under it are pulled with a token from PoolCredential, in a Docker config made for the pull under
+	// StateDir. Prune removes images directly under it too. Empty: there are no pool images.
+	PoolRegistry   string
+	PoolCredential func(ctx context.Context) (RegistryCredential, error)
+	StateDir       string
 }
 
 func (d Docker) bin() string {
@@ -190,6 +196,9 @@ func (d Docker) Pull(ctx context.Context, image string) error {
 	}
 	if exec.CommandContext(ctx, d.bin(), "image", "inspect", image).Run() == nil {
 		return nil
+	}
+	if d.isPool(image) {
+		return d.pullPool(ctx, image)
 	}
 	out, err := exec.CommandContext(ctx, d.bin(), "pull", "--quiet", image).CombinedOutput()
 	if err != nil {

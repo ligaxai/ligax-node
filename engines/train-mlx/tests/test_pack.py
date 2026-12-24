@@ -154,6 +154,8 @@ def test_the_selftest_names_a_mac_without_apple_silicon(monkeypatch: pytest.Monk
         ({"method": "full"}, "unsupported_method"),
         ({"method": "lora_ga"}, "unsupported_method"),
         ({"base": {"repo_id": "t/tiny", "revision": "r", "path": "/nowhere/at/all"}}, "base_missing"),
+        ({"base": None}, "base_missing"),  # engine/SPEC.md: a method that needs a base, sent none
+        ({"base": "t/tiny"}, "bad_request"),
         ({"resume_from": "/tmp"}, "bad_request"),
         ({"base": {"repo_id": "../x", "revision": "r", "path": "/tmp"}}, "bad_request"),
     ],

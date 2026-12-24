@@ -203,7 +203,7 @@ func TestABaseDownloadsWhileARunGoesButNotTheRunsOwnBase(t *testing.T) {
 	if code := r.m.Start(ctx, "o-1", r.order); code != "" {
 		t.Fatalf("start refused: %s", code)
 	}
-	own := protocol.Prepare{Base: r.order.Base}
+	own := protocol.Prepare{Base: *r.order.Base}
 	if code := r.m.Prepare(ctx, own); code != CodeBusy {
 		t.Fatalf("the run's own base, which the run is fetching into the same folder: got %q", code)
 	}
@@ -236,7 +236,7 @@ func TestADownloadIsNotASelfTestARunStartsMeanwhileButNotOnThatBase(t *testing.T
 		t.Fatalf("a second download at once: got %q", code)
 	}
 	onBig := r.order
-	onBig.Base = big.Base
+	onBig.Base = &big.Base
 	if code := r.m.Refusal(onBig); code != CodeBusy {
 		t.Fatalf("a run on the base being downloaded: got %q", code)
 	}
