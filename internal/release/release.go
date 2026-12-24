@@ -87,6 +87,10 @@ type Pack struct {
 	SHA256  string `json:"sha256,omitempty"`
 	Size    int64  `json:"size,omitempty"`
 	Image   string `json:"image,omitempty"`
+	// Pool marks a pack that came from the pool list (pool.go), never from the release list: its image is
+	// pulled from the pool registry built into the program, with a short-lived token. Never in either list's
+	// bytes.
+	Pool bool `json:"-"`
 }
 
 // The two shapes a pack entry may have, decoded strictly so neither can carry the other's fields.
@@ -169,8 +173,14 @@ func ParseKeys(s string) ([]ed25519.PublicKey, error) {
 
 // Sign makes release-list.json.sig for a list's exact bytes, with one key or, during a rotation, two. The
 // signer does this with the offline keys; the program only verifies. Here for tests and the signer's reference.
-func Sign(list []byte, keys ...ed25519.PrivateKey) []byte {
-	msg := append([]byte(domain), list...)
+func Sign(list []byte, keys ...ed25519.PrivateKey) []byte { return signWith(domain, list, keys...) }
+
+// Message is the exact bytes the release key signs for a list: its domain, then the list's bytes. The
+// release tool hands them to the KMS.
+func Message(list []byte) []byte { return append([]byte(domain), list...) }
+
+func signWith(dom string, list []byte, keys ...ed25519.PrivateKey) []byte {
+	msg := append([]byte(dom), list...)
 	f := sigFile{Format: Format}
 	for _, k := range keys {
 		f.Sigs = append(f.Sigs, signature{KeyID: KeyID(k.Public().(ed25519.PublicKey)),
@@ -184,21 +194,30 @@ func Sign(list []byte, keys ...ed25519.PrivateKey) []byte {
 // the time. It is how a machine reads back the list it holds: one that has expired since still names the
 // packs the machine runs (Expired says so, and CheckUpdate refuses). A new list is taken through Verify.
 func Load(list, sig []byte, keys []ed25519.PublicKey) (*List, error) {
+	if err := checkSigs(domain, list, sig, keys); err != nil {
+		return nil, err
+	}
+	return parse(list)
+}
+
+// checkSigs checks a signature file over dom and the bytes: the release list's rules, shared with the pool
+// list (pool.go), which is signed by the same keys under a domain of its own.
+func checkSigs(dom string, list, sig []byte, keys []ed25519.PublicKey) error {
 	var s sigFile
 	if err := protocol.DecodeStrict(sig, &s); err != nil {
-		return nil, problem("bad_signature", "the signature file: %v", err)
+		return problem("bad_signature", "the signature file: %v", err)
 	}
 	if s.Format != Format {
-		return nil, problem("bad_signature", "signature format %d", s.Format)
+		return problem("bad_signature", "signature format %d", s.Format)
 	}
 	if len(s.Sigs) == 0 || len(s.Sigs) > MaxKeys {
-		return nil, problem("bad_signature", "one or two signatures")
+		return problem("bad_signature", "one or two signatures")
 	}
-	msg := append([]byte(domain), list...)
+	msg := append([]byte(dom), list...)
 	good, seen := 0, map[string]bool{}
 	for _, sg := range s.Sigs {
 		if seen[sg.KeyID] {
-			return nil, problem("bad_signature", "key %q signs twice", sg.KeyID)
+			return problem("bad_signature", "key %q signs twice", sg.KeyID)
 		}
 		seen[sg.KeyID] = true
 		var key ed25519.PublicKey
@@ -214,14 +233,14 @@ func Load(list, sig []byte, keys []ed25519.PublicKey) (*List, error) {
 		// the file was changed, and is never outvoted.
 		raw, err := protocol.B64.DecodeString(sg.Sig)
 		if err != nil || len(raw) != ed25519.SignatureSize || !ed25519.Verify(key, msg, raw) {
-			return nil, problem("bad_signature", "the signature by key %q does not match the list", sg.KeyID)
+			return problem("bad_signature", "the signature by key %q does not match the list", sg.KeyID)
 		}
 		good++
 	}
 	if good == 0 {
-		return nil, problem("unknown_key", "signed only by keys this build does not carry")
+		return problem("unknown_key", "signed only by keys this build does not carry")
 	}
-	return parse(list)
+	return nil
 }
 
 // Verify is Load and the time: a list is taken only between issued_at and expires_at. It does not compare
@@ -350,13 +369,9 @@ func parse(raw []byte) (*List, error) {
 		}
 		var p Pack
 		if _, isImage := keys["image"]; isImage {
-			var ip imagePack
-			if err := protocol.DecodeStrict(item, &ip); err != nil {
-				return bad("pack: %v", err)
-			}
-			p = Pack{Engine: ip.Engine, Version: ip.Version, Target: ip.Target, Spec: ip.Spec, Image: ip.Image}
-			if !strings.HasPrefix(p.Target, "linux-") || !digest.MatchString(p.Image) {
-				return bad("pack %s %s: an image is a Linux pack's manifest digest, sha256:<64 hex>", p.Engine, p.Target)
+			var err error
+			if p, err = parseImage(item); err != nil {
+				return nil, err
 			}
 		} else {
 			var np nativePack
@@ -374,16 +389,10 @@ func parse(raw []byte) (*List, error) {
 					p.Engine, p.Version, p.Target, ext)
 			}
 		}
-		switch {
-		case !engine.MatchString(p.Engine):
-			return bad("pack engine %q", p.Engine)
-		case !version.MatchString(p.Version):
-			return bad("pack %s version %q", p.Engine, p.Version)
-		case !packTgt.MatchString(p.Target):
-			return bad("pack %s target %q", p.Engine, p.Target)
-		case p.Spec < 1:
-			return bad("pack %s spec %d", p.Engine, p.Spec)
-		case packs[fmt.Sprint(p.Engine, " ", p.Target, " ", p.Spec)]:
+		if err := checkPack(p); err != nil {
+			return nil, err
+		}
+		if packs[fmt.Sprint(p.Engine, " ", p.Target, " ", p.Spec)] {
 			return bad("pack %s %s spec %d twice", p.Engine, p.Target, p.Spec)
 		}
 		// One entry per engine, target and spec: while supported programs speak different specs, the list
@@ -405,6 +414,36 @@ func parse(raw []byte) (*List, error) {
 		}
 	}
 	return l, nil
+}
+
+// parseImage reads an image pack entry strictly: it can carry no native pack's field, and its image is a
+// Linux pack's manifest digest. Shared by the release list and the pool list (pool.go).
+func parseImage(item json.RawMessage) (Pack, error) {
+	var ip imagePack
+	if err := protocol.DecodeStrict(item, &ip); err != nil {
+		return Pack{}, problem("bad_list", "pack: %v", err)
+	}
+	p := Pack{Engine: ip.Engine, Version: ip.Version, Target: ip.Target, Spec: ip.Spec, Image: ip.Image}
+	if !strings.HasPrefix(p.Target, "linux-") || !digest.MatchString(p.Image) {
+		return Pack{}, problem("bad_list", "pack %s %s: an image is a Linux pack's manifest digest, sha256:<64 hex>",
+			p.Engine, p.Target)
+	}
+	return p, nil
+}
+
+// checkPack is the rules every pack entry meets, whichever its shape and whichever list carries it.
+func checkPack(p Pack) error {
+	switch {
+	case !engine.MatchString(p.Engine):
+		return problem("bad_list", "pack engine %q", p.Engine)
+	case !version.MatchString(p.Version):
+		return problem("bad_list", "pack %s version %q", p.Engine, p.Version)
+	case !packTgt.MatchString(p.Target):
+		return problem("bad_list", "pack %s target %q", p.Engine, p.Target)
+	case p.Spec < 1:
+		return problem("bad_list", "pack %s spec %d", p.Engine, p.Spec)
+	}
+	return nil
 }
 
 // Current is the newest program version in the list.
