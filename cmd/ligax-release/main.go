@@ -8,9 +8,13 @@
 //
 //	ligax-release pack   -version 1.4.0 -target linux-amd64 -bin ./ligax-node -out DIR
 //	ligax-release list   -dir DIR -serial N -storage host/bucket,… [-packs packs.json] [-days 30] > release-list.json
-//	ligax-release msg    -list release-list.json > msg.bin
-//	ligax-release sig    -list release-list.json -key <base64url>[,<base64url>] -raw sig.bin[,sig2.bin] > release-list.json.sig
-//	ligax-release verify -list release-list.json -sig release-list.json.sig -keys <base64url>,…
+//	ligax-release pool   -serial N -packs pool-packs.json [-days 30] > pool-list.json
+//	ligax-release msg    [-pool] -list release-list.json > msg.bin
+//	ligax-release sig    [-pool] -list release-list.json -key <base64url>[,<base64url>] -raw sig.bin[,sig2.bin] > release-list.json.sig
+//	ligax-release verify [-pool] -list release-list.json -sig release-list.json.sig -keys <base64url>,…
+//
+// -pool reads the file as the pool list (docs/release-list.md, "The pool list"): the same keys sign it, over a
+// domain of its own, so the flag must match the file or the signature never checks out.
 package main
 
 import (
@@ -39,7 +43,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fail(errors.New("usage: ligax-release pack|list|msg|sig|verify …"))
+		fail(errors.New("usage: ligax-release pack|list|pool|msg|sig|verify …"))
 	}
 	var err error
 	switch os.Args[1] {
@@ -47,6 +51,8 @@ func main() {
 		err = pack(os.Args[2:])
 	case "list":
 		err = list(os.Args[2:], os.Stdout, time.Now())
+	case "pool":
+		err = pool(os.Args[2:], os.Stdout, time.Now())
 	case "msg":
 		err = msg(os.Args[2:], os.Stdout)
 	case "sig":
@@ -66,8 +72,14 @@ func fail(err error) {
 	os.Exit(1)
 }
 
-// domain is the signed prefix (internal/release): a signature made for anything else never passes as a list.
-const domain = "ligax-release-list\x00"
+// message is the exact bytes the release key signs for a file: the release list's or the pool list's domain
+// (internal/release), then the file's bytes. Taken from internal/release, never written here a second time.
+func message(b []byte, isPool bool) []byte {
+	if isPool {
+		return release.PoolMessage(b)
+	}
+	return release.Message(b)
+}
 
 var (
 	versionRE = regexp.MustCompile(`^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$`)
@@ -259,6 +271,63 @@ func list(args []string, w io.Writer, now time.Time) error {
 	return err
 }
 
+// poolEntry is one line of pool-packs.json: an image pack, by manifest digest. Pool packs are images only.
+type poolEntry struct {
+	Engine  string `json:"engine"`
+	Version string `json:"version"`
+	Target  string `json:"target"`
+	Spec    int    `json:"spec"`
+	Image   string `json:"image"`
+}
+
+// wirePool is the pool list as published, field for field docs/release-list.md's order.
+type wirePool struct {
+	Format    int         `json:"format"`
+	Kind      string      `json:"kind"`
+	Serial    int64       `json:"serial"`
+	IssuedAt  string      `json:"issued_at"`
+	ExpiresAt string      `json:"expires_at"`
+	Packs     []poolEntry `json:"packs"`
+}
+
+// pool builds pool-list.json from the image packs in -packs. The serial must be above every pool list
+// published before: a machine refuses one below the last it took.
+func pool(args []string, w io.Writer, now time.Time) error {
+	fs := flag.NewFlagSet("pool", flag.ContinueOnError)
+	serial := fs.Int64("serial", 0, "the pool list's serial: above every pool list published before")
+	packsFile := fs.String("packs", "", "pool-packs.json: the image packs this pool list names")
+	days := fs.Int("days", 30, "days until the list expires, at most 45")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *packsFile == "" || *serial <= 0 || *days < 1 || time.Duration(*days)*24*time.Hour > release.MaxLife {
+		return errors.New("pool needs -packs, a -serial above 0 and -days between 1 and 45")
+	}
+	raw, err := os.ReadFile(*packsFile)
+	if err != nil {
+		return err
+	}
+	l := wirePool{Format: release.Format, Kind: release.PoolKind, Serial: *serial}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&l.Packs); err != nil {
+		return fmt.Errorf("%s: %w", *packsFile, err)
+	}
+	at := now.UTC().Truncate(time.Second)
+	l.IssuedAt, l.ExpiresAt = at.Format(time.RFC3339), at.Add(time.Duration(*days)*24*time.Hour).Format(time.RFC3339)
+	out, err := json.MarshalIndent(l, "", "  ")
+	if err != nil {
+		return err
+	}
+	out = append(out, '\n')
+	// Read back by the machine's own parser, signatures aside: what it would refuse is never written.
+	if _, err := release.ParsePool(out); err != nil {
+		return err
+	}
+	_, err = w.Write(out)
+	return err
+}
+
 func hashFile(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -277,6 +346,7 @@ func hashFile(path string) (string, int64, error) {
 func msg(args []string, w io.Writer) error {
 	fs := flag.NewFlagSet("msg", flag.ContinueOnError)
 	path := fs.String("list", "", "release-list.json")
+	isPool := fs.Bool("pool", false, "the file is the pool list")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -284,7 +354,7 @@ func msg(args []string, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(append([]byte(domain), b...))
+	_, err = w.Write(message(b, *isPool))
 	return err
 }
 
@@ -297,6 +367,7 @@ func sig(args []string, w io.Writer) error {
 	keyText := fs.String("key", "", "the release keys' public halves, base64url, comma-separated")
 	path := fs.String("list", "", "release-list.json")
 	rawPaths := fs.String("raw", "", "the 64-byte signatures the KMS made over `msg`'s bytes, comma-separated")
+	isPool := fs.Bool("pool", false, "the file is the pool list")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -308,7 +379,7 @@ func sig(args []string, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	msg := append([]byte(domain), b...)
+	msg := message(b, *isPool)
 	var sigs []map[string]string
 	used := map[string]bool{}
 	for _, rp := range strings.Split(*rawPaths, ",") {
@@ -349,6 +420,7 @@ func verify(args []string, now time.Time) error {
 	path := fs.String("list", "", "release-list.json")
 	sigPath := fs.String("sig", "", "release-list.json.sig")
 	keys := fs.String("keys", "", "the public keys a build carries, base64url, comma-separated")
+	isPool := fs.Bool("pool", false, "the file is the pool list")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -363,6 +435,14 @@ func verify(args []string, now time.Time) error {
 	s, err := os.ReadFile(*sigPath)
 	if err != nil {
 		return err
+	}
+	if *isPool {
+		l, err := release.VerifyPool(b, s, pubs, now)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("pool list %d: %d packs, expires %s\n", l.Serial, len(l.Packs), l.ExpiresAt.Format(time.RFC3339))
+		return nil
 	}
 	l, err := release.Verify(b, s, pubs, now)
 	if err != nil {

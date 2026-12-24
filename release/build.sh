@@ -12,6 +12,8 @@
 #   LIGAX_RELEASE_ADDRESS  where the release list and archives are read, https://…
 #   LIGAX_RELAY_HOSTS      the two chat relays' host names, comma-separated
 #   LIGAX_PACK_REGISTRY    the registry Linux image packs are pulled from by digest (may be empty)
+#   LIGAX_POOL_REGISTRY    optional: the registry pool packs are pulled from by digest, with a token Wedge gives
+#                          only LigaX's own machines (docs/release-list.md, "The pool list"). Empty: never asked
 #   LIGAX_TARGETS          optional: the targets to build, space-separated (default: all six)
 #   LIGAX_SIGN_DARWIN      optional: a program that signs (and notarises) a Mac build in place, given its path
 #   LIGAX_SIGN_WINDOWS     optional: a program that signs a Windows build in place, given its path
@@ -73,7 +75,8 @@ ldflags="-s -w -buildid=
  -X main.releaseKeys=$LIGAX_RELEASE_KEYS
  -X main.releaseAddress=$LIGAX_RELEASE_ADDRESS
  -X main.relayHosts=$LIGAX_RELAY_HOSTS
- -X main.packRegistry=${LIGAX_PACK_REGISTRY:-}"
+ -X main.packRegistry=${LIGAX_PACK_REGISTRY:-}
+ -X main.poolRegistry=${LIGAX_POOL_REGISTRY:-}"
 ldflags=$(echo $ldflags)
 
 cd "$here"
