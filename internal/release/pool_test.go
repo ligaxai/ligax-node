@@ -318,3 +318,28 @@ func TestThePoolListIsAskedForAsTheMachine(t *testing.T) {
 		t.Fatal("asked without a token")
 	}
 }
+
+func TestAnExpiredPoolListIsDroppedBetweenFetches(t *testing.T) {
+	pub, priv := key(t)
+	list, _ := os.ReadFile("../../docs/pool-list.example.json")
+	files := map[string][]byte{PoolListFile: list, PoolSigFile: SignPool(list, priv)}
+	now := during
+	p := &Pool{Keys: []ed25519.PublicKey{pub}, Now: func() time.Time { return now },
+		Fetch: func(_ context.Context, name string, _ int64) ([]byte, error) { return files[name], nil }}
+	if _, err := p.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if p.DropExpired() {
+		t.Fatal("a list inside its dates was dropped")
+	}
+	now = time.Date(2027, 2, 10, 9, 0, 0, 0, time.UTC).Add(Skew)
+	if !p.DropExpired() {
+		t.Fatal("an expired list was not dropped")
+	}
+	if p.DropExpired() {
+		t.Fatal("dropped twice: the program would prune again every minute")
+	}
+	if pl, known := p.List(); pl != nil || !known {
+		t.Fatal("after the drop: want no list, known")
+	}
+}

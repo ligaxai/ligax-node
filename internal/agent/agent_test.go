@@ -621,7 +621,7 @@ func TestServingOrdersGoToTheRunsAndADeleteIsReportedDeletedEvenSentAgain(t *tes
 	if !deleted(1) {
 		t.Fatalf("no deleted report: %v", got)
 	}
-	// What Wedge used to assume (M3b): the guard's reserve always; the room and the engines only where known
+	// What Wedge used to assume: the guard's reserve always; the room and the engines only where known
 	// (this machine reads no memory and runs no packs).
 	raw, _ := json.Marshal(r.wedge.beats[0])
 	if hb := r.wedge.beats[0]; hb.MemoryReservePct != 20 || hb.ServeMemory != nil || hb.Engines != nil ||

@@ -389,8 +389,8 @@ names), each started and stopped by orders.
 
 ## Builds
 
-From 0.2 `build.start` merges a trained adapter into its base and stores the result, what the old per-box
-worker's "Full" (`merged`) and "Compact" (`compact`) builds made. It is a **run**, carried out like a
+From 0.2 `build.start` merges a trained adapter into its base and stores the result, what Wedge's "Full"
+(`merged`) and "Compact" (`compact`) builds make. It is a **run**, carried out like a
 `train.start`:
 
 - It is taken or refused the same way, before the order is logged: `busy` (a run or build is here, or the box

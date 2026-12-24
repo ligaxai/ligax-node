@@ -287,7 +287,7 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		ReleaseProblem: problem,
 		Update:         upd,
 		Packs:          packs,
-		// What Wedge used to assume (M3b): the guard's reserve, the room for model servers, what each pack does.
+		// What Wedge used to assume: the guard's reserve, the room for model servers, what each pack does.
 		MemoryReservePct: reserve,
 		ServeMemory:      serveMem,
 		Engines:          engines,
@@ -499,7 +499,7 @@ func (a *Agent) orders(ctx context.Context, token string, key ed25519.PublicKey,
 			}
 			continue
 		case "build.start":
-			// As train.start: taken by the build's first report, or refused so Wedge places it elsewhere (M3).
+			// As train.start: taken by the build's first report, or refused so Wedge places it elsewhere.
 			if code := a.Runs.StartBuild(ctx, o.ID, *o.Args.(*protocol.BuildStart)); code != "" {
 				delete(log.Seen, o.ID)
 				a.refuse(ctx, token, &log, o, code)

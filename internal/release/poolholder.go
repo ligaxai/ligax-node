@@ -54,6 +54,18 @@ func (p *Pool) expiredLocked() bool {
 	return p.list != nil && !p.now().Add(-Skew).Before(p.list.ExpiresAt)
 }
 
+// DropExpired lets go of a held list once it is past its expiry, and says it did: the program checks this
+// every minute, so a list nobody renews stops giving packs at its expiry, not at the next fetch hours later.
+func (p *Pool) DropExpired() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.expiredLocked() {
+		return false
+	}
+	p.list = nil
+	return true
+}
+
 // Refresh fetches the pool list and takes it if it checks out. changed says the packs it gives changed. A
 // 404 is no pool list, and no error. Any other failure leaves the machine on what it held, as for the release
 // list.

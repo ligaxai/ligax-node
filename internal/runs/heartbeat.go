@@ -1,6 +1,6 @@
 package runs
 
-// What the heartbeat says about this machine that Wedge used to assume (M3b of the retire-old-worker lane): the
+// What the heartbeat says about this machine that Wedge used to assume: the
 // memory guard's reserve, the room kept for model servers, and what each pack does here. Additive fields: a Wedge
 // that does not read them is unchanged, and one that does stops hard-coding 0.25 and the serve pack's name.
 

@@ -157,8 +157,8 @@ var AdapterFiles = map[string][]string{
 // AdapterName is the rule for an adapter's name: a chat's `model`, and a folder name on the machine.
 var AdapterName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
-// ModelServe declares a model server for one base on this machine, with the memory it may take (M2 of the
-// retire-old-worker lane): a machine runs several servers at once, one per base, each started and stopped by
+// ModelServe declares a model server for one base on this machine, with the memory it may take: a
+// machine runs several servers at once, one per base, each started and stopped by
 // orders, and each refused when the servers' memory together would pass what the machine keeps for serving.
 // MemoryBytes is the base's memory need, from Wedge's catalogue, and is what the server's pack is held to
 // (memory_cap_bytes). BaseChat serves the base itself, by its repo id, with no adapter: the decisions writer.
@@ -170,8 +170,8 @@ type ModelServe struct {
 	BaseChat    bool   `json:"base_chat"`
 }
 
-// BuildStart merges a trained adapter into its base and exports the result, on a machine that trains (M3 of the
-// retire-old-worker lane): what the old per-box worker's "Full" and "Compact" builds made. It is a run like a
+// BuildStart merges a trained adapter into its base and exports the result, on a machine that trains:
+// what Wedge's "Full" and "Compact" builds make. It is a run like a
 // training: it takes the box training lock, fetches its base and adapter by hash, reports progress with its
 // job_id and attempt, uploads through write-once links asked for at upload time, is stopped by train.stop, and
 // ends with one last report. Kind is BuildMerged (16-bit safetensors, sharded) or BuildCompact (one GGUF file,
@@ -191,7 +191,7 @@ type BuildAdapter struct {
 	Files  []File `json:"files"`
 }
 
-// Build kinds: Wedge's own names for them (ligax-wedge platform-ft BUILD_KINDS).
+// Build kinds: Wedge's own names for them.
 const (
 	BuildMerged  = "merged"
 	BuildCompact = "compact"

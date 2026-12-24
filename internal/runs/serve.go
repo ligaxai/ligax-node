@@ -1,7 +1,6 @@
 package runs
 
-// Serving (M5c): the machine's model servers for chats that come down the relay. Since the retire-old-worker
-// lane's M2 a machine runs several at once, one per base (by repo id), each holding every adapter loaded for its
+// Serving: the machine's model servers for chats that come down the relay. A machine runs several at once, one per base (by repo id), each holding every adapter loaded for its
 // base (vLLM serves many LoRAs on one base). The pack keeps no route that loads an adapter (R3.2,
 // engine/SPEC.md), so a load or an unload changes that base's set and restarts that server alone (M5-D2): its
 // new chats wait while it drains and starts again, answers in flight finish first, and the other servers are

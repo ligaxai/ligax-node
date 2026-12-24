@@ -365,7 +365,7 @@ def test_host_memory_running_out_is_out_of_memory() -> None:
     assert not _is_oom(ValueError("bad shape"))
 
 
-# --- merge (the retire-old-worker lane's M3) ---------------------------------------------------------------------
+# --- merge ---------------------------------------------------------------------------------------------------------
 
 
 def adapter_for(base_dir: Path, folder: Path) -> Path:

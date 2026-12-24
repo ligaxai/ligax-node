@@ -373,7 +373,8 @@ machine, never `403`. A machine reads `404` as "no pool list": normal, and not l
 the server's gate is the boundary either way. Each time the program fetches the release list it fetches the pool
 list too, and:
 - checks its signature with the built-in release keys and the pool domain, its rules and its dates; a list that
-  fails leaves the machine on the pool list it had, and is logged. It keeps the pool list in memory only, asks again
+  fails leaves the machine on the pool list it had, and is logged, until that list's expiry: from then (checked
+  every minute) it gives no packs and its images are pruned. It keeps the pool list in memory only, asks again
   at every start, and refuses one whose serial is below the last it took since it started;
 - refuses a pool pack whose engine the release list also names (logged): the pool channel can add an engine, never
   change which code runs one every machine has;
@@ -388,7 +389,7 @@ as for any pack.
 
 **Clean-up.** Pool images are pruned as release-list images are, by digest, and only directly under the pool
 registry's path. Until the machine has heard whether it has a pool list (after a start), pool images are kept, so a
-restart does not remove what it is about to run again. After a `404`, every pool image is removed.
+restart does not remove what it is about to run again. After a `404`, or once the held pool list expires, every pool image is removed.
 
 **Publishing.** `release/publish-pool.sh pool-packs.json` builds the list (`ligax-release pool`), has the release
 key sign `ligax-release msg -pool`'s bytes in the KMS, wraps the signature (`ligax-release sig -pool`), checks it as

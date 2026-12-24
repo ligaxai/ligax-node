@@ -172,7 +172,7 @@ func Read(ctx context.Context, disk string) Readings {
 	case memOK:
 		// Shared memory, or no GPU: the host's figures are the machine's.
 		r.MemoryTotal, r.MemoryFree, r.MemorySource = ptr(total), ptr(avail), ptr("host")
-		// Nothing of LigaX's runs yet (M3): everything in use is other programs'.
+		// Nothing of LigaX's runs yet: everything in use is other programs'.
 		r.MemoryOthers = ptr(total - min(avail, total))
 	}
 	if len(gpus) > 0 {

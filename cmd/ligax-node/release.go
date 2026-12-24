@@ -255,6 +255,12 @@ func releaseLoop(ctx context.Context, h *release.Holder, pool *poolChannel, hint
 				refreshPool(ctx, h, pool, log)
 			}
 			hint = 0
+		} else if pool != nil && pool.list.DropExpired() {
+			// The held pool list expired between fetches: its packs drop out now and their images are pruned.
+			log.Info("pool list expired")
+			if l := h.List(); l != nil && h.Took != nil {
+				h.Took(l)
+			}
 		}
 		select {
 		case <-ctx.Done():

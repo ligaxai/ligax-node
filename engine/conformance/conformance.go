@@ -496,7 +496,7 @@ func buildFile(kind, name string) bool {
 	return ok && (ext == ".safetensors" || ext == ".json" || ext == ".txt" || ext == ".model" || ext == ".jinja")
 }
 
-// merge checks a trainer's merge verb (the retire-old-worker lane's M3) for each kind describe lists: one final
+// merge checks a trainer's merge verb for each kind describe lists: one final
 // event, the output format the kind makes, every named file present, plain and of a kind a build may store, and
 // at least one weights file. A kind it does not list, and one that does not exist, must be refused by name.
 func (c *checker) merge(ctx context.Context, d engine.Describe, adapter *engine.Adapter) {

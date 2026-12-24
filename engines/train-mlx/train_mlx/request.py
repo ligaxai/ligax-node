@@ -104,8 +104,11 @@ class TrainRequest:
 
 def train_request(req: dict[str, Any]) -> TrainRequest:
     base = req.get("base")
+    if base is None:
+        # engine/SPEC.md: a method that needs a base and is sent none ends base_missing.
+        raise PackError("base_missing", "this method needs a base and none was sent")
     if not isinstance(base, dict):
-        raise PackError("bad_request", "base is missing")
+        raise PackError("bad_request", "base is not an object")
     repo_id, revision = base.get("repo_id"), base.get("revision")
     # The adapter names its base by these (Wedge checks adapter_config.json against repo_id), never by the local
     # folder it was loaded from.

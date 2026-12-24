@@ -1,7 +1,7 @@
 package runs
 
-// Builds (M3 of the retire-old-worker lane): a build.start merges a trained adapter into its base and exports
-// the result, as the old per-box worker's "Full" (merged) and "Compact" builds did. It is carried out as a run:
+// Builds: a build.start merges a trained adapter into its base and exports
+// the result, as Wedge's "Full" (merged) and "Compact" builds did. It is carried out as a run:
 // one at a time with trainings, under the box training lock, its base and adapter fetched and checked by hash,
 // the pack's `merge` verb run in its container under the memory guard, its reports kept and sent in order, its
 // files uploaded through write-once links asked for at upload time, stopped by train.stop, and its files deleted
@@ -21,11 +21,11 @@ import (
 )
 
 // buildKinds are the kinds each trainer pack builds here. A kind no pack lists is refused no_engine, so Wedge
-// sees it in the heartbeat's engines (M3b) before it asks. Compact needs llama.cpp's converter and quantizer in
+// sees it in the heartbeat's engines before it asks. Compact needs llama.cpp's converter and quantizer in
 // the pack's image, which train-torch does not carry yet: until it does, only merged is listed.
 var buildKinds = map[string][]string{"train-torch": {protocol.BuildMerged}}
 
-// Wedge's error codes a failed build is reported with (ligax-wedge platform-ft builds: the old worker's).
+// Wedge's error codes a failed build is reported with (the same codes Wedge's build records use).
 const (
 	codeAdapterUnavailable = "adapter_unavailable"
 	codeMergeFailed        = "merge_failed"
