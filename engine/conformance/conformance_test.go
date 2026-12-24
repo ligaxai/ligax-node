@@ -54,7 +54,8 @@ func TestAGoodPackPasses(t *testing.T) {
 			if f := r.Failed(); len(f) > 0 {
 				t.Fatalf("failed: %+v", f)
 			}
-			if kind == "train" && len(r) != 6 { // describe, selftest, train, unknown setting, stop, resume
+			// describe, selftest, train, unknown setting, stop, resume, merge merged, merge refused
+			if kind == "train" && len(r) != 8 {
 				t.Fatalf("ran %d checks: %+v", len(r), r)
 			}
 		})
@@ -79,6 +80,10 @@ func TestBrokenPacksAreCaught(t *testing.T) {
 		{"train", "long_line", "train: final event"},
 		{"train", "leaks_on_stop", "stop: privacy"},
 		{"train", "claims_extra", "selftest"},
+		{"train", "bad_build", "describe"},
+		{"train", "merge_wrong_format", "merge merged"},
+		{"train", "merge_runs_code", "merge merged"},
+		{"train", "merge_accepts_any", "merge refused"},
 	}
 	for _, c := range cases {
 		t.Run(c.kind+"/"+c.fault, func(t *testing.T) {

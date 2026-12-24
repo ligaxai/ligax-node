@@ -68,7 +68,7 @@ hardware off (R1.4), but cannot choose or downgrade the code that runs.
 Rules:
 
 1. Unknown fields in the request are ignored. Unknown event types are ignored by the program.
-2. Every run of `selftest` and `train` ends with **exactly one** final event, `result` or `error`, and nothing
+2. Every run of `selftest`, `train` and `merge` ends with **exactly one** final event, `result` or `error`, and nothing
    after it. Exit code 0 with `result`, non-zero with `error`. Exiting without a final event is reported as
    `error` `crashed`.
 3. `progress` never goes down within one run and stays within 0–100.
@@ -87,7 +87,7 @@ Rules:
    it, so memory is always given back.
 7. Paths in requests are local and already exist; the program downloads and checks files before it starts a pack.
    A pack makes no network calls, except that a server answers on `127.0.0.1` only.
-8. The memory a pack may use is `memory_cap_bytes`, sent in every `selftest`, `train` and `serve` request. A trainer applies it inside its framework (on PyTorch,
+8. The memory a pack may use is `memory_cap_bytes`, sent in every `selftest`, `train`, `merge` and `serve` request. A trainer applies it inside its framework (on PyTorch,
    `torch.cuda.set_per_process_memory_fraction`), so it fails with `out_of_memory` before the machine runs short.
    The program's own memory guard (R1.11) is the second line, not the first.
 
@@ -102,7 +102,9 @@ Request `{}`. One event, then exit 0:
  "adapter_formats":["peft-safetensors"],"base_formats":["hf"],"methods":["lora","qlora"],"resumable":true}
 ```
 
-`kind` is `train` or `serve`. `methods` is for trainers only. `base_formats` says what a base must be for this
+`kind` is `train` or `serve`. `methods` is for trainers only. `builds` (trainers, optional) lists the kinds its
+`merge` verb makes on this machine, `merged` and/or `compact`, proved by what the pack holds (compact needs
+llama.cpp), never assumed; a trainer without it has no `merge` verb. `base_formats` says what a base must be for this
 pack: `hf` (a Hugging Face folder of safetensors) or `gguf` (one GGUF file, which the program passes as
 `base.path`). The program prepares a base in a format the pack names; a pack that omits it means `hf`.
 
@@ -152,6 +154,33 @@ Events:
 
 `resume_from` names a `checkpoint` `dir` from an earlier attempt on this machine. The run goes on from that step.
 
+### `merge` (trainers that list `builds`)
+
+A trained adapter folded into its base and exported, for Wedge's "Full" and "Compact" builds (`build.start` in
+[`protocol/SPEC.md`](../protocol/SPEC.md)). One run, no checkpoint: a merge stopped part way starts again.
+
+```json
+{"v":1,"job_id":"j-1.build-merged","attempt":1,"kind":"merged",
+ "base":{"repo_id":"Qwen/Qwen3-4B","revision":"…","path":"/…"},
+ "adapter":{"format":"peft-safetensors","dir":"/…"},"output_dir":"/…/out","memory_cap_bytes":17179869184}
+```
+
+- `merged`: the base at 16 bits (bf16 where the GPU has it natively, else fp16) with the adapter merged in, saved as
+  safetensors shards of at most 5 GB, with the base's config and tokenizer. Output format `merged-safetensors`.
+- `compact`: the merged model converted by llama.cpp and quantized to q4_k_m: one file, `model-q4_k_m.gguf`. Output
+  format `gguf`. A pack that cannot make it ends with `unsupported_kind` before loading anything.
+- The base loads **whole onto the GPU** (`device_map={"": 0}` on PyTorch), never partly on the CPU: a placement by
+  the GPU's free memory spills layers to the CPU on a machine whose GPU shares its memory. A merge always runs on the
+  16-bit base, whatever method trained the adapter.
+- The adapter is read from `adapter.dir`, read-only; only `peft-safetensors` is merged. An unknown `kind` is
+  `bad_request`.
+
+Events: `progress` (`state` `building` or `saving`), then `result`
+`{"output": {"format", "dir", "files": […]}}` or `error`. `files` are plain names in `dir`, inside `output_dir`, each
+ending in `.safetensors`, `.json`, `.txt`, `.model` or `.jinja` (merged), or `.gguf` (compact); anything else the
+pack writes it removes first (transformers writes a README). The program refuses any other name, a file outside the
+output folder, and the wrong format for the kind.
+
 ### `serve` (servers)
 
 ```json
@@ -182,7 +211,7 @@ Converting between them is a separate, tested step (lane 2 R6a.4); a pack only n
 
 ## Error codes
 
-`bad_request`, `base_missing`, `unsupported_method`, `out_of_memory`, `stopped`, `selftest_failed`, `no_gpu`,
-`failed`, and `crashed` (set by the program, never by a pack). `no_gpu` ends a `train` of a pack built for a GPU
+`bad_request`, `base_missing`, `unsupported_method`, `unsupported_kind` (a `merge` of a kind the pack does not
+make here), `out_of_memory`, `stopped`, `selftest_failed`, `no_gpu`, `failed`, and `crashed` (set by the program, never by a pack). `no_gpu` ends a `train` of a pack built for a GPU
 this machine does not have, or cannot use (no driver): by name, before anything touches the GPU, never a crash. The
 same pack's `selftest` fails first with reason `no_gpu` (or `driver_too_old`), so the program does not place it here.

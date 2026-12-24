@@ -65,8 +65,15 @@ func main() {
 		if fault == "bad_format" {
 			formats = []string{"pickle"}
 		}
-		emit(map[string]any{"t": "describe", "name": "fake-" + kind, "kind": kind, "version": "0.0.1",
-			"adapter_formats": formats, "methods": []string{"lora"}, "resumable": kind == "train"})
+		d := map[string]any{"t": "describe", "name": "fake-" + kind, "kind": kind, "version": "0.0.1",
+			"adapter_formats": formats, "methods": []string{"lora"}, "resumable": kind == "train"}
+		if kind == "train" {
+			d["builds"] = []string{"merged"}
+			if fault == "bad_build" {
+				d["builds"] = []string{"full"}
+			}
+		}
+		emit(d)
 	case "selftest":
 		emit(map[string]any{"t": "progress", "progress": 50, "message": "checking"})
 		size := 0.6
@@ -94,6 +101,8 @@ func main() {
 		}
 	case "train":
 		train(req, stop)
+	case "merge":
+		merge(req)
 	case "serve":
 		serve(req, stop)
 	}
@@ -173,6 +182,37 @@ func train(req map[string]any, stop chan struct{}) {
 	_ = os.WriteFile(filepath.Join(dir, "adapter_config.json"), []byte("{}"), 0o644)
 	emit(map[string]any{"t": "result", "adapter": map[string]any{"format": "peft-safetensors", "dir": dir,
 		"files": []string{"adapter_model.safetensors", "adapter_config.json"}}, "train_loss": 0.2, "tokens_seen": 1000})
+}
+
+// merge folds the adapter into the base as train-torch's merge verb does, in name only: two files. Faults:
+// merge_wrong_format names gguf for a merged build; merge_runs_code lists a .py file; merge_accepts_any takes a
+// kind it does not make.
+func merge(req map[string]any) {
+	kind, _ := req["kind"].(string)
+	if kind != "merged" && fault != "merge_accepts_any" {
+		code := "bad_request"
+		if kind == "compact" {
+			code = "unsupported_kind"
+		}
+		emit(map[string]any{"t": "error", "code": code, "message": "not a kind this pack makes"})
+		os.Exit(1)
+	}
+	emit(map[string]any{"t": "progress", "state": "building", "progress": 10})
+	dir := filepath.Join(req["output_dir"].(string), "merged")
+	_ = os.MkdirAll(dir, 0o755)
+	files := []string{"model.safetensors", "config.json"}
+	if fault == "merge_runs_code" {
+		files = append(files, "modeling.py")
+	}
+	for _, n := range files {
+		_ = os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o644)
+	}
+	format := "merged-safetensors"
+	if fault == "merge_wrong_format" {
+		format = "gguf"
+	}
+	emit(map[string]any{"t": "progress", "state": "saving", "progress": 100})
+	emit(map[string]any{"t": "result", "output": map[string]any{"format": format, "dir": dir, "files": files}})
 }
 
 func serve(req map[string]any, stop chan struct{}) {

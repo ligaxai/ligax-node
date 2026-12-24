@@ -51,6 +51,8 @@ var AdapterFormats = map[string]bool{FormatPEFT: true, FormatMLX: true, FormatGG
 var ErrorCodes = map[string]bool{
 	"bad_request": true, "base_missing": true, "unsupported_method": true, "out_of_memory": true,
 	"stopped": true, "selftest_failed": true, "no_gpu": true, "failed": true,
+	// unsupported_kind: a merge of a kind this pack does not make here (compact without llama.cpp).
+	"unsupported_kind": true,
 }
 
 // SelftestReasons are the fixed reasons a failed self-test may give (Wedge shows a help page for each).
@@ -84,7 +86,15 @@ type Describe struct {
 	BaseFormats    []string `json:"base_formats,omitempty"` // "hf" or "gguf"; none means "hf"
 	Methods        []string `json:"methods"`
 	Resumable      bool     `json:"resumable"`
+	// Builds are the kinds a trainer's `merge` verb makes here ("merged", "compact"); none: it has no merge verb.
+	Builds []string `json:"builds,omitempty"`
 }
+
+// BuildKinds are the kinds a `merge` may make, and BuildOutput the output format each one names.
+var (
+	BuildKinds  = map[string]bool{"merged": true, "compact": true}
+	BuildOutput = map[string]string{"merged": "merged-safetensors", "compact": "gguf"}
+)
 
 // SelftestResult is a passed self-test's result event.
 type SelftestResult struct {

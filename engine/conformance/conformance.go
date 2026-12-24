@@ -143,11 +143,15 @@ func Verify(ctx context.Context, o Options) Report {
 			c.trainNoGPU(ctx, dataset)
 			c.unknownSetting(ctx, dataset)
 			c.pass("stop and resume: skipped, no GPU (expected)")
+			if len(d.Builds) > 0 {
+				c.pass("merge: skipped, no GPU (expected)")
+			}
 			break
 		}
-		c.train(ctx, d, dataset)
+		adapter := c.train(ctx, d, dataset)
 		c.unknownSetting(ctx, dataset)
 		c.stopAndResume(ctx, d, dataset)
+		c.merge(ctx, d, adapter)
 	case engine.KindServe:
 		c.serve(ctx)
 	}
@@ -265,6 +269,12 @@ func (c *checker) describe(ctx context.Context) (engine.Describe, bool) {
 	case len(d.AdapterFormats) == 0:
 		c.fail("describe", "no adapter formats")
 	default:
+		for _, k := range d.Builds {
+			if !engine.BuildKinds[k] || d.Kind != engine.KindTrain {
+				c.fail("describe", "builds names %q: only a trainer builds, and only merged or compact", k)
+				return d, false
+			}
+		}
 		for _, fm := range d.AdapterFormats {
 			if !engine.AdapterFormats[fm] {
 				c.fail("describe", "adapter format %q is not in SPEC", fm)
@@ -379,37 +389,126 @@ func (c *checker) trainReq(dataset, out string, settings map[string]any, resume 
 		"resume_from": resume, "memory_cap_bytes": c.o.MemoryCap, "a_field_from_the_future": true}
 }
 
-func (c *checker) train(ctx context.Context, d engine.Describe, dataset string) {
+// train runs one training and returns the adapter it wrote, for the merge check (nil when it failed).
+func (c *checker) train(ctx context.Context, d engine.Describe, dataset string) *engine.Adapter {
 	f, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-train"), nil, nil), nil)
 	if err != nil {
 		c.fail("train", "could not start: %v", err)
-		return
+		return nil
 	}
 	if !c.rules("train", f) {
-		return
+		return nil
 	}
 	if f.final.T != engine.EvResult {
 		c.fail("train", "ended with %s %s: %s", f.final.T, f.final.Code, f.final.Message)
-		return
+		return nil
 	}
 	var res struct {
 		Adapter engine.Adapter `json:"adapter"`
 	}
 	if f.final.Decode(&res) != nil || !contains(d.AdapterFormats, res.Adapter.Format) {
 		c.fail("train", "the adapter's format is missing or not one describe named")
-		return
+		return nil
 	}
 	for _, name := range res.Adapter.Files {
 		if _, err := os.Stat(filepath.Join(res.Adapter.Dir, name)); err != nil {
 			c.fail("train", "adapter file %s is missing", name)
-			return
+			return nil
 		}
 	}
 	if len(res.Adapter.Files) == 0 {
 		c.fail("train", "the adapter lists no files")
-		return
+		return nil
 	}
 	c.pass("train")
+	return &res.Adapter
+}
+
+// mergeReq is a merge of the trained adapter into the check's base.
+func (c *checker) mergeReq(kind string, adapter *engine.Adapter, out string) map[string]any {
+	_ = os.MkdirAll(out, 0o755)
+	return map[string]any{"v": 1, "job_id": "conformance.build-" + kind, "attempt": 1, "kind": kind, "base": c.o.Base,
+		"adapter": map[string]any{"format": adapter.Format, "dir": adapter.Dir}, "output_dir": out,
+		"memory_cap_bytes": c.o.MemoryCap, "a_field_from_the_future": true}
+}
+
+// buildFile is a file a build may store (internal/runs buildName): weights, config, tokenizer, or one GGUF.
+func buildFile(kind, name string) bool {
+	ok := name != "" && !strings.ContainsAny(name, `/\`) && !strings.HasPrefix(name, ".")
+	ext := filepath.Ext(name)
+	if kind == "compact" {
+		return ok && ext == ".gguf"
+	}
+	return ok && (ext == ".safetensors" || ext == ".json" || ext == ".txt" || ext == ".model" || ext == ".jinja")
+}
+
+// merge checks a trainer's merge verb (the retire-old-worker lane's M3) for each kind describe lists: one final
+// event, the output format the kind makes, every named file present, plain and of a kind a build may store, and
+// at least one weights file. A kind it does not list, and one that does not exist, must be refused by name.
+func (c *checker) merge(ctx context.Context, d engine.Describe, adapter *engine.Adapter) {
+	if len(d.Builds) == 0 {
+		return // no merge verb: nothing to check
+	}
+	if adapter == nil {
+		c.fail("merge", "no trained adapter to merge (train failed)")
+		return
+	}
+	for _, kind := range d.Builds {
+		check := "merge " + kind
+		f, err := c.run(ctx, "merge", c.mergeReq(kind, adapter, filepath.Join(c.o.WorkDir, "out-merge-"+kind)), nil)
+		if err != nil {
+			c.fail(check, "could not start: %v", err)
+			continue
+		}
+		if !c.rules(check, f) {
+			continue
+		}
+		var res struct {
+			Output engine.Adapter `json:"output"`
+		}
+		if f.final.T != engine.EvResult || f.final.Decode(&res) != nil {
+			c.fail(check, "ended with %s %s: %s", f.final.T, f.final.Code, f.final.Message)
+			continue
+		}
+		if res.Output.Format != engine.BuildOutput[kind] || len(res.Output.Files) == 0 {
+			c.fail(check, "the output's format must be %s, with its files listed", engine.BuildOutput[kind])
+			continue
+		}
+		weights, bad := false, ""
+		for _, name := range res.Output.Files {
+			fi, err := os.Lstat(filepath.Join(res.Output.Dir, name))
+			switch {
+			case !buildFile(kind, name):
+				bad = name + " is not a file a build may store"
+			case err != nil || !fi.Mode().IsRegular():
+				bad = name + " is missing or not a plain file"
+			}
+			weights = weights || strings.HasSuffix(name, ".safetensors") || strings.HasSuffix(name, ".gguf")
+		}
+		if bad == "" && !weights {
+			bad = "no weights file"
+		}
+		if bad != "" {
+			c.fail(check, "%s", bad)
+			continue
+		}
+		c.pass(check)
+	}
+	want := engine.CodeBadInput
+	kind := "a_kind_nobody_knows"
+	if !contains(d.Builds, "compact") {
+		kind, want = "compact", "unsupported_kind" // listed nowhere here: refused by name, before any work
+	}
+	f, err := c.run(ctx, "merge", c.mergeReq(kind, adapter, filepath.Join(c.o.WorkDir, "out-merge-refused")), nil)
+	switch {
+	case err != nil:
+		c.fail("merge refused", "could not start: %v", err)
+	case !c.rules("merge refused", f):
+	case f.final.T != engine.EvError || f.final.Code != want:
+		c.fail("merge refused", "a merge of %s must end with %s, got %s %s", kind, want, f.final.T, f.final.Code)
+	default:
+		c.pass("merge refused")
+	}
 }
 
 // trainNoGPU: with no GPU to use, a GPU build's train ends with no_gpu, keeping every rule on the way.
