@@ -1,4 +1,5 @@
-// fakepack is a pack that follows engine/SPEC.md, for tests. FAKEPACK_KIND picks train or serve;
+// fakepack is a pack that follows engine/SPEC.md, for tests. FAKEPACK_KIND picks train, serve or decision (a
+// trainer like train-decision's LightGBM: method lightgbm, no base, one train bundle, no steps);
 // FAKEPACK_FAULT makes it break one rule, so the conformance tests can prove they catch it.
 package main
 
@@ -59,6 +60,10 @@ func main() {
 			close(stop)
 		}
 	}()
+	if kind == "decision" {
+		decision(verb, req, stop)
+		return
+	}
 	switch verb {
 	case "describe":
 		formats := []string{"peft-safetensors"}
@@ -182,6 +187,64 @@ func train(req map[string]any, stop chan struct{}) {
 	_ = os.WriteFile(filepath.Join(dir, "adapter_config.json"), []byte("{}"), 0o644)
 	emit(map[string]any{"t": "result", "adapter": map[string]any{"format": "peft-safetensors", "dir": dir,
 		"files": []string{"adapter_model.safetensors", "adapter_config.json"}}, "train_loss": 0.2, "tokens_seen": 1000})
+}
+
+// decision is a base-free, stepless trainer, as train-decision's LightGBM is. Faults: wants_base (its self-test
+// claims a base size it was not given), claims_zero (train_up_to_b 0, neither null nor a base) and leaks_prompt
+// (it prints its bundle).
+func decision(verb string, req map[string]any, stop chan struct{}) {
+	switch verb {
+	case "describe":
+		emit(map[string]any{"t": "describe", "name": "fake-decision", "kind": "train", "version": "0.0.1",
+			"adapter_formats": []string{"decision-lightgbm"}, "methods": []string{"lightgbm"}, "resumable": false})
+	case "selftest":
+		res := map[string]any{"t": "result", "proved": []string{"train"}, "train_up_to_b": nil, "run_up_to_b": nil,
+			"first_word_ms": nil}
+		if fault == "wants_base" {
+			res["train_up_to_b"] = 4
+		}
+		if fault == "claims_zero" {
+			res["train_up_to_b"] = 0
+		}
+		emit(res)
+	case "train":
+		settings, _ := req["settings"].(map[string]any)
+		switch b, _ := os.ReadFile(fmt.Sprint(req["dataset_path"])); {
+		case req["method"] != "lightgbm":
+			emit(map[string]any{"t": "error", "code": "unsupported_method", "message": "this pack trains lightgbm"})
+			os.Exit(1)
+		case req["base"] != nil:
+			emit(map[string]any{"t": "error", "code": "bad_request", "message": "lightgbm uses no base"})
+			os.Exit(1)
+		case len(settings) > 0:
+			emit(map[string]any{"t": "error", "code": "bad_request", "message": "settings travel in the bundle"})
+			os.Exit(1)
+		case !strings.Contains(string(b), `"kind": "ligax.decision-train-bundle"`):
+			emit(map[string]any{"t": "error", "code": "bad_request", "message": "the dataset is not a train bundle"})
+			os.Exit(1)
+		}
+		if fault == "leaks_prompt" {
+			b, _ := os.ReadFile(fmt.Sprint(req["dataset_path"]))
+			fmt.Fprintln(os.Stderr, "bundle:", string(b))
+		}
+		emit(map[string]any{"t": "progress", "state": "preparing", "progress": 5})
+		emit(map[string]any{"t": "progress", "state": "training", "progress": 20})
+		select {
+		case <-stop:
+			emit(map[string]any{"t": "error", "code": "stopped", "message": "stopped on request"})
+			os.Exit(1)
+		case <-time.After(time.Second):
+		}
+		dir := filepath.Join(req["output_dir"].(string), "decision")
+		_ = os.MkdirAll(dir, 0o755)
+		files := []string{"model.txt", "features.json", "metrics.json", "predictions.json"}
+		for _, n := range files {
+			_ = os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o644)
+		}
+		emit(map[string]any{"t": "progress", "state": "saving", "progress": 100})
+		emit(map[string]any{"t": "result", "adapter": map[string]any{"format": "decision-lightgbm", "dir": dir,
+			"files": files}, "train_loss": nil, "eval_loss": nil, "tokens_seen": nil})
+	}
 }
 
 // merge folds the adapter into the base as train-torch's merge verb does, in name only: two files. Faults:

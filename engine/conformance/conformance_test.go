@@ -98,6 +98,72 @@ func TestBrokenPacksAreCaught(t *testing.T) {
 	}
 }
 
+// decisionFake is the fake decision trainer with the options a base-free, stepless pack is checked with: its
+// method, its own dataset (a train bundle carrying the canary placeholder) and no base.
+func decisionFake(t *testing.T, fault string) Options {
+	o := fake(t, "decision", fault)
+	o.Base, o.Settings = Base{}, nil
+	o.Method, o.BaseFree, o.Stepless = "lightgbm", true, true
+	o.Dataset = filepath.Join(t.TempDir(), "bundle.jsonl")
+	bundle := `{"contract_version": "1", "kind": "ligax.decision-train-bundle", "rows": [{"text": {"note": "` + CanaryPlaceholder + `"}}]}`
+	if err := os.WriteFile(o.Dataset, []byte(bundle+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+// A base-free trainer passes with its own method, dataset and no base, and train_up_to_b null; the same pack
+// checked as a base-using one does not, and a base size of 0 is caught either way.
+func TestABaseFreeTrainerPassesOnlyAsOne(t *testing.T) {
+	r := Verify(context.Background(), decisionFake(t, ""))
+	if f := r.Failed(); len(f) > 0 {
+		t.Fatalf("failed: %+v", f)
+	}
+	// describe, selftest, train, unknown setting, stop: not resumable, no builds
+	if len(r) != 5 {
+		t.Fatalf("ran %d checks: %+v", len(r), r)
+	}
+	cases := []struct {
+		name  string
+		opts  func(*Options)
+		fault string
+		check string
+	}{
+		// Checked as a chat LoRA: method lora is refused, and train_up_to_b null is still required to be a size.
+		{"as a lora trainer", func(o *Options) { o.Method, o.BaseFree = "", false }, "", "selftest"},
+		{"method lora", func(o *Options) { o.Method = "" }, "", "train"},
+		{"sent a base", func(o *Options) { o.BaseFree, o.Base = false, Base{RepoID: "t/tiny", Revision: "r", ParamsB: 4} }, "", "train"},
+		{"the chat dataset", func(o *Options) { o.Dataset = "" }, "", "train"},
+		{"a size it was not given", nil, "wants_base", "selftest"},
+		{"train_up_to_b 0", nil, "claims_zero", "selftest"},
+		{"waits for a step", func(o *Options) { o.Stepless = false }, "", "stop"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			o := decisionFake(t, c.fault)
+			if c.opts != nil {
+				c.opts(&o)
+			}
+			for _, f := range Verify(context.Background(), o).Failed() {
+				if f.Check == c.check {
+					return
+				}
+			}
+			t.Fatalf("not caught by %q", c.check)
+		})
+	}
+}
+
+// The dataset option carries the canary, so a pack that prints its training text is still caught.
+func TestTheDatasetOptionKeepsThePrivacyCheck(t *testing.T) {
+	for _, f := range Verify(context.Background(), decisionFake(t, "leaks_prompt")).Failed() {
+		if f.Check == "train: privacy" {
+			return
+		}
+	}
+	t.Fatal("a pack printing its own dataset was not caught")
+}
+
 // A GPU build on a machine with no GPU passes only by ending train with no_gpu, by name: not by training (it would
 // not be the build it says), and not by dying (a crash is what this check exists to catch).
 func TestAGPUBuildWithNoGPUMustSaySo(t *testing.T) {
@@ -139,8 +205,16 @@ func TestPack(t *testing.T) {
 	if err := json.Unmarshal([]byte(cmdJSON), &o.Pack.Command); err != nil {
 		t.Fatalf("LIGAX_PACK is a JSON array: %v", err)
 	}
-	if err := json.Unmarshal([]byte(baseJSON), &o.Base); err != nil {
-		t.Fatalf("LIGAX_PACK_BASE: %v", err)
+	// A trainer that is not a chat LoRA: its method, its own dataset file (CanaryPlaceholder in it is replaced by
+	// the canary), and for one that uses no base, base null and train_up_to_b null allowed (Options.BaseFree); a
+	// trainer with no steps (one LightGBM fit) is stopped at its first training progress (Options.Stepless).
+	o.Method, o.Dataset = os.Getenv("LIGAX_PACK_METHOD"), os.Getenv("LIGAX_PACK_DATASET")
+	o.BaseFree, o.Stepless = os.Getenv("LIGAX_PACK_BASE_FREE") == "1", os.Getenv("LIGAX_PACK_STEPLESS") == "1"
+	// The base may be left out only for a base-free check: anything else needs a base to train or serve.
+	if baseJSON != "" || !o.BaseFree {
+		if err := json.Unmarshal([]byte(baseJSON), &o.Base); err != nil {
+			t.Fatalf("LIGAX_PACK_BASE: %v", err)
+		}
 	}
 	// On a runner with no GPU a trainer's self-test fails honestly (no_gpu); say so, never by default.
 	o.AllowSelftestFailure = os.Getenv("LIGAX_PACK_ALLOW_SELFTEST_FAILURE") == "1"

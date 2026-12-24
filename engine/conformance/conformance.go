@@ -6,6 +6,9 @@
 //	LIGAX_PACK='["python3","-m","train_mlx"]' \
 //	LIGAX_PACK_BASE='{"repo_id":"Qwen/Qwen3-0.6B","revision":"…","path":"/models/qwen3-0.6b","params_b":0.6}' \
 //	go test ./engine/conformance -run TestPack -v -timeout 60m
+//
+// A trainer that is not a chat LoRA (train-decision) names its method, its own dataset and, for a trainer that
+// uses no base, LIGAX_PACK_BASE_FREE=1; see TestPack for every variable.
 package conformance
 
 import (
@@ -61,7 +64,26 @@ type Options struct {
 	ExpectNoGPU bool
 	// WorkDir holds datasets and outputs. Default a new temporary folder.
 	WorkDir string
+	// Method is the training method every train request names. Default "lora".
+	Method string
+	// Dataset, when set, is a file of the trainer's own data, sent in place of the suite's chat dataset (a
+	// decision trainer reads one train bundle, not chat lines). It is copied into WorkDir with every
+	// CanaryPlaceholder in it replaced by the run's canary, so the privacy checks still look for training text: a
+	// dataset without the placeholder leaves them nothing to find.
+	Dataset string
+	// BaseFree says Method uses no base (LightGBM in train-decision): train requests send "base": null, as the
+	// program does for a train.start whose base is null, and a self-test that proved train may give
+	// train_up_to_b null, since a pack that proved only base-free trainers trained no base. A number there is
+	// still checked against Base. Base may then be empty: the self-test is sent no bases.
+	BaseFree bool
+	// Stepless says Method trains in one fit with no steps to report (LightGBM): the stop check stops it at its
+	// first training progress instead of after a finished step. Rule 4's "after a step" is about having
+	// something to checkpoint, and a trainer with no steps has none (it must not be resumable).
+	Stepless bool
 }
+
+// CanaryPlaceholder is the text in Options.Dataset that is replaced by the run's canary.
+const CanaryPlaceholder = "${LIGAX_CANARY}"
 
 // Finding is one check's outcome.
 type Finding struct {
@@ -100,6 +122,21 @@ func freePort() int {
 }
 
 func (c *checker) maxParams() float64 { return c.o.Base.ParamsB }
+
+func (c *checker) method() string {
+	if c.o.Method != "" {
+		return c.o.Method
+	}
+	return "lora"
+}
+
+// base is what a train request sends as its base: null for a base-free method.
+func (c *checker) base() any {
+	if c.o.BaseFree {
+		return nil
+	}
+	return c.o.Base
+}
 
 func (c *checker) pass(check string) { c.r = append(c.r, Finding{Check: check, OK: true}) }
 
@@ -288,7 +325,11 @@ func (c *checker) describe(ctx context.Context) (engine.Describe, bool) {
 }
 
 func (c *checker) selftest(ctx context.Context, d engine.Describe) {
-	req := map[string]any{"v": 1, "bases": []Base{c.o.Base}, "agent_message_tokens": 3000,
+	bases := []Base{c.o.Base}
+	if c.o.BaseFree && c.o.Base.RepoID == "" {
+		bases = []Base{} // a base-free trainer checked with no base at all
+	}
+	req := map[string]any{"v": 1, "bases": bases, "agent_message_tokens": 3000,
 		"memory_cap_bytes": c.o.MemoryCap}
 	if c.o.Socket != "" && d.Kind == engine.KindServe {
 		req["socket"] = c.o.Socket // where it answers while it measures
@@ -345,8 +386,11 @@ func (c *checker) selftest(ctx context.Context, d engine.Describe) {
 		c.fail("selftest", "train_up_to_b is set but train was not proved")
 	case !proved["run"] && (res.RunUpToB != nil || res.FirstWordMS != nil):
 		c.fail("selftest", "run_up_to_b or first_word_ms is set but run was not proved")
-	case proved["train"] && (res.TrainUpToB == nil || *res.TrainUpToB <= 0):
+	case proved["train"] && !c.o.BaseFree && (res.TrainUpToB == nil || *res.TrainUpToB <= 0):
 		c.fail("selftest", "proved train but train_up_to_b is empty")
+	case proved["train"] && c.o.BaseFree && res.TrainUpToB != nil && *res.TrainUpToB <= 0:
+		// null: only base-free trainers were proved. A number is a base it trained, so it must be one.
+		c.fail("selftest", "train_up_to_b must be null or a base size over 0")
 	case proved["run"] && (res.RunUpToB == nil || *res.RunUpToB <= 0):
 		c.fail("selftest", "proved run but run_up_to_b is empty")
 	case proved["run"] && (res.FirstWordMS == nil || *res.FirstWordMS <= 0):
@@ -361,6 +405,16 @@ func (c *checker) selftest(ctx context.Context, d engine.Describe) {
 func (c *checker) dataset() string {
 	dir := filepath.Join(c.o.WorkDir, "data")
 	_ = os.MkdirAll(dir, 0o755)
+	if c.o.Dataset != "" {
+		raw, err := os.ReadFile(c.o.Dataset)
+		if err != nil {
+			c.fail("dataset", "could not read %s: %v", c.o.Dataset, err)
+			return c.o.Dataset // the train checks then fail on the pack's own refusal
+		}
+		p := filepath.Join(dir, filepath.Base(c.o.Dataset))
+		_ = os.WriteFile(p, bytes.ReplaceAll(raw, []byte(CanaryPlaceholder), []byte(c.canary)), 0o644)
+		return p
+	}
 	var b strings.Builder
 	for i := 0; i < 16; i++ {
 		row := map[string]any{"messages": []map[string]string{
@@ -384,7 +438,7 @@ func (c *checker) trainReq(dataset, out string, settings map[string]any, resume 
 	if settings == nil {
 		settings = map[string]any{}
 	}
-	return map[string]any{"v": 1, "job_id": "conformance", "attempt": 1, "base": c.o.Base, "method": "lora",
+	return map[string]any{"v": 1, "job_id": "conformance", "attempt": 1, "base": c.base(), "method": c.method(),
 		"settings": settings, "dataset_path": dataset, "held_out_path": nil, "output_dir": out,
 		"resume_from": resume, "memory_cap_bytes": c.o.MemoryCap, "a_field_from_the_future": true}
 }
@@ -552,8 +606,9 @@ func (c *checker) stopAndResume(ctx context.Context, d engine.Describe, dataset 
 	var stoppedAt time.Time
 	f, err := c.run(ctx, "train", c.trainReq(dataset, filepath.Join(c.o.WorkDir, "out-stop"), nil, nil),
 		func(r *engine.Run, e engine.Event) {
-			// After a finished step: before the first one a trainer has nothing to checkpoint (SPEC rule 4).
-			if stoppedAt.IsZero() && e.T == engine.EvProgress && e.State == "training" && e.Step != nil {
+			// After a finished step: before the first one a trainer has nothing to checkpoint (SPEC rule 4). A
+			// stepless trainer has no step to wait for, and nothing to checkpoint at all.
+			if stoppedAt.IsZero() && e.T == engine.EvProgress && e.State == "training" && (e.Step != nil || c.o.Stepless) {
 				stoppedAt = time.Now()
 				r.Stop()
 			}
@@ -587,6 +642,10 @@ func (c *checker) stopAndResume(ctx context.Context, d engine.Describe, dataset 
 	}
 	c.pass("stop")
 	if !d.Resumable {
+		return
+	}
+	if c.o.Stepless {
+		c.fail("resume", "a stepless trainer has no step to resume from: describe must say resumable false")
 		return
 	}
 	var ck struct {

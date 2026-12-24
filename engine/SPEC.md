@@ -12,7 +12,10 @@ are Python, `serve-llamacpp` wraps a native server), and a pack that misbehaves 
 | `serve-llamacpp` | serve | Linux, Windows, macOS | lane 2 |
 | `train-decision` | train | Linux, LigaX's own machines only (the pool list) | LigaX, private |
 
-[`conformance`](conformance/) checks a pack against this page. Every pack must pass it before it ships.
+[`conformance`](conformance/) checks a pack against this page. Every pack must pass it before it ships. A trainer that is
+not a chat LoRA is checked with its own method and dataset, and a base-free one with no base
+(`Options.Method`, `Dataset`, `BaseFree`, `Stepless`; `LIGAX_PACK_METHOD`, `LIGAX_PACK_DATASET`,
+`LIGAX_PACK_BASE_FREE`, `LIGAX_PACK_STEPLESS` for `TestPack`).
 
 ## Running a pack
 
@@ -127,7 +130,11 @@ What the machine can do, **proved by doing it**, never guessed from the GPU's na
 
 - `proved` lists only what it did. A trainer proves `train`, a server proves `run`.
 - `train_up_to_b` / `run_up_to_b`: the largest base, in billions of parameters, it trained or ran in this test,
-  so never more than the largest `params_b` it was given. Required for what it proved, `null` otherwise.
+  so never more than the largest `params_b` it was given. Required for what it proved, `null` otherwise. One
+  exception: a trainer that proved only methods that use no base (train-decision's LightGBM, when no decider base
+  could be tried) proved `train` with `train_up_to_b` `null`, since it trained no base. Wedge reads that as "no
+  base proved" and must place only base-free runs on it; the conformance suite allows it only when told the method
+  is base-free.
 - `first_word_ms`: time to the first word for a message of `agent_message_tokens` tokens, measured, servers only.
   Whether that is quick enough for agents is Wedge's call (`quick_enough_for_agents`), not the pack's.
 - On failure: `{"t":"error","code":"selftest_failed","reason":"no_gpu","detail":"…"}` with `reason` one of
@@ -161,7 +168,8 @@ Events:
 
 `files` are plain names in `dir`, inside `output_dir`, each ending in `.safetensors` or `.json`, plus the exact
 names a format adds below (`decision-lightgbm`: `model.txt`). The program refuses any other name, so the run fails
-and nothing is stored.
+and nothing is stored. A trainer with no steps (one LightGBM fit) reports `training` progress with no `step`, and
+is not resumable.
 
 `resume_from` names a `checkpoint` `dir` from an earlier attempt on this machine. The run goes on from that step.
 
