@@ -37,10 +37,21 @@ type Pool struct {
 
 // List is the pool list held, nil with none, and whether the machine knows where it stands yet: false until
 // the first fetch was answered, so what was pulled from the pool before a restart is not removed meanwhile.
+// A held list past its expiry (with the clock allowance) is no list, but known: its packs drop out and their
+// images are pruned. The expiry is the only bound on a list nobody renews, so it holds in a running program
+// as it does when a list is taken.
 func (p *Pool) List() (*PoolList, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.expiredLocked() {
+		return nil, true
+	}
 	return p.list, p.known
+}
+
+// expiredLocked says the held list is past its expiry. p.mu is held.
+func (p *Pool) expiredLocked() bool {
+	return p.list != nil && !p.now().Add(-Skew).Before(p.list.ExpiresAt)
 }
 
 // Refresh fetches the pool list and takes it if it checks out. changed says the packs it gives changed. A
@@ -59,13 +70,25 @@ func (p *Pool) Refresh(ctx context.Context) (changed bool, err error) {
 		p.list, p.known = nil, true
 		return changed, nil
 	}
-	if err != nil {
-		return false, err
+	if err == nil {
+		var l *PoolList
+		if l, err = VerifyPool(list, sig, p.Keys, p.now()); err == nil {
+			if changed, err = p.takeLocked(l); err == nil {
+				return changed, nil
+			}
+		}
 	}
-	l, err := VerifyPool(list, sig, p.Keys, p.now())
-	if err != nil {
-		return false, err
+	// Any failure leaves the machine on what it held, unless what it held has expired meanwhile: then it is
+	// dropped, and changed tells the caller to take its packs away.
+	if p.expiredLocked() {
+		p.list, p.known = nil, true
+		return true, err
 	}
+	return false, err
+}
+
+// takeLocked takes a checked pool list. p.mu is held.
+func (p *Pool) takeLocked(l *PoolList) (changed bool, err error) {
 	// A Wedge that serves an older pool list than one already taken is refused: it could otherwise bring back
 	// a pack the publisher replaced. Since start only: across a restart the expiry is the bound.
 	if l.Serial < p.floor {

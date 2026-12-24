@@ -204,6 +204,55 @@ func TestPoolRefresh(t *testing.T) {
 	}
 }
 
+// A held list that expires stops giving packs, whether or not the next fetch works: the expiry is the only bound
+// on a list nobody renews.
+func TestAHeldPoolListThatExpiresGivesNoPacks(t *testing.T) {
+	pub, priv := key(t)
+	list, _ := os.ReadFile("../../docs/pool-list.example.json")
+	files := map[string][]byte{PoolListFile: list, PoolSigFile: SignPool(list, priv)}
+	now := during
+	var down error
+	p := &Pool{Keys: []ed25519.PublicKey{pub}, Now: func() time.Time { return now },
+		Fetch: func(_ context.Context, name string, _ int64) ([]byte, error) {
+			if down != nil {
+				return nil, down
+			}
+			return files[name], nil
+		}}
+	if _, err := p.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	main, err := Parse(marshal(t, example(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pl, _ := p.List(); pl == nil {
+		t.Fatal("no list held")
+	} else if packs, _ := PoolPacks(main, pl); len(packs) == 0 {
+		t.Fatal("the example pool list gives no packs")
+	}
+	// Past the expiry and the clock allowance, Wedge unreachable: no list, known, and the refresh says changed.
+	now = time.Date(2027, 2, 10, 9, 0, 0, 0, time.UTC).Add(Skew)
+	if pl, known := p.List(); pl != nil || !known {
+		t.Fatal("an expired held list is still offered")
+	}
+	down = errors.New("connection refused")
+	if changed, err := p.Refresh(context.Background()); err == nil || !changed {
+		t.Fatalf("changed %t, %v", changed, err)
+	}
+	if packs, _ := PoolPacks(main, nil); len(packs) != 0 {
+		t.Fatal("packs from no pool list")
+	}
+	// The same expired list served again is refused as expired, and nothing comes back.
+	down = nil
+	if _, err := p.Refresh(context.Background()); code(err) != "pool_list_expired" {
+		t.Fatalf("got %v", err)
+	}
+	if pl, _ := p.List(); pl != nil {
+		t.Fatal("an expired list came back")
+	}
+}
+
 // The first answer a 404: known, and nothing else.
 func TestNoPoolListIsQuietFromTheStart(t *testing.T) {
 	p := &Pool{Fetch: func(context.Context, string, int64) ([]byte, error) { return nil, ErrNoPool }}
