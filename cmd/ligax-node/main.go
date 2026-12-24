@@ -45,6 +45,7 @@ import (
 // -X main.defaultStorage=host/bucket,… -X main.defaultOrderKey=<base64url> -X main.defaultPacks=engine=image,…"
 // A release build also sets release.go's releaseKeys, releaseAddress and packRegistry; it then takes its packs
 // and storage from the signed release list (docs/release-list.md), and defaultStorage and defaultPacks stay empty.
+// It may also set poolRegistry, and then asks for the pool list too (docs/release-list.md, "The pool list").
 //
 // The order key is the public half of the key only LigaX's signer holds. It comes with the program, never
 // from Wedge's join answer: a taken-over Wedge could otherwise hand a joining machine its own key and sign
@@ -457,13 +458,17 @@ func run() error {
 				h.Took(l)
 			}
 		}
-		chosen := wireRelease(ctx, h, mgr, upd, log)
+		pool, err := newPool(h, mgr.Token, client.PoolRegistryToken)
+		if err != nil {
+			return fail(err, false)
+		}
+		chosen := wireRelease(ctx, h, pool, mgr, upd, log)
 		a.Packs = chosen.Load
 		if err := h.Open(); err != nil {
 			log.Warn("the held release list was not used", "error", err.Error())
 		}
 		hints := make(chan int64, 1)
-		go releaseLoop(ctx, h, hints, log)
+		go releaseLoop(ctx, h, pool, hints, log)
 		a.Release, a.Storage = h, mgr.CurrentStorage
 		a.Hint = func(serial int64) {
 			select {

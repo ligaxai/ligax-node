@@ -97,7 +97,7 @@ func TestPruningKeepsTheOldBuildsPacksUntilTheUpdateIsHealthy(t *testing.T) {
 	pending, _ := json.Marshal(update.Pending{OrderID: "o-1", From: "1.3.2", To: "1.4.0",
 		KeepPacks: []string{kept + "@sha256:" + strings.Repeat("c", 64)}})
 	os.WriteFile(filepath.Join(dir, update.PendingFile), pending, 0o600)
-	wireRelease(context.Background(), h, mgr, upd, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	wireRelease(context.Background(), h, nil, mgr, upd, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	l, err := release.Parse([]byte(`{"format":1,"serial":7,"issued_at":"2027-01-11T09:00:00Z",
  "expires_at":"2027-02-10T09:00:00Z","programs":[{"version":"1.4.0","target":"linux-amd64",
  "archive":"ligax-node-1.4.0-linux-amd64.tar.gz","sha256":"` + strings.Repeat("a", 64) + `","size":1}],

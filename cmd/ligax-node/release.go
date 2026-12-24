@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -27,6 +28,10 @@ var (
 	releaseKeys    = ""
 	releaseAddress = ""
 	packRegistry   = ""
+	// poolRegistry is where pool packs are pulled from (-X main.poolRegistry=<registry>/<path>;
+	// docs/release-list.md, "The pool list"). Empty: the program never asks for a pool list. Wedge answers it
+	// only to machines LigaX owns, so one build may carry it for every machine: the server is the boundary.
+	poolRegistry = ""
 	// relayHosts are the chat relays' host names, comma-separated (-X main.relayHosts=…). The program
 	// connects to no other relay, whatever Wedge names: someone who takes over Wedge cannot point a
 	// machine's chats elsewhere (M5-D5). A build without them opens no relay socket.
@@ -68,11 +73,75 @@ func newHolder(dir string) (*release.Holder, error) {
 	return &release.Holder{Dir: dir, Keys: keys, Version: version, Address: releaseAddress}, nil
 }
 
+// registryPath is a registry and path images are pulled from: a host, then one or more path segments.
+var registryPath = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]([a-z0-9._-]*[a-z0-9])?)+$`)
+
+// poolChannel is the pool list and the pool registry's tokens (docs/release-list.md, "The pool list"); nil
+// when the build carries no pool registry.
+type poolChannel struct {
+	list *release.Pool
+	cred func(ctx context.Context) (runs.RegistryCredential, error)
+}
+
+// newPool is the pool channel for a release build with a pool registry built in, nil otherwise. It refuses a
+// pool registry that is no registry path: such a build could never pull a pool pack.
+func newPool(h *release.Holder, token func(context.Context) (string, error),
+	registryToken func(ctx context.Context, token string) (*protocol.PoolRegistryToken, error)) (*poolChannel, error) {
+	if h == nil || poolRegistry == "" {
+		return nil, nil
+	}
+	if !registryPath.MatchString(poolRegistry) || poolRegistry == packRegistry {
+		return nil, fmt.Errorf("this build's pool registry %q is not a registry path of its own", poolRegistry)
+	}
+	return &poolChannel{
+		list: &release.Pool{Keys: h.Keys, Address: h.Address, Token: token},
+		cred: func(ctx context.Context) (runs.RegistryCredential, error) {
+			t, err := token(ctx)
+			if err != nil {
+				return runs.RegistryCredential{}, err
+			}
+			a, err := registryToken(ctx, t)
+			if err != nil {
+				return runs.RegistryCredential{}, err
+			}
+			return runs.RegistryCredential{Registry: a.Registry, Username: a.Username, Token: a.Token}, nil
+		},
+	}, nil
+}
+
+// refOf is how internal/runs names a pack: a pool pack's image under the pool registry, any other under the
+// pack registry. "" for an image pack whose registry this build does not carry.
+func refOf(p release.Pack) string {
+	reg := packRegistry
+	if p.Pool {
+		reg = poolRegistry
+	}
+	if p.Image != "" && reg == "" {
+		return ""
+	}
+	return p.Ref(reg)
+}
+
 // packsFrom turns a list into this machine's pack per engine: its own system's builds, the highest spec it
 // speaks, the build for its hardware. A Linux image pack needs the registry built in; without one it is
-// left out (its work is then refused no_engine).
-func packsFrom(l *release.List, nvidia bool, log *slog.Logger) (map[string]string, []string, []protocol.PackChoice) {
-	target := runtime.GOOS + "-" + runtime.GOARCH
+// left out (its work is then refused no_engine). The pool list's packs (pool, nil with none) join the list's
+// in that choice, but never for an engine the list names. poolKnown false: the machine has not heard yet
+// whether it has a pool list, so the pool images it holds are kept.
+func packsFrom(main *release.List, pool *release.PoolList, poolKnown, nvidia bool,
+	log *slog.Logger) (map[string]string, []string, []protocol.PackChoice) {
+	return packsFor(runtime.GOOS+"-"+runtime.GOARCH, main, pool, poolKnown, nvidia, log)
+}
+
+// packsFor is packsFrom for a given GOOS-GOARCH, so a test on one system can check another's.
+func packsFor(target string, main *release.List, pool *release.PoolList, poolKnown, nvidia bool,
+	log *slog.Logger) (map[string]string, []string, []protocol.PackChoice) {
+	extra, refused := release.PoolPacks(main, pool)
+	for _, engine := range refused {
+		log.Warn("pool list: an engine the release list names is refused", "engine", engine)
+	}
+	merged := *main
+	merged.Packs = append(append([]release.Pack(nil), main.Packs...), extra...)
+	l := &merged
 	// Kept: every pack the list names for this system, every build and every spec, so an older program this
 	// machine goes back to still finds its own (docs/release-list.md, "Packs a machine no longer needs").
 	seen := map[int]bool{}
@@ -85,19 +154,22 @@ func packsFrom(l *release.List, nvidia bool, log *slog.Logger) (map[string]strin
 	}
 	var keep []string
 	for _, p := range l.PacksFor(target, every...) {
-		if p.Image != "" && packRegistry == "" {
-			continue
+		if ref := refOf(p); ref != "" {
+			keep = append(keep, ref)
 		}
-		keep = append(keep, p.Ref(packRegistry))
+	}
+	if !poolKnown && poolRegistry != "" {
+		keep = append(keep, runs.KeepUnder(poolRegistry))
 	}
 	out := map[string]string{}
 	var chosen []protocol.PackChoice
 	for engine, p := range release.Choose(l.PacksFor(target, specs...), nvidia) {
-		if p.Image != "" && packRegistry == "" {
+		ref := refOf(p)
+		if ref == "" {
 			log.Warn("release list: an image pack, but this build has no registry", "engine", engine)
 			continue
 		}
-		out[engine] = p.Ref(packRegistry)
+		out[engine] = ref
 		chosen = append(chosen, protocol.PackChoice{Engine: p.Engine, Version: p.Version, Target: p.Target})
 	}
 	// In engine order: the heartbeat says the same thing the same way each time.
@@ -109,12 +181,17 @@ func packsFrom(l *release.List, nvidia bool, log *slog.Logger) (map[string]strin
 // the packs and storage, and removes packs no longer named, except those a build being updated from ran
 // (upd.KeepPacks). Native packs the machine lacks are fetched from the release address, checked by size
 // and hash. It returns the packs chosen, for the heartbeat.
-func wireRelease(ctx context.Context, h *release.Holder, mgr *runs.Manager, upd *update.Updater,
-	log *slog.Logger) *choice {
+func wireRelease(ctx context.Context, h *release.Holder, pool *poolChannel, mgr *runs.Manager,
+	upd *update.Updater, log *slog.Logger) *choice {
 	nvidia := len(host.GPUs(ctx)) > 0
 	chosen := &choice{}
 	h.Took = func(l *release.List) {
-		packs, keep, picked := packsFrom(l, nvidia, log)
+		var pl *release.PoolList
+		known := true
+		if pool != nil {
+			pl, known = pool.list.List()
+		}
+		packs, keep, picked := packsFrom(l, pl, known, nvidia, log)
 		chosen.set(picked)
 		keep = append(keep, upd.KeepPacks()...)
 		mgr.SetRelease(packs, l.Storage)
@@ -131,6 +208,9 @@ func wireRelease(ctx context.Context, h *release.Holder, mgr *runs.Manager, upd 
 		l.Download = h.Download
 	case runs.Docker:
 		l.Registry = packRegistry
+		if pool != nil {
+			l.PoolRegistry, l.PoolCredential, l.StateDir = poolRegistry, pool.cred, mgr.Dir
+		}
 		mgr.Launcher = l
 	}
 	mgr.Standing = h.Standing
@@ -156,13 +236,17 @@ func (c *choice) Load() []protocol.PackChoice {
 	return append([]protocol.PackChoice(nil), c.packs...)
 }
 
-// releaseLoop fetches the list at start, every release.Every, and sooner when Wedge names a higher serial.
-func releaseLoop(ctx context.Context, h *release.Holder, hints <-chan int64, log *slog.Logger) {
+// releaseLoop fetches the list at start, every release.Every, and sooner when Wedge names a higher serial;
+// the pool list with it, each time, whether or not the release list changed.
+func releaseLoop(ctx context.Context, h *release.Holder, pool *poolChannel, hints <-chan int64, log *slog.Logger) {
 	var hint int64
 	for {
 		if h.Due(hint) {
 			if err := h.Refresh(ctx); err != nil && ctx.Err() == nil {
 				log.Warn("release list not taken", "error", err.Error())
+			}
+			if pool != nil {
+				refreshPool(ctx, h, pool, log)
 			}
 			hint = 0
 		}
@@ -172,6 +256,25 @@ func releaseLoop(ctx context.Context, h *release.Holder, hints <-chan int64, log
 		case hint = <-hints:
 		case <-time.After(time.Minute):
 		}
+	}
+}
+
+// refreshPool fetches the pool list and, when the packs it gives changed, sets the packs again from the
+// release list held (and prunes). A 404 is no pool list: quiet, as it is for every customer's machine.
+func refreshPool(ctx context.Context, h *release.Holder, pool *poolChannel, log *slog.Logger) {
+	changed, err := pool.list.Refresh(ctx)
+	if err != nil && ctx.Err() == nil {
+		log.Warn("pool list not taken", "error", err.Error())
+	}
+	if !changed {
+		return
+	}
+	if pl, _ := pool.list.List(); pl != nil {
+		log.Info("pool list taken", "serial", pl.Serial, "packs", len(pl.Packs))
+	}
+	// Outside the holder's lock: Took is the holder's callback, and List takes that lock.
+	if l := h.List(); l != nil && h.Took != nil {
+		h.Took(l)
 	}
 }
 
