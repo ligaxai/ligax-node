@@ -44,8 +44,18 @@ const (
 	CodeNoGPU    = "no_gpu"
 )
 
+// The decision trainers' results (train-decision, a LigaX pool pack): a LoRA adapter of a Strands Decider
+// checkpoint, and a LightGBM model that uses no base. Formats a pack may write, not ones a server loads:
+// decision serving is off, so neither has a serve engine (internal/runs serveEngine), and adapter.load and
+// build.start refuse both (protocol.AdapterFiles).
+const (
+	FormatDecisionGemmaLoRA = "decision-gemma-lora"
+	FormatDecisionLightGBM  = "decision-lightgbm"
+)
+
 // AdapterFormats are the names a pack may use.
-var AdapterFormats = map[string]bool{FormatPEFT: true, FormatMLX: true, FormatGGUF: true}
+var AdapterFormats = map[string]bool{FormatPEFT: true, FormatMLX: true, FormatGGUF: true,
+	FormatDecisionGemmaLoRA: true, FormatDecisionLightGBM: true}
 
 // ErrorCodes a pack may end with. CodeCrashed is the program's own.
 var ErrorCodes = map[string]bool{

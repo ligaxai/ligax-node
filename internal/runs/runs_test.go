@@ -54,7 +54,8 @@ func TestMain(m *testing.M) {
 }
 
 // fakeTrainer speaks engine/SPEC.md's train verb. settings.mode: "ok" trains 3 steps; "wait" trains a
-// step, saves a checkpoint, then waits for a stop and ends stopped; "oom" fails out of memory.
+// step, saves a checkpoint, then waits for a stop and ends stopped; "oom" fails out of memory;
+// "txt_as_peft" returns a model.txt under a language-model format, which no run may store.
 func fakeTrainer() {
 	if len(os.Args) > 2 && os.Args[2] == "selftest" {
 		fakeSelftest()
@@ -113,6 +114,18 @@ func fakeTrainer() {
 		first = 2
 	}
 	emit(map[string]any{"t": "progress", "state": "training", "progress": 5})
+	if req.Settings["mode"] == "txt_as_peft" {
+		// train-decision's LightGBM files, named under the wrong format.
+		dir := filepath.Join(req.OutputDir, "decision")
+		os.MkdirAll(dir, 0o700)
+		files := []string{"model.txt", "features.json", "metrics.json", "predictions.json"}
+		for _, n := range files {
+			os.WriteFile(filepath.Join(dir, n), []byte("tree\n"), 0o600)
+		}
+		emit(map[string]any{"t": "result", "adapter": map[string]any{"format": "peft-safetensors", "dir": dir, "files": files},
+			"train_loss": nil, "eval_loss": nil, "tokens_seen": nil})
+		return
+	}
 	switch req.Settings["mode"] {
 	case "oom":
 		emit(map[string]any{"t": "error", "code": "out_of_memory", "message": "too big"})
@@ -456,6 +469,47 @@ func TestARunGoesFromItsOrderToAStoredAdapterAndLeavesNoFiles(t *testing.T) {
 	// The base stays for the next run on this base; the run's own data does not.
 	if gone(filepath.Join(m.baseDir("t/tiny", "abc"), "model.safetensors")) {
 		t.Fatal("base deleted")
+	}
+}
+
+// A result file is checked against its own format's rule: model.txt is decision-lightgbm's, and a language-model
+// adapter naming one still fails the run, unstored.
+func TestAResultFileIsCheckedAgainstItsFormat(t *testing.T) {
+	r := newRig(t, "txt_as_peft")
+	r.m.Start(context.Background(), "o-1", r.order)
+	until(t, r.m, "failed", func() bool { l, ok := r.w.last("j-1"); return ok && l.State == protocol.RunFailed })
+	r.m.Wait()
+	if l, _ := r.w.last("j-1"); l.Code != codeTrainingFailed || !strings.Contains(l.Message, "not a plain") {
+		t.Fatalf("got %+v", l)
+	}
+	if len(r.st.puts) != 0 {
+		t.Fatalf("stored %d files of a refused result", len(r.st.puts))
+	}
+}
+
+func TestResultNames(t *testing.T) {
+	cases := []struct {
+		format, name string
+		ok           bool
+	}{
+		{"peft-safetensors", "adapter_model.safetensors", true},
+		{"peft-safetensors", "adapter_config.json", true},
+		{"peft-safetensors", "model.txt", false}, // every language-model format's rule stays as it was
+		{"mlx-lora", "model.txt", false},
+		{"decision-gemma-lora", "adapter.safetensors", true},
+		{"decision-gemma-lora", "predictions.json", true},
+		{"decision-gemma-lora", "model.txt", false}, // model.txt is LightGBM's, no other format's
+		{"decision-lightgbm", "model.txt", true},
+		{"decision-lightgbm", "features.json", true},
+		{"decision-lightgbm", "notes.txt", false}, // by exact name, not every .txt
+		{"decision-lightgbm", "model.py", false},
+		{"decision-lightgbm", "../model.txt", false},
+		{"", "model.txt", false},
+	}
+	for _, c := range cases {
+		if got := resultName(c.format, c.name); got != c.ok {
+			t.Errorf("resultName(%q, %q) = %v, want %v", c.format, c.name, got, c.ok)
+		}
 	}
 }
 

@@ -10,6 +10,7 @@ are Python, `serve-llamacpp` wraps a native server), and a pack that misbehaves 
 | `serve-vllm` | serve | Linux with NVIDIA (LigaX's own boxes first) | lane 1 |
 | `train-mlx` | train | macOS (Apple silicon) | lane 2 |
 | `serve-llamacpp` | serve | Linux, Windows, macOS | lane 2 |
+| `train-decision` | train | Linux, LigaX's own machines only (the pool list) | LigaX, private |
 
 [`conformance`](conformance/) checks a pack against this page. Every pack must pass it before it ships.
 
@@ -152,6 +153,10 @@ Events:
 | `result` | `adapter`: `{"format","dir","files":[…]}`, and `train_loss`, `eval_loss`, `tokens_seen` |
 | `error` | `code`, `message` |
 
+`files` are plain names in `dir`, inside `output_dir`, each ending in `.safetensors` or `.json`, plus the exact
+names a format adds below (`decision-lightgbm`: `model.txt`). The program refuses any other name, so the run fails
+and nothing is stored.
+
 `resume_from` names a `checkpoint` `dir` from an earlier attempt on this machine. The run goes on from that step.
 
 ### `merge` (trainers that list `builds`)
@@ -206,6 +211,11 @@ refused at start (`bad_request`), not served half-working. On stop it lets runni
 | `peft-safetensors` | `adapter_model.safetensors` + `adapter_config.json`, as Hugging Face PEFT writes them |
 | `mlx-lora` | `adapters.safetensors` + `adapter_config.json`, as mlx-lm writes them |
 | `gguf-lora` | a llama.cpp LoRA in GGUF |
+| `decision-gemma-lora` | train-decision's Gemma LoRA of a Strands Decider checkpoint: `adapter.safetensors`, `metrics.json`, `predictions.json` |
+| `decision-lightgbm` | train-decision's LightGBM model, no base: `model.txt` (LightGBM's own text format), `features.json`, `metrics.json`, `predictions.json` |
+
+The two decision formats are what a pack writes and the program stores; no pack serves them (decision serving is
+off), so `adapter.load` and `build.start` refuse both.
 
 Converting between them is a separate, tested step (lane 2 R6a.4); a pack only names what it writes and reads.
 

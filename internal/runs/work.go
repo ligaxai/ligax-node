@@ -40,6 +40,17 @@ const (
 // config only; nothing a server would run.
 var plainName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}\.(safetensors|json)$`)
 
+// resultExtra are the files one result format may hold beyond plainName, each by its exact name. A trainer whose
+// model is not weights and config names its own files here, so the rule widens for that format alone and never
+// for every pack: a language-model adapter still cannot return a .txt. decision-lightgbm's model.txt is LightGBM's
+// own text model, which the decisions service loads as it is (data a library parses, not code it runs).
+var resultExtra = map[string]map[string]bool{
+	engine.FormatDecisionLightGBM: {"model.txt": true},
+}
+
+// resultName says whether a finished run of format may return a file called n.
+func resultName(format, n string) bool { return plainName.MatchString(n) || resultExtra[format][n] }
+
 // maxAdapterFile caps one adapter file: a rank-64 LoRA of a large base is a few GB at most.
 const maxAdapterFile = 8 << 30
 
@@ -392,7 +403,7 @@ func (m *Manager) finish(ctx, parent context.Context, a *active, end engine.Even
 	}
 	var files []protocol.PlannedFile
 	for _, n := range res.Adapter.Files {
-		if !plainName.MatchString(n) {
+		if !resultName(res.Adapter.Format, n) {
 			m.fail(a, codeTrainingFailed, "The trainer named an adapter file that is not a plain weights or config file.")
 			return
 		}
