@@ -142,6 +142,9 @@ def test_the_selftest_names_a_missing_gpu_and_an_old_driver_apart(
         ({"base": {"repo_id": "t/tiny", "revision": "r", "path": "/nowhere/at/all"}}, "base_missing"),
         ({"resume_from": "/tmp"}, "bad_request"),
         ({"base": {"repo_id": "../x", "revision": "r", "path": "/tmp"}}, "bad_request"),
+        # A base-free order sent to this base-using trainer by mistake ends with the code the SPEC names.
+        ({"base": None}, "base_missing"),
+        ({"base": "t/tiny"}, "bad_request"),
     ],
 )
 def test_bad_requests_end_with_one_named_error(base: Path, tmp_path: Path, over: dict, code: str) -> None:

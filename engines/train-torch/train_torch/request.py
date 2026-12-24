@@ -110,8 +110,12 @@ class TrainRequest:
 def base_of(req: dict[str, Any]) -> tuple[str, str, str]:
     """The request's base: (repo_id, revision, local folder), checked. Shared by `train` and `merge`."""
     base = req.get("base")
+    # `base: null` is how a base-free method is sent (SPEC, train.start): a method that needs one ends
+    # base_missing, the code the protocol names for it, not a generic failure. Any other non-object is malformed.
+    if base is None:
+        raise PackError("base_missing", "this method needs a base model and the request names none")
     if not isinstance(base, dict):
-        raise PackError("bad_request", "base is missing")
+        raise PackError("bad_request", "base is not an object")
     repo_id, revision = base.get("repo_id"), base.get("revision")
     # The adapter names its base by these (Wedge checks adapter_config.json against repo_id), never by the local
     # folder it was loaded from.
