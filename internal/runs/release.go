@@ -146,11 +146,26 @@ func (n *Native) Prune(_ context.Context, keep map[string]bool) []string {
 }
 
 // Prune removes the pack images this machine pulled that keep does not name: every image under LigaX's
-// registry path (Registry, built into the program), so an engine the list dropped goes too. Nothing outside
-// that path is touched, so the person's own images are never removed. No Registry: nothing is removed.
+// registry path (Registry, built into the program), so an engine the list dropped goes too, and the same under
+// the pool registry (PoolRegistry) unless keep holds KeepUnder for it. Nothing outside those paths is touched,
+// so the person's own images are never removed. No registry: nothing is removed.
 func (d Docker) Prune(ctx context.Context, keep map[string]bool) []string {
-	if d.Registry == "" {
+	var under []string
+	for _, r := range []string{d.Registry, d.PoolRegistry} {
+		if r != "" && !keep[KeepUnder(r)] {
+			under = append(under, r)
+		}
+	}
+	if len(under) == 0 {
 		return nil
+	}
+	ours := func(repo string) bool {
+		for _, r := range under {
+			if strings.HasPrefix(repo, r+"/") && !strings.Contains(strings.TrimPrefix(repo, r+"/"), "/") {
+				return true
+			}
+		}
+		return false
 	}
 	c, cancel := context.WithTimeout(ctx, 30*time.Second)
 	out, err := exec.CommandContext(c, d.bin(), "image", "ls", "--digests", "--format",
@@ -163,8 +178,7 @@ func (d Docker) Prune(ctx context.Context, keep map[string]bool) []string {
 	{
 		for _, ref := range strings.Fields(string(out)) {
 			repo, _, _ := strings.Cut(ref, "@")
-			if keep[ref] || CheckImage(ref) != nil || !strings.HasPrefix(repo, d.Registry+"/") ||
-				strings.Contains(strings.TrimPrefix(repo, d.Registry+"/"), "/") {
+			if keep[ref] || CheckImage(ref) != nil || !ours(repo) {
 				continue
 			}
 			c, cancel := context.WithTimeout(ctx, 2*time.Minute)

@@ -209,6 +209,16 @@ type UploadAnswer struct {
 	ExpiresAt string       `json:"expires_at"`
 }
 
+// PoolRegistryToken is Wedge's answer to `POST …/agent/v1/pool/registry-token` (SPEC "Pool channel"): a
+// short-lived token that reads the pool registry only, given only to machines LigaX owns. The program checks
+// Registry against the pool registry built into it, uses the token for one pull, and never logs or keeps it.
+type PoolRegistryToken struct {
+	Registry  string `json:"registry"`
+	Username  string `json:"username"`
+	Token     string `json:"token"`
+	ExpiresAt string `json:"expires_at"`
+}
+
 // ReportRefused is the state of an order that was checked and not carried out, and
 // CodeNotInThisVersion the code for an action this version does not carry out yet.
 const (

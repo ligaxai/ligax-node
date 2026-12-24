@@ -304,6 +304,24 @@ func (c *Client) Uploads(ctx context.Context, token string, r protocol.UploadReq
 	return &a, nil
 }
 
+// PoolRegistryToken asks for a token that reads the pool registry (SPEC "Pool channel"). Wedge answers 404
+// to a machine LigaX does not own, and when the pool channel is off. The answer is checked for its fields
+// here; which registry it is for is checked by the caller, against the one built into the program. No error
+// from here carries the token.
+func (c *Client) PoolRegistryToken(ctx context.Context, token string) (*protocol.PoolRegistryToken, error) {
+	var a protocol.PoolRegistryToken
+	if err := c.post(ctx, "/machines/agent/v1/pool/registry-token", token, map[string]int{"protocol": 1}, &a); err != nil {
+		return nil, err
+	}
+	if a.Registry == "" || a.Username == "" || a.Token == "" {
+		return nil, errors.New("Wedge's registry token answer is missing fields")
+	}
+	if _, err := time.Parse(time.RFC3339, a.ExpiresAt); err != nil {
+		return nil, errors.New("Wedge's registry token answer has no readable expires_at")
+	}
+	return &a, nil
+}
+
 func short(s string, n int) string {
 	if r := []rune(s); len(r) > n {
 		return string(r[:n]) + "…"
