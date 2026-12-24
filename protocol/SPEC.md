@@ -345,6 +345,26 @@ its size limit.
 The program checks every link in the answer against the same bucket list as order links (`bad_link`): the answer
 is not a signed order, so this is what keeps a run's files from being sent anywhere else.
 
+## Pool channel
+
+Packs only LigaX's own machines run (first: `train-decision`) come in the pool list
+([`docs/release-list.md`](../docs/release-list.md), "The pool list"), and their images from the pool registry. A build
+asks for either only when it carries a pool registry (`-X main.poolRegistry=<host>/<path>`); a build without one
+never does. Both routes are gated the same way: Wedge answers `200` only to a machine it knows, approved and not
+removed, whose owner is LigaX, and `404` to everyone else, never `403`, so a customer's machine learns nothing from
+the answer. `404` also when the channel is not configured or nothing is published.
+
+`GET {release address}/pool/pool-list.json` and `GET {release address}/pool/pool-list.json.sig`, with the access
+token, are the pool list's two files, byte for byte. The machine checks them itself (the signature, its rules and
+dates); Wedge never signs or edits them.
+
+`POST {wedge}/machines/agent/v1/pool/registry-token`, with the access token: `{"protocol": 1}` →
+`200 {"registry": "<host>/<path>", "username": "oauth2accesstoken", "token": "…", "expires_at": "<RFC 3339>"}`,
+a token that reads only the pool registry, for at most 15 minutes. The machine refuses an answer whose `registry`
+is not the pool registry built into it, uses the token for one pull in a Docker client config of its own (a
+folder in its state folder, `0700`, deleted after the pull) and never logs or keeps it. Neither side writes the
+token to a log, a store or an order.
+
 ## Chat relays
 
 The machine keeps a WebSocket to **each** relay in `relays`, at `GET {relay}/v1/machine?machine=<machine_id>` with
