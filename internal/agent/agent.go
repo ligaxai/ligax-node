@@ -250,11 +250,13 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 	readings, _ := json.Marshal(r)
 	bases, selfTest, models := json.RawMessage("[]"), json.RawMessage("null"), json.RawMessage("[]")
 	fetching := json.RawMessage("null")
+	reserve, serveMem, engines := 0, (*protocol.ServeMemory)(nil), []protocol.EngineUse(nil)
 	if a.Runs != nil {
 		a.Runs.Due(ctx)      // owed after joining, an update, a new base or a recheck; returns at once
 		a.Runs.ServePolicy() // the policy file now says no chat, or allows it again
 		bases, selfTest, models = a.Runs.Bases(), a.Runs.SelfTestReport(), a.Runs.Models()
 		fetching = a.Runs.FetchingReport()
+		reserve, serveMem, engines = a.Runs.MemoryReservePct(), a.Runs.ServeMemory(), a.Runs.Engines()
 	}
 	// Other programs' model servers the administrator lists: shown with their health, never controlled.
 	models = others.Append(models, listed, others.Check(ctx, listed))
@@ -285,6 +287,10 @@ func (a *Agent) heartbeat(ctx context.Context) protocol.Heartbeat {
 		ReleaseProblem: problem,
 		Update:         upd,
 		Packs:          packs,
+		// What Wedge used to assume (M3b): the guard's reserve, the room for model servers, what each pack does.
+		MemoryReservePct: reserve,
+		ServeMemory:      serveMem,
+		Engines:          engines,
 	}
 }
 

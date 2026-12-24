@@ -105,6 +105,40 @@ type Heartbeat struct {
 	// Packs are the engine packs the release list gives this machine, one per engine (release.Choose): what
 	// Wedge's engine ↔ hardware table is checked against (R1.4). Left out by a build that uses no list.
 	Packs []PackChoice `json:"packs,omitempty"`
+	// MemoryReservePct is the share of the machine's memory its guard keeps free for everyone else (internal/guard:
+	// 20 unless the machine's policy file keeps more): what a training here may never take, and what the room for
+	// model servers is worked out from. Left out by a program before 0.2 (Wedge then assumes the old 20).
+	MemoryReservePct int `json:"memory_reserve_pct,omitempty"`
+	// ServeMemory is the room this machine keeps for model servers and what declared servers take of it (M2,
+	// model.serve): Wedge declares a server only where its memory need fits. Left out when memory cannot be read.
+	ServeMemory *ServeMemory `json:"serve_memory,omitempty"`
+	// Engines say what each pack on this machine does here: which adapter formats a serve pack serves, whether
+	// it serves a base alone, and what a trainer builds. Wedge reads these instead of naming packs itself.
+	// Left out when the machine has no pack it can use.
+	Engines []EngineUse `json:"engines,omitempty"`
+}
+
+// ServeMemory is the heartbeat's serve_memory: RoomBytes is the machine's memory less the guard's reserve and a
+// margin, within its policy's cap (what every declared server's budget together may come to); CommittedBytes is
+// what the declared servers' budgets come to now, stopped ones included (they keep their place).
+type ServeMemory struct {
+	RoomBytes      int64 `json:"room_bytes"`
+	CommittedBytes int64 `json:"committed_bytes"`
+	// Exclusive: a server made by adapter.load alone (no budget) runs here and takes the whole machine, so no
+	// other base is served beside it until it is unserved or declared with model.serve.
+	Exclusive bool `json:"exclusive,omitempty"`
+}
+
+// EngineUse is one engine's line in the heartbeat's engines.
+type EngineUse struct {
+	Engine string `json:"engine"`
+	Kind   string `json:"kind"` // "train" or "serve"
+	// Serves are the adapter formats a serve pack serves here (adapter.load), and ServesBase whether it serves a
+	// base with no adapter (model.serve base_chat). Serve engines are listed only where the machine serves.
+	Serves     []string `json:"serves,omitempty"`
+	ServesBase bool     `json:"serves_base,omitempty"`
+	// Builds are the build.start kinds a trainer makes here ("merged", "compact").
+	Builds []string `json:"builds,omitempty"`
 }
 
 // UpdateState is the heartbeat's `update`. While one is under way: To, State (downloading, switching,

@@ -621,6 +621,13 @@ func TestServingOrdersGoToTheRunsAndADeleteIsReportedDeletedEvenSentAgain(t *tes
 	if !deleted(1) {
 		t.Fatalf("no deleted report: %v", got)
 	}
+	// What Wedge used to assume (M3b): the guard's reserve always; the room and the engines only where known
+	// (this machine reads no memory and runs no packs).
+	raw, _ := json.Marshal(r.wedge.beats[0])
+	if hb := r.wedge.beats[0]; hb.MemoryReservePct != 20 || hb.ServeMemory != nil || hb.Engines != nil ||
+		!strings.Contains(string(raw), `"memory_reserve_pct":20`) || strings.Contains(string(raw), `"engines"`) {
+		t.Fatalf("heartbeat: %s", raw)
+	}
 	// Sent again (the report was not heard): deleted again, never "done".
 	r.wedge.orders = []protocol.Signed{r.order("o-3", 3, "adapter.delete", `{"name":"m-1"}`)}
 	r.run(1)

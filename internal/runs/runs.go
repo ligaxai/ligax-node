@@ -66,6 +66,9 @@ type Manager struct {
 	Memory     func() (total, available uint64, ok bool)
 	Free       func(dir string) *uint64
 	ReservePct int
+	// Reserve, when set, is the reserve the machine's policy file asks for now (policy.File.ReservePct), read at
+	// each use so a change takes effect without a restart; 0 from it means ReservePct (heartbeat.go).
+	Reserve func() int
 	// Limits is the machine's own policy as it is now (nil: no limits).
 	Limits func() *protocol.Limits
 	Paused func() bool
@@ -726,7 +729,7 @@ func (m *Manager) guardFor(a *active) *guard.Guard {
 		return nil
 	}
 	return &guard.Guard{
-		ReservePct: m.ReservePct,
+		ReservePct: m.reservePct(),
 		Read: func() (uint64, uint64, bool) {
 			total, avail, ok := m.Memory()
 			return avail, total, ok
@@ -764,10 +767,7 @@ func (m *Manager) idleCap() int64 {
 }
 
 func (m *Manager) capFor(total, avail uint64) int64 {
-	pct := m.ReservePct
-	if pct <= 0 || pct >= 100 {
-		pct = guard.DefaultReservePct
-	}
+	pct := m.reservePct()
 	// A further 5% stays free above the guard's line, so a trainer at its cap is not stopped by the guard.
 	keep := total / 100 * uint64(min(pct+5, 99))
 	if avail <= keep {

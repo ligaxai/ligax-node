@@ -933,7 +933,7 @@ func (m *Manager) testGuard(stop func()) *guard.Guard {
 	}
 	var once sync.Once
 	return &guard.Guard{
-		ReservePct: m.ReservePct,
+		ReservePct: m.reservePct(),
 		Read: func() (uint64, uint64, bool) {
 			total, avail, ok := m.Memory()
 			return avail, total, ok

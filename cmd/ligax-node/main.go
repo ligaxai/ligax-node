@@ -387,6 +387,15 @@ func run() error {
 			l, _ := f.Effective() // no training while the box lock it names cannot be used (D14)
 			return l
 		},
+		// The administrator's reserve, when the policy file keeps more than LigaX's own: read at each use, like the
+		// limits; a broken file keeps LigaX's own (and allows no work anyway: Limits above).
+		Reserve: func() int {
+			f, err := policy.LoadFile(policy.Path())
+			if err != nil {
+				return 0
+			}
+			return f.ReservePct
+		},
 		// Read from the policy file at each take, never from Wedge or the environment (D14).
 		TrainLock: &boxlock.Lock{Path: func() (string, error) {
 			f, err := policy.LoadFile(policy.Path())
