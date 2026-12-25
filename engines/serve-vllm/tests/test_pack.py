@@ -158,6 +158,36 @@ class TestServe(unittest.TestCase):
         argv = self.args()["argv"]
         self.assertAlmostEqual(float(argv[argv.index("--gpu-memory-utilization") + 1]), 30 / 120, places=2)
 
+    def test_a_small_declared_server_on_a_shared_memory_gpu_is_started(self) -> None:
+        # The decisions writer on DGX Spark: a 4B base's budget (8 GB + 4 GiB) is under a tenth of 128 GB.
+        meminfo = self.root / "meminfo"
+        meminfo.write_text("MemTotal:       127600000 kB\nMemFree:  1 kB\nMemAvailable:   68000000 kB\n")
+        cap = 8_000_000_000 + (4 << 30)
+        p = Pack("serve", {"v": 1, "base": {"repo_id": "b", "path": str(self.base)}, "adapters": [],
+                           "memory_cap_bytes": cap},
+                 env={"FAKE_GPU": "[N/A], [N/A]", "LIGAX_MEMINFO": str(meminfo)})  # fmt: skip
+        self.assertEqual(p.event()["t"], "ready")
+        self.assertEqual(p.stop(), 0)
+        argv = self.args()["argv"]
+        util = float(argv[argv.index("--gpu-memory-utilization") + 1])
+        self.assertLess(util, 0.1)
+        self.assertLessEqual(util * 127600000 * 1024, cap)  # rounded down: never above the budget
+
+    def test_the_share_is_rounded_down_never_up(self) -> None:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from serve_vllm import server
+
+        total = 128 << 30
+        self.assertEqual(server.utilization(int(0.0999 * total), total, total), 0.099)
+
+    def test_less_than_the_floor_free_is_refused_as_low_memory(self) -> None:
+        meminfo = self.root / "meminfo"
+        meminfo.write_text("MemTotal:       127600000 kB\nMemFree:  1 kB\nMemAvailable:   2500000 kB\n")
+        p = Pack("serve", {"v": 1, "base": {"repo_id": "b", "path": str(self.base)}, "adapters": []},
+                 env={"FAKE_GPU": "[N/A], [N/A]", "LIGAX_MEMINFO": str(meminfo)})  # fmt: skip
+        ev = p.event()
+        self.assertEqual((ev["t"], ev["code"]), ("error", "out_of_memory"))
+
     def test_without_a_socket_it_answers_on_a_local_port(self) -> None:
         p = Pack("serve", {"v": 1, "base": {"repo_id": "b", "path": str(self.base)}, "adapters": []})
         ready = p.event()

@@ -1,4 +1,4 @@
-serve-vllm 0.1.0 — what it is built from, checked 2026-12-21.
+serve-vllm 0.1.1 — what it is built from, checked 2026-12-21.
 
 vLLM  0.35.0  vllm/vllm-openai@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
               (index; linux/amd64 sha256:2bc6605febd23ee04e059289f098f85346c403fb43c674df16279ed1aeb7d9ff,
