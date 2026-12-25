@@ -24,6 +24,10 @@ MAX_MODEL_LEN = 16384
 # GPU memory left to everything else on the card, and the most vLLM may take of it.
 GPU_MARGIN = GIB
 MAX_UTILIZATION = 0.92
+# The least memory a server is started with. A size in bytes, not a share of the card: on DGX Spark the card is
+# the machine's whole memory (128 GB), so a 4B base's declared budget (about 12 GB) is under a tenth of it and a
+# floor of 10% refused every small server Wedge declared, the decisions writer first (retire-old-worker live pass).
+MIN_SERVE_BYTES = 2 * GIB
 # Adapters held on the GPU at once; more wait in CPU memory (--max-cpu-loras) and are swapped in by request.
 MAX_GPU_LORAS = 4
 # vLLM's tool-call parsers by the base's model_type (vLLM's tool-calling guide): Qwen2.5 and Qwen3 write
@@ -97,10 +101,10 @@ def utilization(cap: int | None, total: int, free: int) -> float:
     use = free - GPU_MARGIN
     if cap:
         use = min(use, cap)
-    frac = min(use / total, MAX_UTILIZATION)
-    if frac < 0.1:
+    if use < MIN_SERVE_BYTES:
         raise Failure("out_of_memory", "too little GPU memory is free to serve", "low_memory")
-    return round(frac, 3)
+    # Rounded down, so the share never comes to more than the budget it was given.
+    return int(min(use / total, MAX_UTILIZATION) * 1000) / 1000
 
 
 def model_len(base: Path) -> int:

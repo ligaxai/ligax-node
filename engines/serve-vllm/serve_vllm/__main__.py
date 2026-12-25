@@ -18,7 +18,7 @@ import sys
 
 from serve_vllm import server
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 
 def _streams() -> None:
