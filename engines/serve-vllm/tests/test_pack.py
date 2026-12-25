@@ -173,6 +173,13 @@ class TestServe(unittest.TestCase):
         self.assertLess(util, 0.1)
         self.assertLessEqual(util * 127600000 * 1024, cap)  # rounded down: never above the budget
 
+    def test_the_share_is_rounded_down_never_up(self) -> None:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from serve_vllm import server
+
+        total = 128 << 30
+        self.assertEqual(server.utilization(int(0.0999 * total), total, total), 0.099)
+
     def test_less_than_the_floor_free_is_refused_as_low_memory(self) -> None:
         meminfo = self.root / "meminfo"
         meminfo.write_text("MemTotal:       127600000 kB\nMemFree:  1 kB\nMemAvailable:   2500000 kB\n")
